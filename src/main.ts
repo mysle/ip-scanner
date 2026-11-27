@@ -46,9 +46,12 @@ function renderCards(cards: Card[]) {
 async function scan(raw: string) {
   const status = $("#status");
   const btn = $("#scan") as HTMLButtonElement;
+  const bar = $("#progress-bar") as HTMLElement;
   btn.disabled = true;
+  bar.style.width = "0%";
   status.textContent = "Skanowanie…";
   const cards: Card[] = [];
+  const step = (pct: number, msg: string) => { bar.style.width = pct + "%"; status.textContent = msg; };
 
   let target = raw.trim();
   // strip protocol/path if URL
@@ -61,10 +64,10 @@ async function scan(raw: string) {
     } catch { target = ""; }
   }
   if (!isIP(target)) {
-    status.textContent = `Rozwiązywanie domeny ${target}…`;
+    step(10, `Rozwiązywanie domeny ${target}…`);
     target = await resolveDomain(target);
   }
-  status.textContent = `Skanowanie ${target}…`;
+  step(20, `Skanowanie ${target}…`);
 
   const ip = target;
 
@@ -163,6 +166,7 @@ async function scan(raw: string) {
   } catch {}
 
   renderCards(cards);
+  bar.style.width = "100%";
   status.textContent = `Zakończono. Zebrano ${cards.length} kart dla ${ip}.`;
   btn.disabled = false;
 }
