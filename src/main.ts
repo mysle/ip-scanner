@@ -65,7 +65,7 @@ async function scan(target: string) {
 
   // 2. ip-api.com
   try {
-    const d = await fetchJson(`http://ip-api.com/json/${ip}?fields=status,message,continent,continentCode,country,countryCode,region,regionName,city,district,zip,lat,lon,timezone,offset,currency,isp,org,as,asname,reverse,mobile,proxy,hosting,query`);
+    const d = await fetchJson(`https://ip-api.com/json/${ip}?fields=status,message,continent,continentCode,country,countryCode,region,regionName,city,district,zip,lat,lon,timezone,offset,currency,isp,org,as,asname,reverse,mobile,proxy,hosting,query`);
     if (d.status === "success") {
       cards.push({
         title: "ip-api.com — szczegóły",
