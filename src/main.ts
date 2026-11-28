@@ -183,6 +183,19 @@ async function scan(raw: string) {
     ]});
   } catch {}
 
+  // db-ip.com (darmowe)
+  try {
+    const d = await fetchJson(`https://api.db-ip.com/v2/free/${ip}`);
+    cards.push({ title: "db-ip.com", rows: [
+      { k: "IP", v: d.ipAddress ?? "—" },
+      { k: "Kraj", v: `${d.countryName ?? "—"} (${d.countryCode ?? ""})` },
+      { k: "Region", v: d.stateProv ?? "—" },
+      { k: "Miasto", v: d.city ?? "—" },
+      { k: "Kontynent", v: d.continentName ?? "—" },
+      { k: "Kod pocztowy", v: d.zipCode ?? "—" },
+    ]});
+  } catch {}
+
   // ipwhois.app (darmowe)
   try {
     const d = await fetchJson(`https://ipwhois.app/json/${ip}`);
