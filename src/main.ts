@@ -198,6 +198,12 @@ async function scan(raw: string) {
     ]});
   } catch {}
 
+  // myip.com (darmowe)
+  try {
+    const d = await fetchJson(`https://api.myip.com`);
+    cards.push({ title: "myip.com", rows: [{ k: "Twoje IP", v: d.ip ?? "—" }, { k: "Kraj", v: d.cc ?? "—" }] });
+  } catch {}
+
   // ipify (darmowe)
   try {
     const d = await fetchJson(`https://api.ipify.org?format=json`);
@@ -312,6 +318,48 @@ async function scan(raw: string) {
       { k: "ASN", v: d.asn ?? "—" },
       { k: "Org", v: d.asnOrganization ?? "—" },
     ]});
+  } catch {}
+
+  // ip-api.com (darmowe, bez klucza) — nowe info o hoście
+  try {
+    const d = await fetchJson(`http://ip-api.com/json/${ip}?fields=status,message,country,countryCode,region,regionName,city,zip,lat,lon,timezone,isp,org,as,reverse,mobile,proxy,hosting,query`);
+    if (d.status === "success") cards.push({ title: "ip-api.com", rows: [
+      { k: "IP", v: d.query ?? "—" },
+      { k: "Kraj", v: `${d.country ?? "—"} (${d.countryCode ?? ""})` },
+      { k: "Region", v: d.regionName ?? "—" },
+      { k: "Miasto", v: d.city ?? "—" },
+      { k: "Kod pocztowy", v: d.zip ?? "—" },
+      { k: "Lat/Lon", v: `${d.lat}, ${d.lon}` },
+      { k: "Strefa czasowa", v: d.timezone ?? "—" },
+      { k: "ISP", v: d.isp ?? "—" },
+      { k: "Org", v: d.org ?? "—" },
+      { k: "ASN", v: d.as ?? "—" },
+      { k: "Reverse (host)", v: d.reverse ?? "—" },
+      { k: "Mobile", v: String(d.mobile) },
+      { k: "Proxy", v: String(d.proxy) },
+      { k: "Hosting", v: String(d.hosting) },
+    ]});
+  } catch {}
+
+  // HackerTarget reverse DNS (darmowe, bez klucza) — nowe info o hoście
+  try {
+    const res = await fetch(`https://api.hackertarget.com/reversedns/?q=${ip}`);
+    const txt = await res.text();
+    cards.push({ title: "HackerTarget Reverse DNS", rows: [{ k: "Hostnames", v: txt.trim() || "brak" }] });
+  } catch {}
+
+  // HackerTarget WHOIS (darmowe, bez klucza) — nowe info o hoście
+  try {
+    const res = await fetch(`https://api.hackertarget.com/whois/?q=${ip}`);
+    const txt = await res.text();
+    cards.push({ title: "HackerTarget WHOIS", rows: [{ k: "WHOIS", v: txt.trim().slice(0, 500) || "brak" }] });
+  } catch {}
+
+  // HackerTarget TCP port scan (darmowe, bez klucza) — nowe info o hoście
+  try {
+    const res = await fetch(`https://api.hackertarget.com/tcpportscan/?q=${ip}`);
+    const txt = await res.text();
+    cards.push({ title: "HackerTarget TCP Port Scan", rows: [{ k: "Porty", v: txt.trim().slice(0, 500) || "brak" }] });
   } catch {}
 
   // Shodan InternetDB (free, no key)
