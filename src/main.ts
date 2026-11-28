@@ -183,6 +183,21 @@ async function scan(raw: string) {
     ]});
   } catch {}
 
+  // freeipapi.com (darmowe)
+  try {
+    const d = await fetchJson(`https://freeipapi.com/api/json/${ip}`);
+    cards.push({ title: "freeipapi.com", rows: [
+      { k: "IP", v: d.ipAddress ?? "—" },
+      { k: "Kraj", v: `${d.countryName ?? "—"} (${d.countryCode ?? ""})` },
+      { k: "Region", v: d.regionName ?? "—" },
+      { k: "Miasto", v: d.cityName ?? "—" },
+      { k: "Lat/Lon", v: `${d.latitude}, ${d.longitude}` },
+      { k: "Strefa czasowa", v: d.timeZone ?? "—" },
+      { k: "ASN", v: d.asn ?? "—" },
+      { k: "Org", v: d.asnOrganization ?? "—" },
+    ]});
+  } catch {}
+
   // Shodan InternetDB (free, no key)
   try {
     const d = await fetchJson(`https://internetdb.shodan.io/${ip}`);
