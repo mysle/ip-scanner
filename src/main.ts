@@ -183,6 +183,20 @@ async function scan(raw: string) {
     ]});
   } catch {}
 
+  // iplocation.net (darmowe)
+  try {
+    const d = await fetchJson(`https://api.iplocation.net/?ip=${ip}`);
+    cards.push({ title: "iplocation.net", rows: [
+      { k: "IP", v: d.ip ?? "—" },
+      { k: "Kraj", v: `${d.country_name ?? "—"} (${d.country_code2 ?? ""})` },
+      { k: "Region", v: d.region ?? "—" },
+      { k: "Miasto", v: d.city ?? "—" },
+      { k: "ISP", v: d.isp ?? "—" },
+      { k: "Org", v: d.org ?? "—" },
+      { k: "Lat/Lon", v: `${d.latitude}, ${d.longitude}` },
+    ]});
+  } catch {}
+
   // freeipapi.com (darmowe)
   try {
     const d = await fetchJson(`https://freeipapi.com/api/json/${ip}`);
