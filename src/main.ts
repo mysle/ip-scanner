@@ -183,6 +183,19 @@ async function scan(raw: string) {
     ]});
   } catch {}
 
+  // freegeoip.app (darmowe)
+  try {
+    const d = await fetchJson(`https://freegeoip.app/json/${ip}`);
+    cards.push({ title: "freegeoip.app", rows: [
+      { k: "IP", v: d.ip ?? "—" },
+      { k: "Kraj", v: `${d.country_name ?? "—"} (${d.country_code ?? ""})` },
+      { k: "Region", v: d.region_name ?? "—" },
+      { k: "Miasto", v: d.city ?? "—" },
+      { k: "Lat/Lon", v: `${d.latitude}, ${d.longitude}` },
+      { k: "Strefa czasowa", v: d.time_zone ?? "—" },
+    ]});
+  } catch {}
+
   // seeip.org (darmowe)
   try {
     const d = await fetchJson(`https://api.seeip.org/geoip/${ip}`);
