@@ -152,12 +152,6 @@ async function scan(raw: string) {
     } catch {}
   }
 
-  // HTTP headers / technologie (best effort)
-  try {
-    const res = await fetch(`https://${ip}/`, { mode: "no-cors" });
-    cards.push({ title: "HTTP", rows: [{ k: "Status", v: String(res.status || "opaque") }, { k: "Typ", v: res.type }] });
-  } catch (e) { cards.push({ title: "HTTP", rows: [{ k: "błąd", v: String(e) }] }); }
-
   // Reverse DNS
   try {
     const ptr = ip.includes(":")
