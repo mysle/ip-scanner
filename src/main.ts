@@ -183,6 +183,12 @@ async function scan(raw: string) {
     ]});
   } catch {}
 
+  // ipify (darmowe)
+  try {
+    const d = await fetchJson(`https://api.ipify.org?format=json`);
+    cards.push({ title: "ipify", rows: [{ k: "Twoje IP", v: d.ip ?? "—" }] });
+  } catch {}
+
   // my-ip.io (darmowe)
   try {
     const d = await fetchJson(`https://api.my-ip.io/v2/ip.json?ip=${ip}`);
