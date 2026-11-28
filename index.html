@@ -18,13 +18,15 @@
     .bar button:disabled { opacity:.6; cursor:not-allowed; }
     .grid { display:grid; grid-template-columns: repeat(auto-fit, minmax(260px,1fr)); gap:16px; }
     @media (max-width: 600px) {
-      .container { padding:16px; }
-      .bar { flex-direction:column; }
+      .container { padding:12px; }
+      .bar { flex-direction:column; gap:10px; }
+      .bar input { width:100%; flex:1 1 auto; font-size:16px; }
       .bar button { width:100%; }
       .card { padding:12px; }
       .row { font-size:13px; flex-direction:column; align-items:flex-start; gap:2px; }
       .val { text-align:left; }
-      h1 { font-size:22px; }
+      h1 { font-size:20px; }
+      body { overflow-x:hidden; }
     }
     .card { background:var(--card); border:1px solid var(--border); border-radius:12px; padding:16px; }
     .card h3 { margin:0 0 12px; color:var(--accent); font-size:14px; text-transform:uppercase; letter-spacing:.05em; }
