@@ -143,6 +143,21 @@ async function scan(raw: string) {
     if (rows.length) cards.push({ title: "RDAP / WHOIS", rows });
   } catch {}
 
+  // DNS records (MX, TXT, NS, CNAME) via Google DoH
+  for (const t of ["MX", "TXT", "NS", "CNAME", "SOA"]) {
+    try {
+      const d = await fetchJson(`https://dns.google/resolve?name=${encodeURIComponent(ip)}&type=${t}`);
+      const ans = (d.Answer || []).map((a: any) => a.data).join(" | ");
+      if (ans) cards.push({ title: `DNS ${t}`, rows: [{ k: t, v: ans }] });
+    } catch {}
+  }
+
+  // HTTP headers / technologie (best effort)
+  try {
+    const res = await fetch(`https://${ip}/`, { mode: "no-cors" });
+    cards.push({ title: "HTTP", rows: [{ k: "Status", v: String(res.status || "opaque") }, { k: "Typ", v: res.type }] });
+  } catch (e) { cards.push({ title: "HTTP", rows: [{ k: "błąd", v: String(e) }] }); }
+
   // Reverse DNS
   try {
     const ptr = ip.includes(":")
