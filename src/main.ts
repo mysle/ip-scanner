@@ -391,20 +391,6 @@ async function scan(raw: string) {
     cards.push({ title: "HackerTarget Page Links", rows: [{ k: "Linki", v: txt.trim().slice(0, 500) || "brak" }] });
   } catch {}
 
-  // HackerTarget Host Search (darmowe, bez klucza) — nowe info o hoście
-  try {
-    const res = await fetch(`https://api.hackertarget.com/hostsearch/?q=${ip}`);
-    const txt = await res.text();
-    cards.push({ title: "HackerTarget Host Search", rows: [{ k: "Hosty", v: txt.trim().slice(0, 500) || "brak" }] });
-  } catch {}
-
-  // HackerTarget MTR (darmowe, bez klucza) — nowe info o hoście
-  try {
-    const res = await fetch(`https://api.hackertarget.com/mtr/?q=${ip}`);
-    const txt = await res.text();
-    cards.push({ title: "HackerTarget MTR", rows: [{ k: "MTR", v: txt.trim().slice(0, 500) || "brak" }] });
-  } catch {}
-
   // seeip.org JSON (darmowe, bez klucza) — nowe info o hoście
   try {
     const d = await fetchJson(`https://api.seeip.org/json`);
