@@ -153,6 +153,27 @@ async function scan(raw: string) {
     cards.push({ title: "Reverse DNS (PTR)", rows: [{ k: "PTR", v: answers }] });
   } catch {}
 
+  // crt.sh — subdomeny z certyfikatów (darmowe)
+  try {
+    const d = await fetchJson(`https://crt.sh/?q=%25.${ip}&output=json`);
+    const subs = [...new Set((d || []).map((x: any) => x.name_value).flatMap((s: string) => s.split("\\n")))].slice(0, 30);
+    if (subs.length) cards.push({ title: "crt.sh — subdomeny (CT)", rows: [{ k: "Znalezione", v: String(subs.length) }, { k: "Lista", v: subs.join(", ") }] });
+  } catch {}
+
+  // ipinfo.io (darmowe bez klucza, limitowane)
+  try {
+    const d = await fetchJson(`https://ipinfo.io/${ip}/json`);
+    cards.push({ title: "ipinfo.io", rows: [
+      { k: "IP", v: d.ip ?? "—" },
+      { k: "Miasto", v: d.city ?? "—" },
+      { k: "Region", v: d.region ?? "—" },
+      { k: "Kraj", v: d.country ?? "—" },
+      { k: "Lokalizacja", v: d.loc ?? "—" },
+      { k: "Org", v: d.org ?? "—" },
+      { k: "Czas", v: d.timezone ?? "—" },
+    ]});
+  } catch {}
+
   // Shodan InternetDB (free, no key)
   try {
     const d = await fetchJson(`https://internetdb.shodan.io/${ip}`);
