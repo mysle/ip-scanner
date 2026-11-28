@@ -349,39 +349,11 @@ async function scan(raw: string) {
     cards.push({ title: "HackerTarget GeoIP", rows: [{ k: "GeoIP", v: txt.trim() || "brak" }] });
   } catch {}
 
-  // HackerTarget Traceroute (darmowe, bez klucza) — nowe info o hoście
-  try {
-    const res = await fetch(`https://api.hackertarget.com/traceroute/?q=${ip}`);
-    const txt = await res.text();
-    cards.push({ title: "HackerTarget Traceroute", rows: [{ k: "Trasa", v: txt.trim().slice(0, 500) || "brak" }] });
-  } catch {}
-
-  // HackerTarget Ping (darmowe, bez klucza) — nowe info o hoście
-  try {
-    const res = await fetch(`https://api.hackertarget.com/nping/?q=${ip}`);
-    const txt = await res.text();
-    cards.push({ title: "HackerTarget Ping", rows: [{ k: "Ping", v: txt.trim().slice(0, 300) || "brak" }] });
-  } catch {}
-
   // HackerTarget HTTP Headers (darmowe, bez klucza) — nowe info o hoście
   try {
     const res = await fetch(`https://api.hackertarget.com/httpheaders/?q=${ip}`);
     const txt = await res.text();
     cards.push({ title: "HackerTarget HTTP Headers", rows: [{ k: "Nagłówki", v: txt.trim().slice(0, 500) || "brak" }] });
-  } catch {}
-
-  // HackerTarget DNS Lookup (darmowe, bez klucza) — nowe info o hoście
-  try {
-    const res = await fetch(`https://api.hackertarget.com/dnslookup/?q=${ip}`);
-    const txt = await res.text();
-    cards.push({ title: "HackerTarget DNS Lookup", rows: [{ k: "DNS", v: txt.trim().slice(0, 500) || "brak" }] });
-  } catch {}
-
-  // HackerTarget SSL Certificate (darmowe, bez klucza) — nowe info o hoście
-  try {
-    const res = await fetch(`https://api.hackertarget.com/sslcert/?q=${ip}`);
-    const txt = await res.text();
-    cards.push({ title: "HackerTarget SSL Cert", rows: [{ k: "SSL", v: txt.trim().slice(0, 500) || "brak" }] });
   } catch {}
 
   // HackerTarget Page Links (darmowe, bez klucza) — nowe info o hoście
