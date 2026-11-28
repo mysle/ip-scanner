@@ -90,7 +90,7 @@ async function scan(raw: string) {
     if (d.latitude && d.longitude) {
       cards.push({ title: "Mapa", rows: [{ k: "OSM", v: `<iframe src="https://www.openstreetmap.org/export/embed.html?bbox=${d.longitude-0.5},${d.latitude-0.5},${d.longitude+0.5},${d.latitude+0.5}&layer=mapnik&marker=${d.latitude},${d.longitude}"></iframe>` }] });
     }
-  } catch (e) { cards.push({ title: "ipapi.co", rows: [{ k: "błąd", v: String(e) }] }); }
+  } catch {}
 
   // ipwho.is
   try {
