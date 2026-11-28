@@ -1,6 +1,6 @@
 type Card = { title: string; rows: { k: string; v: string }[] };
 
-const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
+const $ = <T extends HTMLElement>(sel: string) => document.querySelector(sel) as T;
 
 function isIP(s: string): boolean {
   return /^\d{1,3}(\.\d{1,3}){3}$/.test(s) || /^[0-9a-fA-F:]+$/.test(s) && s.includes(":");
