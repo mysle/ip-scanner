@@ -183,6 +183,20 @@ async function scan(raw: string) {
     ]});
   } catch {}
 
+  // my-ip.io (darmowe)
+  try {
+    const d = await fetchJson(`https://api.my-ip.io/v2/ip.json?ip=${ip}`);
+    cards.push({ title: "my-ip.io", rows: [
+      { k: "IP", v: d.ip ?? "—" },
+      { k: "Kraj", v: `${d.country?.name ?? "—"} (${d.country?.code ?? ""})` },
+      { k: "Region", v: d.region?.name ?? "—" },
+      { k: "Miasto", v: d.city ?? "—" },
+      { k: "Lat/Lon", v: `${d.location?.latitude}, ${d.location?.longitude}` },
+      { k: "ASN", v: d.asn?.asn ?? "—" },
+      { k: "Org", v: d.asn?.organization ?? "—" },
+    ]});
+  } catch {}
+
   // freegeoip.app (darmowe)
   try {
     const d = await fetchJson(`https://freegeoip.app/json/${ip}`);
