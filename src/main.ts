@@ -183,6 +183,20 @@ async function scan(raw: string) {
     ]});
   } catch {}
 
+  // ipwhois.app (darmowe)
+  try {
+    const d = await fetchJson(`https://ipwhois.app/json/${ip}`);
+    cards.push({ title: "ipwhois.app", rows: [
+      { k: "IP", v: d.ip ?? "—" },
+      { k: "Kraj", v: `${d.country ?? "—"} (${d.country_code ?? ""})` },
+      { k: "Region", v: d.region ?? "—" },
+      { k: "Miasto", v: d.city ?? "—" },
+      { k: "ISP", v: d.isp ?? "—" },
+      { k: "Org", v: d.org ?? "—" },
+      { k: "ASN", v: d.asn ?? "—" },
+    ]});
+  } catch {}
+
   // ip-api.io (darmowe)
   try {
     const d = await fetchJson(`https://ip-api.io/json/${ip}`);
