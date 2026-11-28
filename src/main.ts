@@ -383,13 +383,6 @@ async function scan(raw: string) {
     cards.push({ title: "Cloudflare Trace", rows: [{ k: "Trace", v: txt.trim().slice(0, 500) || "brak" }] });
   } catch {}
 
-  // HackerTarget Zone Transfer (darmowe, bez klucza) — nowe info o hoście
-  try {
-    const res = await fetch(`https://api.hackertarget.com/zone/?q=${ip}`);
-    const txt = await res.text();
-    cards.push({ title: "HackerTarget Zone", rows: [{ k: "Zone", v: txt.trim().slice(0, 500) || "brak" }] });
-  } catch {}
-
   // seeip.org GeoIP (darmowe, bez klucza) — nowe info o hoście
   try {
     const d = await fetchJson(`https://api.seeip.org/geoip/${ip}`);
