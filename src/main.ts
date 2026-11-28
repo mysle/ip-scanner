@@ -200,14 +200,19 @@ async function scan(raw: string) {
 
   // Shodan InternetDB (free, no key)
   try {
-    const d = await fetchJson(`https://internetdb.shodan.io/${ip}`);
-    cards.push({ title: "Shodan InternetDB", rows: [
-      { k: "Porty", v: (d.ports || []).join(", ") || "—" },
-      { k: "Hostnames", v: (d.hostnames || []).join(", ") || "—" },
-      { k: "Tagi", v: (d.tags || []).join(", ") || "—" },
-      { k: "CVE", v: (d.vulns || []).join(", ") || "—" },
-      { k: "CPE", v: (d.cpes || []).join(", ") || "—" },
-    ]});
+    const res = await fetch(`https://internetdb.shodan.io/${ip}`);
+    if (res.status === 404) {
+      cards.push({ title: "Shodan InternetDB", rows: [{ k: "Info", v: "Brak danych w Shodan dla tego IP" }] });
+    } else {
+      const d = await res.json();
+      cards.push({ title: "Shodan InternetDB", rows: [
+        { k: "Porty", v: (d.ports || []).join(", ") || "—" },
+        { k: "Hostnames", v: (d.hostnames || []).join(", ") || "—" },
+        { k: "Tagi", v: (d.tags || []).join(", ") || "—" },
+        { k: "CVE", v: (d.vulns || []).join(", ") || "—" },
+        { k: "CPE", v: (d.cpes || []).join(", ") || "—" },
+      ]});
+    }
   } catch {}
 
   renderCards(cards);
