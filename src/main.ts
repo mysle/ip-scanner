@@ -204,12 +204,6 @@ async function scan(raw: string) {
     cards.push({ title: "myip.com", rows: [{ k: "Twoje IP", v: d.ip ?? "—" }, { k: "Kraj", v: d.cc ?? "—" }] });
   } catch {}
 
-  // ipify (darmowe)
-  try {
-    const d = await fetchJson(`https://api.ipify.org?format=json`);
-    cards.push({ title: "ipify", rows: [{ k: "Twoje IP", v: d.ip ?? "—" }] });
-  } catch {}
-
   // my-ip.io (darmowe)
   try {
     const d = await fetchJson(`https://api.my-ip.io/v2/ip.json?ip=${ip}`);
@@ -348,18 +342,134 @@ async function scan(raw: string) {
     cards.push({ title: "HackerTarget Reverse DNS", rows: [{ k: "Hostnames", v: txt.trim() || "brak" }] });
   } catch {}
 
-  // HackerTarget WHOIS (darmowe, bez klucza) — nowe info o hoście
+  // HackerTarget GeoIP (darmowe, bez klucza) — nowe info o hoście
   try {
-    const res = await fetch(`https://api.hackertarget.com/whois/?q=${ip}`);
+    const res = await fetch(`https://api.hackertarget.com/geoip/?q=${ip}`);
     const txt = await res.text();
-    cards.push({ title: "HackerTarget WHOIS", rows: [{ k: "WHOIS", v: txt.trim().slice(0, 500) || "brak" }] });
+    cards.push({ title: "HackerTarget GeoIP", rows: [{ k: "GeoIP", v: txt.trim() || "brak" }] });
   } catch {}
 
-  // HackerTarget TCP port scan (darmowe, bez klucza) — nowe info o hoście
+  // HackerTarget Traceroute (darmowe, bez klucza) — nowe info o hoście
   try {
-    const res = await fetch(`https://api.hackertarget.com/tcpportscan/?q=${ip}`);
+    const res = await fetch(`https://api.hackertarget.com/traceroute/?q=${ip}`);
     const txt = await res.text();
-    cards.push({ title: "HackerTarget TCP Port Scan", rows: [{ k: "Porty", v: txt.trim().slice(0, 500) || "brak" }] });
+    cards.push({ title: "HackerTarget Traceroute", rows: [{ k: "Trasa", v: txt.trim().slice(0, 500) || "brak" }] });
+  } catch {}
+
+  // HackerTarget Ping (darmowe, bez klucza) — nowe info o hoście
+  try {
+    const res = await fetch(`https://api.hackertarget.com/nping/?q=${ip}`);
+    const txt = await res.text();
+    cards.push({ title: "HackerTarget Ping", rows: [{ k: "Ping", v: txt.trim().slice(0, 300) || "brak" }] });
+  } catch {}
+
+  // HackerTarget HTTP Headers (darmowe, bez klucza) — nowe info o hoście
+  try {
+    const res = await fetch(`https://api.hackertarget.com/httpheaders/?q=${ip}`);
+    const txt = await res.text();
+    cards.push({ title: "HackerTarget HTTP Headers", rows: [{ k: "Nagłówki", v: txt.trim().slice(0, 500) || "brak" }] });
+  } catch {}
+
+  // HackerTarget DNS Lookup (darmowe, bez klucza) — nowe info o hoście
+  try {
+    const res = await fetch(`https://api.hackertarget.com/dnslookup/?q=${ip}`);
+    const txt = await res.text();
+    cards.push({ title: "HackerTarget DNS Lookup", rows: [{ k: "DNS", v: txt.trim().slice(0, 500) || "brak" }] });
+  } catch {}
+
+  // HackerTarget SSL Certificate (darmowe, bez klucza) — nowe info o hoście
+  try {
+    const res = await fetch(`https://api.hackertarget.com/sslcert/?q=${ip}`);
+    const txt = await res.text();
+    cards.push({ title: "HackerTarget SSL Cert", rows: [{ k: "SSL", v: txt.trim().slice(0, 500) || "brak" }] });
+  } catch {}
+
+  // HackerTarget Page Links (darmowe, bez klucza) — nowe info o hoście
+  try {
+    const res = await fetch(`https://api.hackertarget.com/pagelinks/?q=${ip}`);
+    const txt = await res.text();
+    cards.push({ title: "HackerTarget Page Links", rows: [{ k: "Linki", v: txt.trim().slice(0, 500) || "brak" }] });
+  } catch {}
+
+  // HackerTarget Host Search (darmowe, bez klucza) — nowe info o hoście
+  try {
+    const res = await fetch(`https://api.hackertarget.com/hostsearch/?q=${ip}`);
+    const txt = await res.text();
+    cards.push({ title: "HackerTarget Host Search", rows: [{ k: "Hosty", v: txt.trim().slice(0, 500) || "brak" }] });
+  } catch {}
+
+  // HackerTarget MTR (darmowe, bez klucza) — nowe info o hoście
+  try {
+    const res = await fetch(`https://api.hackertarget.com/mtr/?q=${ip}`);
+    const txt = await res.text();
+    cards.push({ title: "HackerTarget MTR", rows: [{ k: "MTR", v: txt.trim().slice(0, 500) || "brak" }] });
+  } catch {}
+
+  // seeip.org JSON (darmowe, bez klucza) — nowe info o hoście
+  try {
+    const d = await fetchJson(`https://api.seeip.org/json`);
+    cards.push({ title: "seeip.org JSON", rows: [
+      { k: "IP", v: d.ip ?? "—" },
+      { k: "Kraj", v: `${d.country ?? "—"} (${d.country_code ?? ""})` },
+      { k: "Region", v: d.region ?? "—" },
+      { k: "Miasto", v: d.city ?? "—" },
+      { k: "Lat/Lon", v: `${d.latitude}, ${d.longitude}` },
+      { k: "Strefa czasowa", v: d.timezone ?? "—" },
+    ]});
+  } catch {}
+
+  // Cloudflare trace (darmowe, bez klucza) — nowe info o hoście
+  try {
+    const res = await fetch(`https://www.cloudflare.com/cdn-cgi/trace`);
+    const txt = await res.text();
+    cards.push({ title: "Cloudflare Trace", rows: [{ k: "Trace", v: txt.trim().slice(0, 500) || "brak" }] });
+  } catch {}
+
+  // HackerTarget Zone Transfer (darmowe, bez klucza) — nowe info o hoście
+  try {
+    const res = await fetch(`https://api.hackertarget.com/zone/?q=${ip}`);
+    const txt = await res.text();
+    cards.push({ title: "HackerTarget Zone", rows: [{ k: "Zone", v: txt.trim().slice(0, 500) || "brak" }] });
+  } catch {}
+
+  // seeip.org GeoIP (darmowe, bez klucza) — nowe info o hoście
+  try {
+    const d = await fetchJson(`https://api.seeip.org/geoip/${ip}`);
+    cards.push({ title: "seeip.org GeoIP", rows: [
+      { k: "IP", v: d.ip ?? "—" },
+      { k: "Kraj", v: `${d.country ?? "—"} (${d.country_code ?? ""})` },
+      { k: "Region", v: d.region ?? "—" },
+      { k: "Miasto", v: d.city ?? "—" },
+      { k: "Lat/Lon", v: `${d.latitude}, ${d.longitude}` },
+      { k: "Strefa czasowa", v: d.timezone ?? "—" },
+    ]});
+  } catch {}
+
+  // ipapi.co (own IP) (darmowe, bez klucza) — nowe info o hoście
+  try {
+    const d = await fetchJson(`https://ipapi.co/json/`);
+    cards.push({ title: "ipapi.co (own IP)", rows: [
+      { k: "IP", v: d.ip ?? "—" },
+      { k: "Miasto", v: d.city ?? "—" },
+      { k: "Region", v: d.region ?? "—" },
+      { k: "Kraj", v: `${d.country_name ?? "—"} (${d.country_code ?? ""})` },
+      { k: "ASN", v: d.asn ?? "—" },
+      { k: "Organizacja", v: d.org ?? "—" },
+    ]});
+  } catch {}
+
+  // ipinfo.io (own IP) (darmowe, bez klucza) — nowe info o hoście
+  try {
+    const d = await fetchJson(`https://ipinfo.io/json`);
+    cards.push({ title: "ipinfo.io (own IP)", rows: [
+      { k: "IP", v: d.ip ?? "—" },
+      { k: "Miasto", v: d.city ?? "—" },
+      { k: "Region", v: d.region ?? "—" },
+      { k: "Kraj", v: d.country ?? "—" },
+      { k: "Lokalizacja", v: d.loc ?? "—" },
+      { k: "Org", v: d.org ?? "—" },
+      { k: "Czas", v: d.timezone ?? "—" },
+    ]});
   } catch {}
 
   // Shodan InternetDB (free, no key)
