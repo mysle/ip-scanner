@@ -183,6 +183,21 @@ async function scan(raw: string) {
     ]});
   } catch {}
 
+  // ip2location.io (demo key, darmowe)
+  try {
+    const d = await fetchJson(`https://api.ip2location.io/?ip=${ip}&key=demo`);
+    cards.push({ title: "ip2location.io", rows: [
+      { k: "IP", v: d.ip ?? "—" },
+      { k: "Kraj", v: `${d.country_name ?? "—"} (${d.country_code ?? ""})` },
+      { k: "Region", v: d.region_name ?? "—" },
+      { k: "Miasto", v: d.city_name ?? "—" },
+      { k: "Lat/Lon", v: `${d.latitude}, ${d.longitude}` },
+      { k: "Strefa czasowa", v: d.time_zone ?? "—" },
+      { k: "ASN", v: d.asn ?? "—" },
+      { k: "Org", v: d.as ?? "—" },
+    ]});
+  } catch {}
+
   // ipify (darmowe)
   try {
     const d = await fetchJson(`https://api.ipify.org?format=json`);
