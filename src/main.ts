@@ -382,30 +382,19 @@ async function scan(raw: string) {
     ]});
   } catch {}
 
-  // ipapi.co (own IP) (darmowe, bez klucza) — nowe info o hoście
+  // ipwho.is (own IP) (darmowe, bez klucza) — nowe info o hoście
   try {
-    const d = await fetchJson(`https://ipapi.co/json/`);
-    cards.push({ title: "ipapi.co (own IP)", rows: [
+    const d = await fetchJson(`https://ipwho.is/`);
+    if (d.success) cards.push({ title: "ipwho.is (own IP)", rows: [
       { k: "IP", v: d.ip ?? "—" },
-      { k: "Miasto", v: d.city ?? "—" },
+      { k: "Typ", v: d.type ?? "—" },
+      { k: "Kraj", v: `${d.country ?? "—"} (${d.country_code ?? ""})` },
       { k: "Region", v: d.region ?? "—" },
-      { k: "Kraj", v: `${d.country_name ?? "—"} (${d.country_code ?? ""})` },
-      { k: "ASN", v: d.asn ?? "—" },
-      { k: "Organizacja", v: d.org ?? "—" },
-    ]});
-  } catch {}
-
-  // ipinfo.io (own IP) (darmowe, bez klucza) — nowe info o hoście
-  try {
-    const d = await fetchJson(`https://ipinfo.io/json`);
-    cards.push({ title: "ipinfo.io (own IP)", rows: [
-      { k: "IP", v: d.ip ?? "—" },
       { k: "Miasto", v: d.city ?? "—" },
-      { k: "Region", v: d.region ?? "—" },
-      { k: "Kraj", v: d.country ?? "—" },
-      { k: "Lokalizacja", v: d.loc ?? "—" },
-      { k: "Org", v: d.org ?? "—" },
-      { k: "Czas", v: d.timezone ?? "—" },
+      { k: "Lat/Lon", v: `${d.latitude}, ${d.longitude}` },
+      { k: "ASN", v: d.connection?.asn ?? "—" },
+      { k: "Org", v: d.connection?.org ?? "—" },
+      { k: "ISP", v: d.connection?.isp ?? "—" },
     ]});
   } catch {}
 
