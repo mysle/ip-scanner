@@ -382,19 +382,24 @@ async function scan(raw: string) {
     ]});
   } catch {}
 
-  // ipwho.is (own IP) (darmowe, bez klucza) — nowe info o hoście
+  // ip-api.com (own IP) (darmowe, bez klucza) — więcej info o IP
   try {
-    const d = await fetchJson(`https://ipwho.is/`);
-    if (d.success) cards.push({ title: "ipwho.is (own IP)", rows: [
-      { k: "IP", v: d.ip ?? "—" },
-      { k: "Typ", v: d.type ?? "—" },
-      { k: "Kraj", v: `${d.country ?? "—"} (${d.country_code ?? ""})` },
-      { k: "Region", v: d.region ?? "—" },
+    const d = await fetchJson(`http://ip-api.com/json/?fields=status,message,country,countryCode,region,regionName,city,zip,lat,lon,timezone,isp,org,as,reverse,mobile,proxy,hosting,query`);
+    if (d.status === "success") cards.push({ title: "ip-api.com (own IP)", rows: [
+      { k: "IP", v: d.query ?? "—" },
+      { k: "Kraj", v: `${d.country ?? "—"} (${d.countryCode ?? ""})` },
+      { k: "Region", v: d.regionName ?? "—" },
       { k: "Miasto", v: d.city ?? "—" },
-      { k: "Lat/Lon", v: `${d.latitude}, ${d.longitude}` },
-      { k: "ASN", v: d.connection?.asn ?? "—" },
-      { k: "Org", v: d.connection?.org ?? "—" },
-      { k: "ISP", v: d.connection?.isp ?? "—" },
+      { k: "Kod pocztowy", v: d.zip ?? "—" },
+      { k: "Lat/Lon", v: `${d.lat}, ${d.lon}` },
+      { k: "Strefa czasowa", v: d.timezone ?? "—" },
+      { k: "ISP", v: d.isp ?? "—" },
+      { k: "Org", v: d.org ?? "—" },
+      { k: "ASN", v: d.as ?? "—" },
+      { k: "Reverse (host)", v: d.reverse ?? "—" },
+      { k: "Mobile", v: String(d.mobile) },
+      { k: "Proxy", v: String(d.proxy) },
+      { k: "Hosting", v: String(d.hosting) },
     ]});
   } catch {}
 
