@@ -403,6 +403,21 @@ async function scan(raw: string) {
     ]});
   } catch {}
 
+  // ip2location.io (own IP) (demo key, darmowe) — więcej info o IP
+  try {
+    const d = await fetchJson(`https://api.ip2location.io/?key=demo`);
+    cards.push({ title: "ip2location.io (own IP)", rows: [
+      { k: "IP", v: d.ip ?? "—" },
+      { k: "Kraj", v: `${d.country_name ?? "—"} (${d.country_code ?? ""})` },
+      { k: "Region", v: d.region_name ?? "—" },
+      { k: "Miasto", v: d.city_name ?? "—" },
+      { k: "Lat/Lon", v: `${d.latitude}, ${d.longitude}` },
+      { k: "Strefa czasowa", v: d.time_zone ?? "—" },
+      { k: "ASN", v: d.asn ?? "—" },
+      { k: "Org", v: d.as ?? "—" },
+    ]});
+  } catch {}
+
   // Shodan InternetDB (free, no key)
   try {
     const res = await fetch(`https://internetdb.shodan.io/${ip}`);
@@ -418,6 +433,147 @@ async function scan(raw: string) {
         { k: "CPE", v: (d.cpes || []).join(", ") || "—" },
       ]});
     }
+  } catch {}
+
+  // iplocate.io (darmowe, bez klucza) — dodatkowe info o IP
+  try {
+    const d = await fetchJson(`https://api.iplocate.io/api/lookup/${ip}`);
+    cards.push({ title: "iplocate.io", rows: [
+      { k: "IP", v: d.ip ?? "—" },
+      { k: "Kraj", v: `${d.country ?? "—"} (${d.country_code ?? ""})` },
+      { k: "Region", v: d.subdivision ?? d.region ?? "—" },
+      { k: "Miasto", v: d.city ?? "—" },
+      { k: "Lat/Lon", v: `${d.latitude}, ${d.longitude}` },
+      { k: "Strefa czasowa", v: d.time_zone ?? "—" },
+      { k: "ASN", v: d.asn?.asn ?? d.asn ?? "—" },
+      { k: "Org", v: d.asn?.name ?? d.organization ?? "—" },
+      { k: "Kod pocztowy", v: d.postal_code ?? "—" },
+    ]});
+  } catch {}
+
+  // RIPE Stat (darmowe, bez klucza) — WHOIS / routing info
+  try {
+    const d = await fetchJson(`https://stat.ripe.net/data/whois/data.json?resource=${ip}`);
+    const obj = d?.data?.records?.[0] ?? [];
+    const rows: { k: string; v: string }[] = [];
+    for (const r of obj) {
+      const key = r.key ?? r.type ?? "info";
+      const val = Array.isArray(r.value) ? r.value.join(", ") : (r.value ?? "");
+      if (val) rows.push({ k: key, v: val });
+    }
+    if (rows.length) cards.push({ title: "RIPE Stat WHOIS", rows: rows.slice(0, 25) });
+  } catch {}
+
+  // ipify (darmowe, bez klucza) — własne IP
+  try {
+    const d = await fetchJson(`https://api.ipify.org?format=json`);
+    cards.push({ title: "ipify", rows: [{ k: "Twoje IP", v: d.ip ?? "—" }] });
+  } catch {}
+
+  // ip2c.org (darmowe, bez klucza) — kraj z IP
+  try {
+    const res = await fetch(`https://ip2c.org/${ip}`);
+    const txt = await res.text();
+    const parts = txt.split(";");
+    if (parts[0] === "1") {
+      cards.push({ title: "ip2c.org", rows: [
+        { k: "Status", v: parts[0] },
+        { k: "Kod kraju (2)", v: parts[1] ?? "—" },
+        { k: "Kod kraju (3)", v: parts[2] ?? "—" },
+        { k: "Nazwa kraju", v: parts[3] ?? "—" },
+      ]});
+    }
+  } catch {}
+
+  // Tor exit node check (darmowe, bez klucza)
+  try {
+    const res = await fetch("https://check.torproject.org/torbulkexitlist");
+    const txt = await res.text();
+    const isTor = txt.split("\\n").some(l => l.trim() === ip);
+    cards.push({ title: "Tor Exit Node", rows: [{ k: "Czy to exit node Tor", v: String(isTor) }] });
+  } catch {}
+
+  // ip.seeip.org (darmowe, bez klucza) — własne IP
+  try {
+    const d = await fetchJson(`https://ip.seeip.org/json`);
+    cards.push({ title: "ip.seeip.org", rows: [
+      { k: "IP", v: d.ip ?? "—" },
+      { k: "Kraj", v: `${d.country ?? "—"} (${d.country_code ?? ""})` },
+      { k: "Region", v: d.region ?? "—" },
+      { k: "Miasto", v: d.city ?? "—" },
+      { k: "Lat/Lon", v: `${d.latitude}, ${d.longitude}` },
+      { k: "Strefa czasowa", v: d.timezone ?? "—" },
+    ]});
+  } catch {}
+
+  // checkip.amazonaws.com (darmowe, bez klucza) — własne IP
+  try {
+    const res = await fetch("https://checkip.amazonaws.com");
+    const txt = await res.text();
+    cards.push({ title: "checkip.amazonaws.com", rows: [{ k: "Twoje IP", v: txt.trim() || "—" }] });
+  } catch {}
+
+  // ipgeolocation.io (darmowe demo, bez klucza) — dodatkowe info o IP
+  try {
+    const d = await fetchJson(`https://api.ipgeolocation.io/ipgeo?ip=${ip}`);
+    cards.push({ title: "ipgeolocation.io", rows: [
+      { k: "IP", v: d.ip ?? "—" },
+      { k: "Kraj", v: `${d.country_name ?? "—"} (${d.country_code2 ?? ""})` },
+      { k: "Region", v: d.state_prov ?? "—" },
+      { k: "Miasto", v: d.city ?? "—" },
+      { k: "Lat/Lon", v: `${d.latitude}, ${d.longitude}` },
+      { k: "Strefa czasowa", v: d.time_zone?.name ?? "—" },
+      { k: "ISP", v: d.isp ?? "—" },
+      { k: "Org", v: d.organization ?? "—" },
+      { k: "ASN", v: d.asn ?? "—" },
+      { k: "Waluta", v: d.currency?.name ?? "—" },
+      { k: "Języki", v: d.languages ?? "—" },
+      { k: "Kod pocztowy", v: d.zipcode ?? "—" },
+    ]});
+  } catch {}
+
+  // ipdata.co (darmowe, bez klucza, limitowane) — dodatkowe info o IP
+  try {
+    const d = await fetchJson(`https://api.ipdata.co/${ip}?api-key=test`);
+    cards.push({ title: "ipdata.co", rows: [
+      { k: "IP", v: d.ip ?? "—" },
+      { k: "Kraj", v: `${d.country_name ?? "—"} (${d.country_code ?? ""})` },
+      { k: "Region", v: d.region ?? "—" },
+      { k: "Miasto", v: d.city ?? "—" },
+      { k: "Lat/Lon", v: `${d.latitude}, ${d.longitude}` },
+      { k: "Strefa czasowa", v: d.time_zone?.name ?? "—" },
+      { k: "ASN", v: d.asn?.asn ?? "—" },
+      { k: "Org", v: d.asn?.name ?? "—" },
+      { k: "ISP", v: d.asn?.domain ?? "—" },
+      { k: "Waluta", v: d.currency?.name ?? "—" },
+      { k: "Języki", v: d.languages ?? "—" },
+      { k: "Kod pocztowy", v: d.postal ?? "—" },
+      { k: "Tor", v: String(d.threat?.is_tor) },
+      { k: "Proxy", v: String(d.threat?.is_proxy) },
+      { k: "Anonim", v: String(d.threat?.is_anonymous) },
+      { k: "Znany atakujący", v: String(d.threat?.is_known_attacker) },
+      { k: "Znany abuzer", v: String(d.threat?.is_known_abuser) },
+    ]});
+  } catch {}
+
+  // ipqualityscore (darmowe demo, bez klucza) — fraud/proxy detection
+  try {
+    const d = await fetchJson(`https://ipqualityscore.com/api/json/ip/test/${ip}`);
+    cards.push({ title: "ipqualityscore", rows: [
+      { k: "IP", v: d.ip ?? "—" },
+      { k: "Kraj", v: `${d.country_code ?? "—"}` },
+      { k: "Region", v: d.region ?? "—" },
+      { k: "Miasto", v: d.city ?? "—" },
+      { k: "ISP", v: d.ISP ?? "—" },
+      { k: "Org", v: d.organization ?? "—" },
+      { k: "ASN", v: d.ASN ?? "—" },
+      { k: "Proxy", v: String(d.proxy) },
+      { k: "VPN", v: String(d.vpn) },
+      { k: "Tor", v: String(d.tor) },
+      { k: "Bot", v: String(d.bot_status) },
+      { k: "Ostatnio widziany", v: d.recent_abuse ?? "—" },
+      { k: "Wynik oszustwa", v: String(d.fraud_score) },
+    ]});
   } catch {}
 
   renderCards(cards);
