@@ -1,8 +1,20 @@
 # IP Scanner — rozszerzony skaner IP
 
 Aplikacja webowa (TypeScript + Vite) działająca jak rozszerzony nmap dla adresów IP/IPv6.
-Wpisujesz IP i dostajesz: geolokalizację, ASN/ISP, WHOIS/RDAP, reverse DNS, wykrywanie proxy/VPN/hostingu itd.
-Wszystko przez darmowe API (bez kluczy): ipapi.co, ip-api.com, ipwho.is, rdap.org, Google DoH, OpenStreetMap.
+Wpisujesz IP lub domenę i dostajesz: geolokalizację, ASN/ISP, WHOIS/RDAP, reverse DNS, wykrywanie proxy/VPN/hostingu itd.
+
+## Co pokazuje skaner
+
+- **Podsumowanie celu** — najważniejsze fakty w jednej karcie na górze (IP, PTR, kraj, ASN/operator, prefix, RIR, abuse, ryzyko, otwarte porty, CVE, liczba domen na IP, pulsy OTX, peering, dane domeny).
+- **BGP / routing** — RIPEstat (prefix, status routingu, widoczność RIS, origins, more/less specifics, RPKI, sąsiedzi ASN, kontakty abuse) oraz Team Cymru przez Google DoH (pochodzenie ASN, nazwa i rejestr ASN).
+- **Peering** — PeeringDB (typ sieci, ruch, prefiksy, IX-y i facility wraz z prędkościami portów).
+- **Reputacja / zagrożenia** — AlienVault OTX (pulsy, malware, adwersarze, tagi, walidacja Tor) oraz IPQuery (VPN/Tor/Proxy/Datacenter/Mobile, risk score).
+- **Passive DNS / OSINT** — reverse IP oraz subdomeny z HackerTarget, certyfikaty z crt.sh.
+- **Domena** — RDAP (rejestrator, daty, status, nameservery, DNSSEC), rekordy DNS A/AAAA/MX/TXT/NS/CAA/SOA i DMARC.
+- **Linki do dalszej analizy** — Shodan, Censys, VirusTotal, AbuseIPDB, GreyNoise, URLScan, BGP.tools, PeeringDB, crt.sh, SecurityTrails, MXToolbox.
+- **Klasyczne źródła geo / hosta** — ipapi.co, ip-api.com, ipwho.is, ipinfo.io, geojs.io, ipapi.is, Shodan InternetDB i inne.
+
+Wszystko działa po stronie przeglądarki, wyłącznie na darmowych źródłach bez kluczy API i z włączonym CORS. Dane z API są escapowane przy renderowaniu (ochrona przed XSS).
 
 ## Uruchomienie
 
