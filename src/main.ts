@@ -1,21 +1,25 @@
 // ============================================================
-// app.ts — IP OSINT / Recon tool (v3 — enhanced)
-// Nowe: URLhaus, ThreatFox, BGPView, Wayback, OTX-domain
-// Poprawione: summary z flagą/wiek-iem risk, kategoryzacja kart
+// app.ts — IP OSINT / Recon tool (v4 — full rewrite)
+// Cel: maksymalna ilość KLUCZOWYCH danych z każdego źródła,
+// walidacja odpowiedzi (żadnych "undefined [object Object]"),
+// konsensus między źródłami, werdykt ryzyka i priorytety.
 // ============================================================
 
-type Row = { k: string; v: string; html?: boolean };
-type Card = { title: string; rows: Row[] };
+type RowCls = "bad" | "warn" | "good";
+type Row = { k: string; v: string; html?: boolean; cls?: RowCls };
+type Card = { title: string; rows: Row[]; cat?: string };
+type SrcStat = { name: string; ok: boolean; ms: number };
 type SubdomainHit = { name: string; ips: string[]; cname?: string; service?: string; dangling?: boolean };
 type CveMeta = {
   id: string; cvss?: number; severity?: string; epss?: number; percentile?: number;
   title?: string; description?: string; cwe?: string; published?: string; refs?: string[];
+  risk?: number;
 };
 
 type Facts = {
   ip?: string; hostname?: string; ptr?: string; country?: string; city?: string;
   asn?: string; asnName?: string; prefix?: string; rir?: string;
-  abuse?: string[]; risk?: string[]; riskScore?: number;
+  abuse?: string[]; risk?: string[]; riskScore?: number; verdict?: string;
   openPorts?: number[]; cves?: string[]; hostnames?: string[];
   reverseIpCount?: number; otxPulses?: number;
   peeringIx?: number; peeringFac?: number; peeringName?: string;
@@ -32,16 +36,19 @@ type Facts = {
   entryPoints?: string[]; riskyServices?: string[]; webUrls?: string[];
   robotsDisallow?: string[]; sitemaps?: string[]; securityTxt?: string[];
   bgpOrigins?: string[]; bgpMoas?: boolean; cpes?: string[];
-  abuseipdbScore?: number; abuseipdbReports?: number;
+  abuseipdbScore?: number; abuseipdbReports?: number; abuseipdbCats?: string[];
   rdapHandle?: string; rdapName?: string; rdapType?: string;
   ipRangeStart?: string; ipRangeEnd?: string;
   timezone?: string; continent?: string;
   urlhausUrls?: string[]; threatfoxIocs?: { ioc: string; malware: string }[];
-  waybackUrls?: string[];
+  waybackUrls?: string[]; waybackInteresting?: string[];
+  greynoise?: { noise: boolean; riot: boolean; classification?: string; name?: string; actor?: string; lastSeen?: string };
   _countryVotes?: Record<string, number>;
   _asnVotes?: Record<string, number>;
+  _src?: SrcStat[];
 };
 
+// ─── DOM / podstawowe ────────────────────────────────────────
 const $ = <T extends HTMLElement>(sel: string) => document.querySelector(sel) as T;
 
 function isIP(s: string): boolean {
@@ -60,6 +67,26 @@ function flagEmoji(cc?: string): string {
   const u = (c: string) => c.toUpperCase().charCodeAt(0) - a;
   if (u(cc[0]) < 0 || u(cc[0]) > 25 || u(cc[1]) < 0 || u(cc[1]) > 25) return "";
   return String.fromCodePoint(A + u(cc[0]), A + u(cc[1]));
+}
+
+// ─── Bezpieczne ekstraktory (NIGDY nie zwracają śmieci) ─────
+function asObj(v: unknown): Record<string, any> {
+  return v && typeof v === "object" && !Array.isArray(v) ? v as Record<string, any> : {};
+}
+function asArr(v: unknown): any[] { return Array.isArray(v) ? v : []; }
+function str(v: unknown, max = 500): string {
+  if (v === undefined || v === null) return "";
+  const s = typeof v === "string" ? v : (typeof v === "number" || typeof v === "boolean" ? String(v) : "");
+  return s.slice(0, max);
+}
+function num(v: unknown): number | undefined {
+  const n = typeof v === "string" ? Number(v) : (typeof v === "number" ? v : NaN);
+  return Number.isFinite(n) ? n : undefined;
+}
+function pick(d: any, path: string[]): any {
+  let cur = d;
+  for (const p of path) { if (!cur || typeof cur !== "object") return undefined; cur = cur[p]; }
+  return cur;
 }
 
 function expandIPv6(ip: string): string | null {
@@ -90,22 +117,19 @@ function cymruOriginName(ip: string): string | null {
 }
 
 async function resolveDomain(domain: string): Promise<string> {
-  try {
-    const d = await fetch(`https://dns.google/resolve?name=${encodeURIComponent(domain)}&type=A`).then(r => r.json());
-    const a = d.Answer?.find((x: any) => x.type === 1);
-    if (a) return a.data;
-  } catch {}
-  try {
-    const d = await fetch(`https://dns.google/resolve?name=${encodeURIComponent(domain)}&type=AAAA`).then(r => r.json());
-    const a = d.Answer?.find((x: any) => x.type === 28);
-    if (a) return a.data;
-  } catch {}
+  for (const type of ["A", "AAAA"]) {
+    try {
+      const d = asObj(await fetchJson(`https://dns.google/resolve?name=${encodeURIComponent(domain)}&type=${type}`));
+      const a = asArr(d.Answer).find((x: any) => Number(x.type) === (type === "A" ? 1 : 28));
+      if (a && str(a.data)) return str(a.data);
+    } catch {}
+  }
   return domain;
 }
 
 async function fetchJson(url: string): Promise<any> {
   const res = await fetch(url);
-  if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
+  if (!res.ok) throw new Error(`${res.status}`);
   return res.json();
 }
 
@@ -116,34 +140,63 @@ async function fetchWithTimeout(url: string, timeoutMs = 15000): Promise<Respons
   finally { clearTimeout(timer); }
 }
 
-async function getJson(url: string): Promise<any | null> {
+// Rejestr źródeł: każde wywołanie getJson* liczy się do statystyk
+function srcPush(facts: Facts | null, name: string, ok: boolean, ms: number) {
+  if (!facts) return;
+  facts._src = facts._src || [];
+  facts._src.push({ name, ok, ms: Math.round(ms) });
+}
+async function getJson(url: string, facts: Facts | null = null, name = ""): Promise<any | null> {
+  const t0 = performance.now();
   try {
     const res = await fetchWithTimeout(url);
-    if (!res.ok) return null;
-    return await res.json();
-  } catch { return null; }
+    if (!res.ok) { srcPush(facts, name || url, false, performance.now() - t0); return null; }
+    const j = await res.json();
+    srcPush(facts, name || url, true, performance.now() - t0);
+    return j;
+  } catch { srcPush(facts, name || url, false, performance.now() - t0); return null; }
 }
-
-async function getJsonWithHeaders(url: string, headers: Record<string, string>): Promise<any | null> {
+async function getJsonWithHeaders(url: string, headers: Record<string, string>, facts: Facts | null = null, name = ""): Promise<any | null> {
+  const t0 = performance.now();
   const ctl = new AbortController();
   const timer = setTimeout(() => ctl.abort(), 15000);
   try {
     const res = await fetch(url, { signal: ctl.signal, headers });
-    if (!res.ok) return null;
-    return await res.json();
-  } catch { return null; }
+    if (!res.ok) { srcPush(facts, name || url, false, performance.now() - t0); return null; }
+    const j = await res.json();
+    srcPush(facts, name || url, true, performance.now() - t0);
+    return j;
+  } catch { srcPush(facts, name || url, false, performance.now() - t0); return null; }
+  finally { clearTimeout(timer); }
+}
+async function getText(url: string, facts: Facts | null = null, name = ""): Promise<string | null> {
+  const t0 = performance.now();
+  try {
+    const res = await fetchWithTimeout(url);
+    if (!res.ok) { srcPush(facts, name || url, false, performance.now() - t0); return null; }
+    const t = await res.text();
+    srcPush(facts, name || url, true, performance.now() - t0);
+    return t;
+  } catch { srcPush(facts, name || url, false, performance.now() - t0); return null; }
+}
+async function postJson(url: string, body: string, headers: Record<string, string> = {}, facts: Facts | null = null, name = ""): Promise<any | null> {
+  const t0 = performance.now();
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), 15000);
+  try {
+    const res = await fetch(url, { method: "POST", body, headers, signal: ctl.signal });
+    if (!res.ok) { srcPush(facts, name || url, false, performance.now() - t0); return null; }
+    const j = await res.json();
+    srcPush(facts, name || url, true, performance.now() - t0);
+    return j;
+  } catch { srcPush(facts, name || url, false, performance.now() - t0); return null; }
   finally { clearTimeout(timer); }
 }
 
-async function getText(url: string): Promise<string | null> {
-  try {
-    const res = await fetchWithTimeout(url);
-    if (!res.ok) return null;
-    return await res.text();
-  } catch { return null; }
-}
-
 function uniq<T>(values: T[]): T[] { return Array.from(new Set(values)); }
+function compact(parts: Array<string | undefined | null>, sep = ", "): string {
+  return parts.filter((p): p is string => !!p && p !== "—").join(sep) || "—";
+}
 
 async function mapLimit<T, R>(items: T[], limit: number, fn: (item: T, index: number) => Promise<R>): Promise<R[]> {
   const results = new Array<R>(items.length);
@@ -165,10 +218,14 @@ async function doh(name: string, type: string): Promise<any | null> {
 }
 
 function txtValues(response: any): string[] {
-  return (response?.Answer || [])
+  return asArr(asObj(response).Answer)
     .filter((a: any) => Number(a.type) === 16)
-    .map((a: any) => String(a.data || "").replace(/^"|"$/g, "").replace(/\\"/g, '"'))
+    .map((a: any) => str(a.data).replace(/^"|"$/g, "").replace(/\\"/g, '"'))
     .filter(Boolean);
+}
+
+function answersOfType(response: any, type: number): any[] {
+  return asArr(asObj(response).Answer).filter((a: any) => Number(a.type) === type);
 }
 
 function daysSince(dateStr?: string): number | undefined {
@@ -177,7 +234,6 @@ function daysSince(dateStr?: string): number | undefined {
   if (Number.isNaN(t)) return undefined;
   return Math.max(0, Math.round((Date.now() - t) / 86400000));
 }
-
 function daysUntil(dateStr?: string): number | undefined {
   if (!dateStr) return undefined;
   const t = Date.parse(dateStr);
@@ -187,57 +243,60 @@ function daysUntil(dateStr?: string): number | undefined {
 
 function findRegistrar(entities: any[] | undefined): string | undefined {
   for (const e of entities || []) {
-    if ((e.roles || []).includes("registrar")) {
-      const vcard = e?.vcardArray?.[1];
+    if (asArr(asObj(e).roles).includes("registrar")) {
+      const vcard = asObj(e)?.vcardArray?.[1];
       const fn = Array.isArray(vcard) ? vcard.find((x: any) => Array.isArray(x) && x[0] === "fn") : null;
-      if (fn?.[3]) return String(fn[3]);
+      const v = fn?.[3];
+      if (typeof v === "string" && v) return v;
     }
-    const nested = findRegistrar(e.entities);
+    const nested = findRegistrar(asArr(asObj(e).entities));
     if (nested) return nested;
   }
   return undefined;
 }
 
-// ─── Consensus ───────────────────────────────────────────────
+// ─── Konsensus ───────────────────────────────────────────────
 function vote(obj: Record<string, number> | undefined, key: string): Record<string, number> {
   const o = obj || {};
   o[key] = (o[key] || 0) + 1;
   return o;
 }
-function voteCountry(f: Facts, c?: string) {
-  if (!c || c.length > 40) return;
-  f._countryVotes = vote(f._countryVotes, c.toUpperCase());
-  if (!f.country) f.country = c;
+function voteCountry(f: Facts, c?: unknown) {
+  const s = str(c, 40);
+  if (!s) return;
+  f._countryVotes = vote(f._countryVotes, s.toUpperCase());
+  if (!f.country) f.country = s;
 }
-function voteAsn(f: Facts, a?: string) {
-  if (!a) return;
-  const n = String(a).replace(/^AS/i, "").trim();
+function voteAsn(f: Facts, a?: unknown) {
+  const n = str(a).replace(/^AS/i, "").trim().split(" ")[0];
   if (!/^\d+$/.test(n)) return;
   f._asnVotes = vote(f._asnVotes, n);
   if (!f.asn) f.asn = `AS${n}`;
 }
-function consensus(votes?: Record<string, number>): { top?: string; count: number; total: number; others: Array<[string, number]> } {
-  if (!votes) return { count: 0, total: 0, others: [] };
+function consensus(votes?: Record<string, number>): { top?: string; count: number; total: number; pct: number; others: Array<[string, number]> } {
+  if (!votes) return { count: 0, total: 0, pct: 0, others: [] };
   const entries = Object.entries(votes).sort((a, b) => b[1] - a[1]);
   const total = entries.reduce((s, [, c]) => s + c, 0);
-  return { top: entries[0]?.[0], count: entries[0]?.[1] || 0, total, others: entries.slice(1) };
+  const top = entries[0];
+  return { top: top?.[0], count: top?.[1] || 0, total, pct: total ? Math.round(((top?.[1] || 0) / total) * 100) : 0, others: entries.slice(1) };
 }
 
-// ─── Detection ───────────────────────────────────────────────
+// ─── Detekcja ────────────────────────────────────────────────
 const DNS_PROVIDERS: Array<[RegExp, string]> = [
   [/cloudflare/, "Cloudflare"], [/awsdns|route53/, "AWS Route 53"],
-  [/azure-dns|azure/, "Azure DNS"], [/googledomains|google/, "Google Cloud DNS"],
+  [/azure-dns|trafficmanager|azure/, "Azure DNS"], [/googledomains|googledns|google/, "Google Cloud DNS"],
   [/godaddy|domaincontrol/, "GoDaddy"], [/registrar-servers|namecheap/, "Namecheap"],
   [/ovh/, "OVH"], [/hetzner/, "Hetzner"], [/digitalocean/, "DigitalOcean"],
   [/linode|akamai/, "Akamai / Linode"], [/dnsimple/, "DNSimple"], [/nsone|ns1/, "NS1"],
   [/ultradns|neustar/, "UltraDNS"], [/vercel/, "Vercel"], [/netlify/, "Netlify"],
+  [/zoneedit|zonedit/, "Zoneedit"], [/dns\.cn|dnspod/, "DNSPod"], [/ns\.de/, "DENIC"],
 ];
 function detectDnsProvider(ns: string[]): string | undefined {
   const t = ns.join(" ").toLowerCase();
   for (const [r, n] of DNS_PROVIDERS) if (r.test(t)) return n;
 }
 const CLOUD_PROVIDERS: Array<[RegExp, string]> = [
-  [/amazon|aws|amazon data services/, "AWS (Amazon)"], [/google/, "Google Cloud"],
+  [/amazon|aws|amazon data services|amzn/, "AWS (Amazon)"], [/google/, "Google Cloud"],
   [/microsoft|azure/, "Azure (Microsoft)"], [/digitalocean/, "DigitalOcean"],
   [/ovh/, "OVHcloud"], [/hetzner/, "Hetzner"], [/linode|akamai/, "Akamai / Linode"],
   [/vultr|choopa/, "Vultr"], [/contabo/, "Contabo"], [/oracle/, "Oracle Cloud"],
@@ -245,10 +304,11 @@ const CLOUD_PROVIDERS: Array<[RegExp, string]> = [
   [/cloudflare/, "Cloudflare"], [/fastly/, "Fastly"], [/leaseweb/, "Leaseweb"],
   [/scaleway|online sas/, "Scaleway"], [/upcloud/, "UpCloud"], [/gcore/, "Gcore"],
   [/selectel/, "Selectel"], [/hostinger/, "Hostinger"], [/namecheap/, "Namecheap"],
-  [/godaddy/, "GoDaddy"], [/ionos|1&1/, "IONOS"],
+  [/godaddy/, "GoDaddy"], [/ionos|1&1/, "IONOS"], [/hetzner/, "Hetzner"],
+  [/m247|tdc|via\/digitalocean/, "M247"], [/datapacket/, "Datapacket"],
 ];
 function detectCloudProvider(f: Facts): string | undefined {
-  const t = `${f.asnName || ""} ${f.peeringName || ""}`.toLowerCase();
+  const t = `${f.asnName || ""} ${f.peeringName || ""} ${f.rdapName || ""}`.toLowerCase();
   for (const [r, n] of CLOUD_PROVIDERS) if (r.test(t)) return n;
 }
 function detectNetworkType(f: Facts): string {
@@ -265,9 +325,9 @@ function detectNetworkType(f: Facts): string {
 
 const TAKEOVER_FINGERPRINTS: Array<[RegExp, string]> = [
   [/github\.io$/i, "GitHub Pages"], [/herokuapp\.com$|herokudns\.com$/i, "Heroku"],
-  [/s3[.-][a-z0-9-]*\.amazonaws\.com$|s3\.amazonaws\.com$/i, "AWS S3"],
+  [/s3[.-][a-z0-9-]*\.amazonaws\.com$|s3\.amazonaws\.com$|s3-website/i, "AWS S3"],
   [/cloudfront\.net$/i, "AWS CloudFront"], [/elasticbeanstalk\.com$/i, "AWS Elastic Beanstalk"],
-  [/azurewebsites\.net$|cloudapp\.net$|trafficmanager\.net$|azurefd\.net$|blob\.core\.windows\.net$/i, "Azure"],
+  [/azurewebsites\.net$|cloudapp\.net$|trafficmanager\.net$|azurefd\.net$|blob\.core\.windows\.net$|azure-api\.net$/i, "Azure"],
   [/netlify\.app$|netlify\.com$/i, "Netlify"], [/vercel\.app$|now\.sh$/i, "Vercel"],
   [/surge\.sh$/i, "Surge"], [/bitbucket\.io$/i, "Bitbucket"], [/wordpress\.com$/i, "WordPress.com"],
   [/ghost\.io$/i, "Ghost"], [/pantheon\.io$|pantheonsite\.io$/i, "Pantheon"],
@@ -290,7 +350,10 @@ const TAKEOVER_FINGERPRINTS: Array<[RegExp, string]> = [
   [/hubspot\.net$|hs-sites\.com$/i, "HubSpot"], [/wpengine\.com$/i, "WP Engine"],
   [/kinsta\.com$/i, "Kinsta"], [/000webhostapp\.com$/i, "000webhost"],
   [/web\.app$|firebaseapp\.com$/i, "Firebase"], [/appspot\.com$/i, "Google App Engine"],
-  [/run\.app$/i, "Google Cloud Run"],
+  [/run\.app$/i, "Google Cloud Run"], [/deno\.dev$|deno\.land$/i, "Deno Deploy"],
+  [/workers\.dev$/i, "Cloudflare Workers"], [/pages\.dev$/i, "Cloudflare Pages"],
+  [/gitlab\.io$/i, "GitLab Pages"], [/sourcehut\.io$/i, "sourcehut"],
+  [/wpcomstaging\.com$/i, "WordPress.com staging"],
 ];
 function takeoverService(cname: string): string | undefined {
   for (const [r, n] of TAKEOVER_FINGERPRINTS) if (r.test(cname)) return n;
@@ -298,425 +361,530 @@ function takeoverService(cname: string): string | undefined {
 
 const PORT_SERVICES: Record<number, string> = {
   20: "FTP-data", 21: "FTP", 22: "SSH", 23: "Telnet", 25: "SMTP", 53: "DNS",
-  67: "DHCP", 69: "TFTP", 80: "HTTP", 110: "POP3", 111: "rpcbind", 123: "NTP",
-  135: "MS RPC", 137: "NetBIOS", 139: "NetBIOS", 143: "IMAP", 161: "SNMP",
-  389: "LDAP", 443: "HTTPS", 445: "SMB", 465: "SMTPS", 512: "rexec", 513: "rlogin",
-  514: "rsh/syslog", 587: "SMTP-sub", 636: "LDAPS", 873: "rsync", 993: "IMAPS",
-  995: "POP3S", 1080: "SOCKS", 1433: "MSSQL", 1521: "Oracle", 2049: "NFS",
-  2375: "Docker", 2376: "Docker TLS", 3000: "HTTP-alt", 3306: "MySQL", 3389: "RDP",
-  5432: "PostgreSQL", 5601: "Kibana", 5900: "VNC", 5984: "CouchDB", 6379: "Redis",
-  8000: "HTTP-alt", 8080: "HTTP-alt", 8443: "HTTPS-alt", 8888: "HTTP-alt",
-  9000: "HTTP-alt", 9200: "Elasticsearch", 9300: "Elasticsearch", 9443: "HTTPS-alt",
-  11211: "Memcached", 27017: "MongoDB",
+  67: "DHCP", 68: "DHCP-client", 69: "TFTP", 80: "HTTP", 110: "POP3", 111: "rpcbind",
+  119: "NNTP", 123: "NTP", 135: "MS RPC", 137: "NetBIOS", 138: "NetBIOS", 139: "NetBIOS/SMB",
+  143: "IMAP", 161: "SNMP", 179: "BGP", 389: "LDAP", 443: "HTTPS", 445: "SMB",
+  465: "SMTPS", 500: "IKE/IPsec", 512: "rexec", 513: "rlogin", 514: "rsh/syslog",
+  587: "SMTP-sub", 631: "IPP (drukarki)", 636: "LDAPS", 873: "rsync", 902: "VMware",
+  989: "FTPS-data", 990: "FTPS", 993: "IMAPS", 995: "POP3S", 1080: "SOCKS",
+  1433: "MSSQL", 1521: "Oracle", 1723: "PPTP", 1883: "MQTT", 2049: "NFS",
+  2375: "Docker (bez TLS!)", 2376: "Docker TLS", 2379: "etcd", 3000: "Grafana/HTTP-alt",
+  3128: "Squid proxy", 3260: "iSCSI", 3306: "MySQL", 3389: "RDP",
+  4444: "Metasploit/alt", 4848: "GlassFish", 5000: "Docker registry/UPnP", 5001: "SSLSphinx",
+  5432: "PostgreSQL", 5601: "Kibana", 5672: "RabbitMQ", 5900: "VNC", 5984: "CouchDB",
+  5985: "WinRM HTTP", 5986: "WinRM HTTPS", 6379: "Redis", 6443: "Kubernetes API",
+  7001: "WebLogic", 8000: "HTTP-alt", 8008: "HTTP-alt", 8080: "HTTP-alt", 8081: "HTTP-alt",
+  8443: "HTTPS-alt", 8888: "HTTP-alt", 9000: "HTTP-alt/Portainer", 9042: "Cassandra",
+  9090: "Prometheus/Cockpit", 9091: "Prometheus push", 9200: "Elasticsearch",
+  9300: "Elasticsearch transport", 9418: "Git daemon", 9443: "HTTPS-alt",
+  11211: "Memcached", 15672: "RabbitMQ mgmt", 27017: "MongoDB", 27018: "MongoDB",
+  50000: "SAP", 50070: "Hadoop",
+};
+const ABUSEIPDB_CATS: Record<number, string> = {
+  1: "DNS Compromise", 2: "DNS Poisoning", 3: "Fraud Orders", 4: "DDoS Attack",
+  5: "FTP Brute-Force", 6: "Ping of Death", 7: "Phishing", 8: "Fraud VoIP",
+  9: "Open Proxy", 10: "Web Spam", 11: "Email Spam", 12: "Blog Spam",
+  13: "VPN IP", 14: "Port Scan", 15: "Hacking", 16: "SQL Injection",
+  17: "Spoofing", 18: "Brute Force", 19: "Bad Web Bot", 20: "Exploited Host",
+  21: "Web App Attack", 22: "SSH", 23: "IoT Targeted",
 };
 
-async function jinaText(url: string): Promise<string | null> {
-  const raw = await getText(`https://r.jina.ai/${url}`);
-  if (!raw) return null;
-  if (/Warning: Target URL returned error/i.test(raw)) return null;
-  const marker = raw.indexOf("Markdown Content:");
-  const body = marker >= 0 ? raw.slice(marker + "Markdown Content:".length).trim() : raw.trim();
-  return body || null;
+function jinaText(url: string): Promise<string | null> {
+  return getText(`https://r.jina.ai/${url}`).then(raw => {
+    if (!raw) return null;
+    if (/Warning: Target URL returned error/i.test(raw)) return null;
+    const marker = raw.indexOf("Markdown Content:");
+    const body = (marker >= 0 ? raw.slice(marker + "Markdown Content:".length) : raw).trim();
+    return body || null;
+  });
 }
 
+// ─── Render ──────────────────────────────────────────────────
+function rowHtml(r: Row): string {
+  const cls = r.cls ? ` class="${r.cls}"` : "";
+  return `<div class="row${cls}"><span class="key">${esc(r.k)}</span><span class="val">${r.html ? r.v : esc(r.v)}</span></div>`;
+}
 function renderCards(cards: Card[]) {
   const root = $("#results");
   root.innerHTML = "";
   for (const c of cards) {
     const card = document.createElement("div");
     card.className = "card";
-    if (c.title === "Mapa") {
-      card.innerHTML = `<h3>${esc(c.title)}</h3>` + c.rows.map(r => `<div class="map">${r.v}</div>`).join("");
-    } else {
-      card.innerHTML = `<h3>${esc(c.title)}</h3>` + c.rows.map(r =>
-        `<div class="row"><span class="key">${esc(r.k)}</span><span class="val">${r.html ? r.v : esc(r.v)}</span></div>`
-      ).join("");
-    }
+    const badge = c.cat ? `<span class="badge">${esc(c.cat)}</span>` : "";
+    const inner = c.rows.map(rowHtml).join("");
+    card.innerHTML = `<h3>${esc(c.title)}${badge}</h3>` + inner;
     root.appendChild(card);
   }
 }
-
 function asnNumber(asn?: string): string { return (asn || "").replace(/^AS/i, "").trim(); }
 
-// ─── Kategoryzacja kart (lepszy UX) ──────────────────────────
-const CATEGORY_ORDER: Array<[RegExp, number]> = [
-  // 1 = Threat Intel (najwyższy priorytet po summary/priorities)
-  [/URLhaus|ThreatFox|AlienVault|AbuseIPDB|Shodan|Tor|DNSBL|StopForumSpam|IPQuery|ipapi\.is|ipqualityscore/, 1],
-  // 2 = Podatności / ekspozycja
-  [/CVE|Porty/, 2],
-  // 3 = Sieć / BGP
-  [/BGPView|RIPEstat|Team Cymru|PeeringDB|ip\.guide|RIPE/i, 3],
-  // 4 = WHOIS / RDAP
-  [/RDAP|WHOIS/i, 4],
-  // 5 = Domena / DNS / E-mail / CT / Wayback
-  [/Wayback|E-mail|Certyfikaty|robots|Subdomeny|Domena|DNS|security\.txt/, 5],
-  // 6 = Geolokalizacja
-  [/geolokalizacja|ipinfo|ipwho|ip-api|ipdata|ipgeolocation|ipapi\.co|ip2location|freegeoip|seeip|db-ip|freeipapi|ipwhois|iplocate|ip2c|Mapa|myip/i, 6],
-];
+// ─── Kategoryzacja kart ──────────────────────────────────────
 function categorize(cards: Card[]): Card[] {
-  return cards.slice().sort((a, b) => {
-    const ra = CATEGORY_ORDER.find(([re]) => re.test(a.title))?.[1] ?? 99;
-    const rb = CATEGORY_ORDER.find(([re]) => re.test(b.title))?.[1] ?? 99;
-    return ra - rb;
-  });
+  const CAT: Array<[RegExp, string, number]> = [
+    [/URLhaus|ThreatFox|AlienVault|AbuseIPDB|Shodan|Tor|DNSBL|StopForumSpam|IPQuery|ipapi\.is|ipqualityscore|GreyNoise/, "Threat Intel", 1],
+    [/CVE|Porty/, "Podatności", 2],
+    [/BGPView|RIPEstat|Team Cymru|PeeringDB|ip\.guide|RIPE —/, "Sieć / BGP", 3],
+    [/RDAP|WHOIS/, "WHOIS / RDAP", 4],
+    [/Wayback|E-mail|Certyfikaty|robots|Subdomeny|Domena|DNS|security\.txt/, "Domena / DNS", 5],
+    [/geolokalizacja|ipinfo|ipwho|ip-api|ipdata|ipgeolocation|ipapi\.co|ip2location|freegeoip|seeip|db-ip|freeipapi|ipwhois|iplocate|ip2c|myip/, "Geolokalizacja", 6],
+  ];
+  const info = cards.map(c => ({ c, m: CAT.find(([re]) => re.test(c.title)) }));
+  for (const { c, m } of info) c.cat = m ? m[1] : "Info";
+  return info
+    .sort((a, b) => (a.m?.[2] ?? 99) - (b.m?.[2] ?? 99))
+    .map(x => x.c);
 }
 
 // ============================================================
-// PHASE 1 — GEOLOKALIZACJA
+// PHASE 1 — GEOLOKALIZACJA + RDAP
 // ============================================================
 async function probeGeo(ip: string, facts: Facts, out: Card[]) {
   // ipapi.co
-  try {
-    const d = await fetchJson(`https://ipapi.co/${ip}/json/`);
-    out.push({ title: "ipapi.co — geolokalizacja", rows: [
-      { k: "IP", v: d.ip ?? "—" }, { k: "Miasto", v: d.city ?? "—" },
-      { k: "Region", v: d.region ?? "—" },
-      { k: "Kraj", v: `${d.country_name ?? "—"} (${d.country_code ?? ""})` },
-      { k: "Kod pocztowy", v: d.postal ?? "—" },
-      { k: "Lat/Lon", v: `${d.latitude}, ${d.longitude}` },
-      { k: "Strefa czasowa", v: d.timezone ?? "—" },
-      { k: "ASN", v: d.asn ?? "—" }, { k: "Organizacja", v: d.org ?? "—" },
-      { k: "Waluta", v: d.currency ?? "—" }, { k: "Języki", v: d.languages ?? "—" },
-    ]});
-    voteCountry(facts, d.country_name);
-    voteAsn(facts, d.asn);
-    if (d.city && !facts.city) facts.city = d.city;
-    if (d.org && !facts.asnName) facts.asnName = d.org;
-    if (d.timezone && !facts.timezone) facts.timezone = d.timezone;
-    if (d.latitude && d.longitude) {
-      out.push({ title: "Mapa", rows: [{ k: "OSM", v: `<iframe src="https://www.openstreetmap.org/export/embed.html?bbox=${d.longitude-0.5},${d.latitude-0.5},${d.longitude+0.5},${d.latitude+0.5}&layer=mapnik&marker=${d.latitude},${d.longitude}"></iframe>` }] });
+  {
+    const d = asObj(await getJson(`https://ipapi.co/${encodeURIComponent(ip)}/json/`, facts, "ipapi.co"));
+    if (Object.keys(d).length && !d.error) {
+      out.push({ title: "ipapi.co — geolokalizacja", rows: [
+        { k: "IP", v: str(d.ip) || "—" },
+        { k: "Miasto", v: str(d.city) || "—" },
+        { k: "Region", v: str(d.region) || "—" },
+        { k: "Kraj", v: `${str(d.country_name) || "—"} (${str(d.country_code)})` },
+        { k: "Kod pocztowy", v: str(d.postal) || "—" },
+        { k: "Lat/Lon", v: num(d.latitude) !== undefined ? `${d.latitude}, ${d.longitude}` : "—" },
+        { k: "Strefa czasowa", v: str(d.timezone) || "—" },
+        { k: "ASN", v: str(d.asn) || "—" },
+        { k: "Organizacja", v: str(d.org) || "—" },
+        { k: "Waluta", v: str(d.currency) || "—" },
+        { k: "Języki", v: str(d.languages) || "—" },
+        { k: "Wersja IP", v: str(d.version) || "—" },
+      ]});
+      voteCountry(facts, d.country_name);
+      voteAsn(facts, d.asn);
+      if (!facts.city && str(d.city)) facts.city = str(d.city);
+      if (!facts.asnName && str(d.org)) facts.asnName = str(d.org);
+      if (!facts.timezone && str(d.timezone)) facts.timezone = str(d.timezone);
+      if (num(d.latitude) !== undefined && num(d.longitude) !== undefined) {
+        out.push({ title: "Mapa", cat: "Geo", rows: [{ k: "OSM", v: `<iframe src="https://www.openstreetmap.org/export/embed.html?bbox=${d.longitude-0.5},${d.latitude-0.5},${d.longitude+0.5},${d.latitude+0.5}&layer=mapnik&marker=${d.latitude},${d.longitude}"></iframe>` }] });
+      }
     }
-  } catch {}
+  }
 
   // ipwho.is
-  try {
-    const d = await fetchJson(`https://ipwho.is/${ip}`);
-    if (d.success) {
+  {
+    const d = asObj(await getJson(`https://ipwho.is/${encodeURIComponent(ip)}`, facts, "ipwho.is"));
+    if (d.success !== false && str(d.ip)) {
+      const conn = asObj(d.connection);
       out.push({ title: "ipwho.is", rows: [
-        { k: "IP", v: d.ip ?? "—" }, { k: "Typ", v: d.type ?? "—" },
-        { k: "Kontynent", v: d.continent ?? "—" },
-        { k: "Kraj", v: `${d.country ?? "—"} (${d.country_code ?? ""})` },
-        { k: "Region", v: d.region ?? "—" }, { k: "Miasto", v: d.city ?? "—" },
-        { k: "Lat/Lon", v: `${d.latitude}, ${d.longitude}` },
-        { k: "Flaga", v: d.flag?.emoji ?? "—" }, { k: "Stolica", v: d.country_capital ?? "—" },
-        { k: "EU", v: String(d.is_eu) },
-        { k: "ASN", v: d.connection?.asn ?? "—" },
-        { k: "Org", v: d.connection?.org ?? "—" },
-        { k: "ISP", v: d.connection?.isp ?? "—" },
-        { k: "Domena", v: d.connection?.domain ?? "—" },
+        { k: "IP", v: str(d.ip) || "—" },
+        { k: "Typ", v: str(d.type) || "—" },
+        { k: "Kontynent", v: str(d.continent) || "—" },
+        { k: "Kraj", v: `${str(d.country) || "—"} (${str(d.country_code)})` },
+        { k: "Region", v: str(d.region) || "—" },
+        { k: "Miasto", v: str(d.city) || "—" },
+        { k: "Lat/Lon", v: num(d.latitude) !== undefined ? `${d.latitude}, ${d.longitude}` : "—" },
+        { k: "Stolica", v: str(d.country_capital) || "—" },
+        { k: "EU", v: String(d.is_eu ?? "—") },
+        { k: "ASN", v: str(conn.asn) || "—" },
+        { k: "Org", v: str(conn.org) || "—" },
+        { k: "ISP", v: str(conn.isp) || "—" },
+        { k: "Domena", v: str(conn.domain) || "—" },
+        { k: "Reverse", v: str(d.hostname) || "—" },
       ]});
       voteCountry(facts, d.country);
-      voteAsn(facts, d.connection?.asn);
-      if (d.continent && !facts.continent) facts.continent = d.continent;
+      voteAsn(facts, conn.asn);
+      if (!facts.continent && str(d.continent)) facts.continent = str(d.continent);
+      if (!facts.ptr && str(d.hostname)) facts.ptr = str(d.hostname);
     }
-  } catch {}
+  }
 
   // ipinfo.io
-  try {
-    const d = await fetchJson(`https://ipinfo.io/${ip}/json`);
-    out.push({ title: "ipinfo.io", rows: [
-      { k: "IP", v: d.ip ?? "—" }, { k: "Miasto", v: d.city ?? "—" },
-      { k: "Region", v: d.region ?? "—" }, { k: "Kraj", v: d.country ?? "—" },
-      { k: "Lokalizacja", v: d.loc ?? "—" }, { k: "Org", v: d.org ?? "—" },
-      { k: "Strefa czasowa", v: d.timezone ?? "—" },
-    ]});
-    voteCountry(facts, d.country);
-    if (d.timezone && !facts.timezone) facts.timezone = d.timezone;
-    if (d.org && !facts.asnName) facts.asnName = d.org.split(" ").slice(1).join(" ");
-  } catch {}
-
-  // ip2location.io
-  try {
-    const d = await fetchJson(`https://api.ip2location.io/?ip=${ip}&key=demo`);
-    out.push({ title: "ip2location.io", rows: [
-      { k: "IP", v: d.ip ?? "—" },
-      { k: "Kraj", v: `${d.country_name ?? "—"} (${d.country_code ?? ""})` },
-      { k: "Region", v: d.region_name ?? "—" }, { k: "Miasto", v: d.city_name ?? "—" },
-      { k: "Lat/Lon", v: `${d.latitude}, ${d.longitude}` },
-      { k: "Strefa czasowa", v: d.time_zone ?? "—" },
-      { k: "ASN", v: d.asn ?? "—" }, { k: "Org", v: d.as ?? "—" },
-    ]});
-    voteCountry(facts, d.country_name);
-    voteAsn(facts, d.asn);
-  } catch {}
-
-  // freegeoip.app
-  try {
-    const d = await fetchJson(`https://freegeoip.app/json/${ip}`);
-    out.push({ title: "freegeoip.app", rows: [
-      { k: "IP", v: d.ip ?? "—" },
-      { k: "Kraj", v: `${d.country_name ?? "—"} (${d.country_code ?? ""})` },
-      { k: "Region", v: d.region_name ?? "—" }, { k: "Miasto", v: d.city ?? "—" },
-      { k: "Lat/Lon", v: `${d.latitude}, ${d.longitude}` },
-      { k: "Strefa czasowa", v: d.time_zone ?? "—" },
-    ]});
-    voteCountry(facts, d.country_name);
-  } catch {}
-
-  // seeip.org
-  try {
-    const d = await fetchJson(`https://api.seeip.org/geoip/${ip}`);
-    out.push({ title: "seeip.org", rows: [
-      { k: "IP", v: d.ip ?? "—" },
-      { k: "Kraj", v: `${d.country ?? "—"} (${d.country_code ?? ""})` },
-      { k: "Region", v: d.region ?? "—" }, { k: "Miasto", v: d.city ?? "—" },
-      { k: "Lat/Lon", v: `${d.latitude}, ${d.longitude}` },
-      { k: "Strefa czasowa", v: d.timezone ?? "—" },
-    ]});
-    voteCountry(facts, d.country);
-  } catch {}
-
-  // db-ip.com
-  try {
-    const d = await fetchJson(`https://api.db-ip.com/v2/free/${ip}`);
-    out.push({ title: "db-ip.com", rows: [
-      { k: "IP", v: d.ipAddress ?? "—" },
-      { k: "Kraj", v: `${d.countryName ?? "—"} (${d.countryCode ?? ""})` },
-      { k: "Region", v: d.stateProv ?? "—" }, { k: "Miasto", v: d.city ?? "—" },
-      { k: "Kontynent", v: d.continentName ?? "—" },
-      { k: "Kod pocztowy", v: d.zipCode ?? "—" },
-    ]});
-    voteCountry(facts, d.countryName);
-    if (d.continentName && !facts.continent) facts.continent = d.continentName;
-  } catch {}
-
-  // ipwhois.app
-  try {
-    const d = await fetchJson(`https://ipwhois.app/json/${ip}`);
-    out.push({ title: "ipwhois.app", rows: [
-      { k: "IP", v: d.ip ?? "—" },
-      { k: "Kraj", v: `${d.country ?? "—"} (${d.country_code ?? ""})` },
-      { k: "Region", v: d.region ?? "—" }, { k: "Miasto", v: d.city ?? "—" },
-      { k: "ISP", v: d.isp ?? "—" }, { k: "Org", v: d.org ?? "—" },
-      { k: "ASN", v: d.asn ?? "—" },
-    ]});
-    voteCountry(facts, d.country);
-    voteAsn(facts, d.asn);
-  } catch {}
-
-  // ip-api.io
-  try {
-    const d = await fetchJson(`https://ip-api.io/json/${ip}`);
-    out.push({ title: "ip-api.io", rows: [
-      { k: "IP", v: d.ip ?? "—" },
-      { k: "Kraj", v: `${d.country_name ?? "—"} (${d.country_code ?? ""})` },
-      { k: "Region", v: d.region ?? "—" }, { k: "Miasto", v: d.city ?? "—" },
-      { k: "Lat/Lon", v: `${d.latitude}, ${d.longitude}` },
-      { k: "ASN", v: d.asn ?? "—" }, { k: "Org", v: d.org ?? "—" },
-    ]});
-    voteCountry(facts, d.country_name);
-    voteAsn(facts, d.asn);
-  } catch {}
-
-  // freeipapi.com
-  try {
-    const d = await fetchJson(`https://freeipapi.com/api/json/${ip}`);
-    out.push({ title: "freeipapi.com", rows: [
-      { k: "IP", v: d.ipAddress ?? "—" },
-      { k: "Kraj", v: `${d.countryName ?? "—"} (${d.countryCode ?? ""})` },
-      { k: "Region", v: d.regionName ?? "—" }, { k: "Miasto", v: d.cityName ?? "—" },
-      { k: "Lat/Lon", v: `${d.latitude}, ${d.longitude}` },
-      { k: "Strefa czasowa", v: d.timeZone ?? "—" },
-      { k: "ASN", v: d.asn ?? "—" }, { k: "Org", v: d.asnOrganization ?? "—" },
-    ]});
-    voteCountry(facts, d.countryName);
-    voteAsn(facts, d.asn);
-  } catch {}
-
-  // ip-api.com
-  try {
-    const d = await fetchJson(`http://ip-api.com/json/${ip}?fields=status,message,country,countryCode,region,regionName,city,zip,lat,lon,timezone,isp,org,as,reverse,mobile,proxy,hosting,query`);
-    if (d.status === "success") {
-      out.push({ title: "ip-api.com", rows: [
-        { k: "IP", v: d.query ?? "—" },
-        { k: "Kraj", v: `${d.country ?? "—"} (${d.countryCode ?? ""})` },
-        { k: "Region", v: d.regionName ?? "—" }, { k: "Miasto", v: d.city ?? "—" },
-        { k: "Kod pocztowy", v: d.zip ?? "—" }, { k: "Lat/Lon", v: `${d.lat}, ${d.lon}` },
-        { k: "Strefa czasowa", v: d.timezone ?? "—" },
-        { k: "ISP", v: d.isp ?? "—" }, { k: "Org", v: d.org ?? "—" },
-        { k: "ASN", v: d.as ?? "—" }, { k: "Reverse (host)", v: d.reverse ?? "—" },
-        { k: "Mobile", v: String(d.mobile) }, { k: "Proxy", v: String(d.proxy) },
-        { k: "Hosting", v: String(d.hosting) },
+  {
+    const d = asObj(await getJson(`https://ipinfo.io/${encodeURIComponent(ip)}/json`, facts, "ipinfo.io"));
+    if (str(d.ip)) {
+      out.push({ title: "ipinfo.io", rows: [
+        { k: "IP", v: str(d.ip) || "—" },
+        { k: "Miasto", v: str(d.city) || "—" },
+        { k: "Region", v: str(d.region) || "—" },
+        { k: "Kraj", v: str(d.country) || "—" },
+        { k: "Lokalizacja", v: str(d.loc) || "—" },
+        { k: "Org", v: str(d.org) || "—" },
+        { k: "Strefa czasowa", v: str(d.timezone) || "—" },
+        { k: "Hostname", v: str(d.hostname) || "—" },
       ]});
       voteCountry(facts, d.country);
-      voteAsn(facts, d.as?.split(" ")[0]);
-      if (d.reverse && !facts.ptr) facts.ptr = d.reverse;
+      if (!facts.timezone && str(d.timezone)) facts.timezone = str(d.timezone);
+      if (!facts.ptr && str(d.hostname)) facts.ptr = str(d.hostname);
+      const orgParts = str(d.org).split(" ");
+      if (orgParts.length > 1 && !facts.asnName) facts.asnName = orgParts.slice(1).join(" ");
+      voteAsn(facts, orgParts[0]);
+    }
+  }
+
+  // ip2location.io (demo)
+  {
+    const d = asObj(await getJson(`https://api.ip2location.io/?ip=${encodeURIComponent(ip)}&key=demo`, facts, "ip2location.io"));
+    if (str(d.ip)) {
+      out.push({ title: "ip2location.io", rows: [
+        { k: "IP", v: str(d.ip) || "—" },
+        { k: "Kraj", v: `${str(d.country_name) || "—"} (${str(d.country_code)})` },
+        { k: "Region", v: str(d.region_name) || "—" },
+        { k: "Miasto", v: str(d.city_name) || "—" },
+        { k: "Lat/Lon", v: num(d.latitude) !== undefined ? `${d.latitude}, ${d.longitude}` : "—" },
+        { k: "Strefa czasowa", v: str(d.time_zone) || "—" },
+        { k: "ASN", v: str(d.asn) || "—" },
+        { k: "Org", v: str(d.as) || "—" },
+      ]});
+      voteCountry(facts, d.country_name);
+      voteAsn(facts, d.asn);
+    }
+  }
+
+  // freegeoip.app
+  {
+    const d = asObj(await getJson(`https://freegeoip.app/json/${encodeURIComponent(ip)}`, facts, "freegeoip.app"));
+    if (str(d.ip)) {
+      out.push({ title: "freegeoip.app", rows: [
+        { k: "IP", v: str(d.ip) || "—" },
+        { k: "Kraj", v: `${str(d.country_name) || "—"} (${str(d.country_code)})` },
+        { k: "Region", v: str(d.region_name) || "—" },
+        { k: "Miasto", v: str(d.city) || "—" },
+        { k: "Lat/Lon", v: num(d.latitude) !== undefined ? `${d.latitude}, ${d.longitude}` : "—" },
+        { k: "Strefa czasowa", v: str(d.time_zone) || "—" },
+      ]});
+      voteCountry(facts, d.country_name);
+    }
+  }
+
+  // seeip.org
+  {
+    const d = asObj(await getJson(`https://api.seeip.org/geoip/${encodeURIComponent(ip)}`, facts, "seeip.org"));
+    if (str(d.ip)) {
+      out.push({ title: "seeip.org", rows: [
+        { k: "IP", v: str(d.ip) || "—" },
+        { k: "Kraj", v: `${str(d.country) || "—"} (${str(d.country_code)})` },
+        { k: "Region", v: str(d.region) || "—" },
+        { k: "Miasto", v: str(d.city) || "—" },
+        { k: "Lat/Lon", v: num(d.latitude) !== undefined ? `${d.latitude}, ${d.longitude}` : "—" },
+        { k: "Strefa czasowa", v: str(d.timezone) || "—" },
+      ]});
+      voteCountry(facts, d.country);
+    }
+  }
+
+  // db-ip.com
+  {
+    const d = asObj(await getJson(`https://api.db-ip.com/v2/free/${encodeURIComponent(ip)}`, facts, "db-ip.com"));
+    if (str(d.ipAddress)) {
+      out.push({ title: "db-ip.com", rows: [
+        { k: "IP", v: str(d.ipAddress) || "—" },
+        { k: "Kraj", v: `${str(d.countryName) || "—"} (${str(d.countryCode)})` },
+        { k: "Region", v: str(d.stateProv) || "—" },
+        { k: "Miasto", v: str(d.city) || "—" },
+        { k: "Kontynent", v: str(d.continentName) || "—" },
+        { k: "Kod pocztowy", v: str(d.zipCode) || "—" },
+      ]});
+      voteCountry(facts, d.countryName);
+      if (!facts.continent && str(d.continentName)) facts.continent = str(d.continentName);
+    }
+  }
+
+  // ipwhois.app
+  {
+    const d = asObj(await getJson(`https://ipwhois.app/json/${encodeURIComponent(ip)}`, facts, "ipwhois.app"));
+    if (str(d.ip)) {
+      out.push({ title: "ipwhois.app", rows: [
+        { k: "IP", v: str(d.ip) || "—" },
+        { k: "Kraj", v: `${str(d.country) || "—"} (${str(d.country_code)})` },
+        { k: "Region", v: str(d.region) || "—" },
+        { k: "Miasto", v: str(d.city) || "—" },
+        { k: "ISP", v: str(d.isp) || "—" },
+        { k: "Org", v: str(d.org) || "—" },
+        { k: "ASN", v: str(d.asn) || "—" },
+      ]});
+      voteCountry(facts, d.country);
+      voteAsn(facts, d.asn);
+    }
+  }
+
+  // ip-api.io
+  {
+    const d = asObj(await getJson(`https://ip-api.io/json/${encodeURIComponent(ip)}`, facts, "ip-api.io"));
+    if (str(d.ip)) {
+      out.push({ title: "ip-api.io", rows: [
+        { k: "IP", v: str(d.ip) || "—" },
+        { k: "Kraj", v: `${str(d.country_name) || "—"} (${str(d.country_code)})` },
+        { k: "Region", v: str(d.region) || "—" },
+        { k: "Miasto", v: str(d.city) || "—" },
+        { k: "Lat/Lon", v: num(d.latitude) !== undefined ? `${d.latitude}, ${d.longitude}` : "—" },
+        { k: "ASN", v: str(d.asn) || "—" },
+        { k: "Org", v: str(d.org) || "—" },
+        { k: "Reverse", v: str(d.hostname) || "—" },
+      ]});
+      voteCountry(facts, d.country_name);
+      voteAsn(facts, d.asn);
+      if (!facts.ptr && str(d.hostname)) facts.ptr = str(d.hostname);
+    }
+  }
+
+  // freeipapi.com
+  {
+    const d = asObj(await getJson(`https://freeipapi.com/api/json/${encodeURIComponent(ip)}`, facts, "freeipapi.com"));
+    if (str(d.ipAddress)) {
+      out.push({ title: "freeipapi.com", rows: [
+        { k: "IP", v: str(d.ipAddress) || "—" },
+        { k: "Kraj", v: `${str(d.countryName) || "—"} (${str(d.countryCode)})` },
+        { k: "Region", v: str(d.regionName) || "—" },
+        { k: "Miasto", v: str(d.cityName) || "—" },
+        { k: "Lat/Lon", v: num(d.latitude) !== undefined ? `${d.latitude}, ${d.longitude}` : "—" },
+        { k: "Strefa czasowa", v: str(d.timeZone) || "—" },
+        { k: "ASN", v: str(d.asn) || "—" },
+        { k: "Org", v: str(d.asnOrganization) || "—" },
+      ]});
+      voteCountry(facts, d.countryName);
+      voteAsn(facts, d.asn);
+    }
+  }
+
+  // ip-api.com (UWAGA: endpoint free działa tylko po HTTP — na stronach HTTPS będzie zablokowany)
+  {
+    const d = asObj(await getJson(`https://ip-api.com/json/${encodeURIComponent(ip)}?fields=status,message,country,countryCode,region,regionName,city,zip,lat,lon,timezone,isp,org,as,reverse,mobile,proxy,hosting,query`, facts, "ip-api.com"));
+    if (d.status === "success") {
+      out.push({ title: "ip-api.com", rows: [
+        { k: "IP", v: str(d.query) || "—" },
+        { k: "Kraj", v: `${str(d.country) || "—"} (${str(d.countryCode)})` },
+        { k: "Region", v: str(d.regionName) || "—" },
+        { k: "Miasto", v: str(d.city) || "—" },
+        { k: "Kod pocztowy", v: str(d.zip) || "—" },
+        { k: "Lat/Lon", v: num(d.lat) !== undefined ? `${d.lat}, ${d.lon}` : "—" },
+        { k: "Strefa czasowa", v: str(d.timezone) || "—" },
+        { k: "ISP", v: str(d.isp) || "—" },
+        { k: "Org", v: str(d.org) || "—" },
+        { k: "ASN", v: str(d.as) || "—" },
+        { k: "Reverse (host)", v: str(d.reverse) || "—" },
+        { k: "Mobile", v: String(d.mobile ?? "—") },
+        { k: "Proxy", v: String(d.proxy ?? "—"), cls: d.proxy ? "bad" : undefined },
+        { k: "Hosting", v: String(d.hosting ?? "—") },
+      ]});
+      voteCountry(facts, d.country);
+      voteAsn(facts, str(d.as).split(" ")[0]);
+      if (!facts.ptr && str(d.reverse)) facts.ptr = str(d.reverse);
       if (d.proxy) facts.risk = uniq([...(facts.risk || []), "Proxy"]);
       if (d.hosting) facts.risk = uniq([...(facts.risk || []), "Hosting"]);
       if (d.mobile) facts.risk = uniq([...(facts.risk || []), "Mobile"]);
     }
-  } catch {}
+  }
 
   // iplocate.io
-  try {
-    const d = await fetchJson(`https://api.iplocate.io/api/lookup/${ip}`);
-    out.push({ title: "iplocate.io", rows: [
-      { k: "IP", v: d.ip ?? "—" },
-      { k: "Kraj", v: `${d.country ?? "—"} (${d.country_code ?? ""})` },
-      { k: "Region", v: d.subdivision ?? d.region ?? "—" }, { k: "Miasto", v: d.city ?? "—" },
-      { k: "Lat/Lon", v: `${d.latitude}, ${d.longitude}` },
-      { k: "Strefa czasowa", v: d.time_zone ?? "—" },
-      { k: "ASN", v: d.asn?.asn ?? d.asn ?? "—" },
-      { k: "Org", v: d.asn?.name ?? d.organization ?? "—" },
-      { k: "Kod pocztowy", v: d.postal_code ?? "—" },
-    ]});
-    voteCountry(facts, d.country);
-    voteAsn(facts, d.asn?.asn ?? d.asn);
-  } catch {}
+  {
+    const d = asObj(await getJson(`https://api.iplocate.io/api/lookup/${encodeURIComponent(ip)}`, facts, "iplocate.io"));
+    if (str(d.ip)) {
+      const asnObj = asObj(d.asn);
+      out.push({ title: "iplocate.io", rows: [
+        { k: "IP", v: str(d.ip) || "—" },
+        { k: "Kraj", v: `${str(d.country) || "—"} (${str(d.country_code)})` },
+        { k: "Region", v: str(d.subdivision) || str(d.region) || "—" },
+        { k: "Miasto", v: str(d.city) || "—" },
+        { k: "Lat/Lon", v: num(d.latitude) !== undefined ? `${d.latitude}, ${d.longitude}` : "—" },
+        { k: "Strefa czasowa", v: str(d.time_zone) || "—" },
+        { k: "ASN", v: str(asnObj.asn) || str(d.asn) || "—" },
+        { k: "Org", v: str(asnObj.name) || str(d.organization) || "—" },
+        { k: "Kod pocztowy", v: str(d.postal_code) || "—" },
+      ]});
+      voteCountry(facts, d.country);
+      voteAsn(facts, asnObj.asn ?? d.asn);
+    }
+  }
 
   // ipgeolocation.io
-  try {
-    const d = await fetchJson(`https://api.ipgeolocation.io/ipgeo?ip=${ip}`);
-    out.push({ title: "ipgeolocation.io", rows: [
-      { k: "IP", v: d.ip ?? "—" },
-      { k: "Kraj", v: `${d.country_name ?? "—"} (${d.country_code2 ?? ""})` },
-      { k: "Region", v: d.state_prov ?? "—" }, { k: "Miasto", v: d.city ?? "—" },
-      { k: "Lat/Lon", v: `${d.latitude}, ${d.longitude}` },
-      { k: "Strefa czasowa", v: d.time_zone?.name ?? "—" },
-      { k: "ISP", v: d.isp ?? "—" }, { k: "Org", v: d.organization ?? "—" },
-      { k: "ASN", v: d.asn ?? "—" },
-      { k: "Waluta", v: d.currency?.name ?? "—" },
-      { k: "Języki", v: d.languages ?? "—" },
-      { k: "Kod pocztowy", v: d.zipcode ?? "—" },
-    ]});
-    voteCountry(facts, d.country_name);
-    voteAsn(facts, d.asn);
-  } catch {}
+  {
+    const d = asObj(await getJson(`https://api.ipgeolocation.io/ipgeo?ip=${encodeURIComponent(ip)}`, facts, "ipgeolocation.io"));
+    if (str(d.ip)) {
+      const tz = asObj(d.time_zone);
+      out.push({ title: "ipgeolocation.io", rows: [
+        { k: "IP", v: str(d.ip) || "—" },
+        { k: "Kraj", v: `${str(d.country_name) || "—"} (${str(d.country_code2)})` },
+        { k: "Region", v: str(d.state_prov) || "—" },
+        { k: "Miasto", v: str(d.city) || "—" },
+        { k: "Lat/Lon", v: num(d.latitude) !== undefined ? `${d.latitude}, ${d.longitude}` : "—" },
+        { k: "Strefa czasowa", v: str(tz.name) || "—" },
+        { k: "ISP", v: str(d.isp) || "—" },
+        { k: "Org", v: str(d.organization) || "—" },
+        { k: "ASN", v: str(d.asn) || "—" },
+        { k: "Waluta", v: str(asObj(d.currency).name) || "—" },
+        { k: "Kod pocztowy", v: str(d.zipcode) || "—" },
+      ]});
+      voteCountry(facts, d.country_name);
+      voteAsn(facts, d.asn);
+    }
+  }
 
-  // ipdata.co
-  try {
-    const d = await fetchJson(`https://api.ipdata.co/${ip}?api-key=test`);
-    out.push({ title: "ipdata.co", rows: [
-      { k: "IP", v: d.ip ?? "—" },
-      { k: "Kraj", v: `${d.country_name ?? "—"} (${d.country_code ?? ""})` },
-      { k: "Region", v: d.region ?? "—" }, { k: "Miasto", v: d.city ?? "—" },
-      { k: "Lat/Lon", v: `${d.latitude}, ${d.longitude}` },
-      { k: "Strefa czasowa", v: d.time_zone?.name ?? "—" },
-      { k: "ASN", v: d.asn?.asn ?? "—" }, { k: "Org", v: d.asn?.name ?? "—" },
-      { k: "ISP", v: d.asn?.domain ?? "—" },
-      { k: "Waluta", v: d.currency?.name ?? "—" },
-      { k: "Języki", v: d.languages ?? "—" },
-      { k: "Kod pocztowy", v: d.postal ?? "—" },
-      { k: "Tor", v: String(d.threat?.is_tor) },
-      { k: "Proxy", v: String(d.threat?.is_proxy) },
-      { k: "Anonim", v: String(d.threat?.is_anonymous) },
-      { k: "Znany atakujący", v: String(d.threat?.is_known_attacker) },
-      { k: "Znany abuzer", v: String(d.threat?.is_known_abuser) },
-    ]});
-    voteCountry(facts, d.country_name);
-    voteAsn(facts, d.asn?.asn);
-    if (d.threat?.is_tor) facts.risk = uniq([...(facts.risk || []), "Tor"]);
-    if (d.threat?.is_proxy) facts.risk = uniq([...(facts.risk || []), "Proxy"]);
-    if (d.threat?.is_known_attacker) facts.risk = uniq([...(facts.risk || []), "Znany atakujący"]);
-    if (d.threat?.is_known_abuser) facts.risk = uniq([...(facts.risk || []), "Znany abuzer"]);
-  } catch {}
+  // ipdata.co (test key)
+  {
+    const d = asObj(await getJson(`https://api.ipdata.co/${encodeURIComponent(ip)}?api-key=test`, facts, "ipdata.co"));
+    if (str(d.ip)) {
+      const asn = asObj(d.asn);
+      const threat = asObj(d.threat);
+      out.push({ title: "ipdata.co", rows: [
+        { k: "IP", v: str(d.ip) || "—" },
+        { k: "Kraj", v: `${str(d.country_name) || "—"} (${str(d.country_code)})` },
+        { k: "Region", v: str(d.region) || "—" },
+        { k: "Miasto", v: str(d.city) || "—" },
+        { k: "Lat/Lon", v: num(d.latitude) !== undefined ? `${d.latitude}, ${d.longitude}` : "—" },
+        { k: "Strefa czasowa", v: str(asObj(d.time_zone).name) || "—" },
+        { k: "ASN", v: str(asn.asn) || "—" },
+        { k: "Org", v: str(asn.name) || "—" },
+        { k: "Tor", v: String(!!threat.is_tor), cls: threat.is_tor ? "bad" : undefined },
+        { k: "Proxy", v: String(!!threat.is_proxy), cls: threat.is_proxy ? "bad" : undefined },
+        { k: "Anonim", v: String(!!threat.is_anonymous) },
+        { k: "Znany atakujący", v: String(!!threat.is_known_attacker), cls: threat.is_known_attacker ? "bad" : undefined },
+        { k: "Znany abuzer", v: String(!!threat.is_known_abuser), cls: threat.is_known_abuser ? "bad" : undefined },
+      ]});
+      voteCountry(facts, d.country_name);
+      voteAsn(facts, asn.asn);
+      if (threat.is_tor) facts.risk = uniq([...(facts.risk || []), "Tor"]);
+      if (threat.is_proxy) facts.risk = uniq([...(facts.risk || []), "Proxy"]);
+      if (threat.is_known_attacker) facts.risk = uniq([...(facts.risk || []), "Znany atakujący"]);
+      if (threat.is_known_abuser) facts.risk = uniq([...(facts.risk || []), "Znany abuzer"]);
+    }
+  }
 
-  // ipqualityscore
-  try {
-    const d = await fetchJson(`https://ipqualityscore.com/api/json/ip/test/${ip}`);
-    out.push({ title: "ipqualityscore", rows: [
-      { k: "IP", v: d.ip ?? "—" }, { k: "Kraj", v: `${d.country_code ?? "—"}` },
-      { k: "Region", v: d.region ?? "—" }, { k: "Miasto", v: d.city ?? "—" },
-      { k: "ISP", v: d.ISP ?? "—" }, { k: "Org", v: d.organization ?? "—" },
-      { k: "ASN", v: d.ASN ?? "—" }, { k: "Proxy", v: String(d.proxy) },
-      { k: "VPN", v: String(d.vpn) }, { k: "Tor", v: String(d.tor) },
-      { k: "Bot", v: String(d.bot_status) },
-      { k: "Ostatnio widziany", v: d.recent_abuse ?? "—" },
-      { k: "Wynik oszustwa", v: String(d.fraud_score) },
-    ]});
-    if (d.proxy) facts.risk = uniq([...(facts.risk || []), "Proxy"]);
-    if (d.vpn) facts.risk = uniq([...(facts.risk || []), "VPN"]);
-    if (d.tor) facts.risk = uniq([...(facts.risk || []), "Tor"]);
-    if (typeof d.fraud_score === "number") facts.riskScore = Math.max(facts.riskScore || 0, d.fraud_score);
-    voteAsn(facts, d.ASN);
-  } catch {}
+  // ipqualityscore (test key)
+  {
+    const d = asObj(await getJson(`https://ipqualityscore.com/api/json/ip/test/${encodeURIComponent(ip)}`, facts, "ipqualityscore"));
+    if (str(d.ip)) {
+      out.push({ title: "ipqualityscore", rows: [
+        { k: "IP", v: str(d.ip) || "—" },
+        { k: "Kraj", v: str(d.country_code) || "—" },
+        { k: "Region", v: str(d.region) || "—" },
+        { k: "Miasto", v: str(d.city) || "—" },
+        { k: "ISP", v: str(d.ISP) || "—" },
+        { k: "Org", v: str(d.organization) || "—" },
+        { k: "ASN", v: str(d.ASN) || "—" },
+        { k: "Proxy", v: String(!!d.proxy), cls: d.proxy ? "bad" : undefined },
+        { k: "VPN", v: String(!!d.vpn), cls: d.vpn ? "warn" : undefined },
+        { k: "Tor", v: String(!!d.tor), cls: d.tor ? "bad" : undefined },
+        { k: "Bot", v: String(!!d.bot_status) },
+        { k: "Recent abuse", v: String(d.recent_abuse ?? "—") },
+        { k: "Fraud score", v: String(d.fraud_score ?? "—") },
+      ]});
+      if (d.proxy) facts.risk = uniq([...(facts.risk || []), "Proxy"]);
+      if (d.vpn) facts.risk = uniq([...(facts.risk || []), "VPN"]);
+      if (d.tor) facts.risk = uniq([...(facts.risk || []), "Tor"]);
+      const fs = num(d.fraud_score);
+      if (fs !== undefined) facts.riskScore = Math.max(facts.riskScore || 0, fs);
+      voteAsn(facts, d.ASN);
+    }
+  }
 }
 
 // ─── RDAP IP + WHOIS ─────────────────────────────────────────
 async function probeRdap(ip: string, facts: Facts, out: Card[]) {
-  try {
-    const d = await fetchJson(`https://rdap.org/ip/${ip}`);
+  {
+    const d = asObj(await getJson(`https://rdap.org/ip/${encodeURIComponent(ip)}`, facts, "rdap.org"));
+    if (Object.keys(d).length) {
+      const rows: Row[] = [];
+      const remarks = asArr(d.remarks).map((r: any) => asArr(r.description).join(" ")).filter(Boolean);
+      if (str(d.handle)) { rows.push({ k: "Handle", v: str(d.handle) }); facts.rdapHandle = str(d.handle); }
+      if (str(d.name)) { rows.push({ k: "Nazwa", v: str(d.name) }); facts.rdapName = str(d.name); }
+      if (str(d.type)) { rows.push({ k: "Typ", v: str(d.type) }); facts.rdapType = str(d.type); }
+      if (str(d.startAddress)) { rows.push({ k: "Zakres od", v: str(d.startAddress) }); facts.ipRangeStart = str(d.startAddress); }
+      if (str(d.endAddress)) { rows.push({ k: "Zakres do", v: str(d.endAddress) }); facts.ipRangeEnd = str(d.endAddress); }
+      if (str(d.country)) { rows.push({ k: "Kraj", v: str(d.country) }); voteCountry(facts, d.country); }
+      if (remarks.length) rows.push({ k: "Uwagi", v: remarks.slice(0, 3).join(" | ").slice(0, 400) });
+      const ents = asArr(d.entities).map((e: any) => str(asObj(e).handle)).filter(Boolean);
+      if (ents.length) rows.push({ k: "Encje", v: ents.join(", ") });
+      for (const ev of asArr(d.events)) {
+        if (str(asObj(ev).eventAction)) rows.push({ k: str(ev.eventAction), v: str(ev.eventDate) || "—" });
+      }
+      if (rows.length) out.push({ title: "RDAP / WHOIS", rows });
+    }
+  }
+  {
+    const d = asObj(await getJson(`https://stat.ripe.net/data/whois/data.json?resource=${encodeURIComponent(ip)}`, facts, "RIPEstat WHOIS"));
+    const records = asArr(asObj(asObj(d.data).records)[0]);
     const rows: Row[] = [];
-    if (d.handle) { rows.push({ k: "Handle", v: d.handle }); facts.rdapHandle = d.handle; }
-    if (d.name) { rows.push({ k: "Nazwa", v: d.name }); facts.rdapName = d.name; }
-    if (d.type) { rows.push({ k: "Typ", v: d.type }); facts.rdapType = d.type; }
-    if (d.startAddress) { rows.push({ k: "Zakres od", v: d.startAddress }); facts.ipRangeStart = d.startAddress; }
-    if (d.endAddress) { rows.push({ k: "Zakres do", v: d.endAddress }); facts.ipRangeEnd = d.endAddress; }
-    if (d.country) { rows.push({ k: "Kraj", v: d.country }); voteCountry(facts, d.country); }
-    const ents = (d.entities || []).map((e: any) => e.handle).filter(Boolean);
-    if (ents.length) rows.push({ k: "Encje", v: ents.join(", ") });
-    for (const ev of d.events || []) rows.push({ k: ev.eventAction, v: ev.eventDate });
-    if (rows.length) out.push({ title: "RDAP / WHOIS", rows });
-  } catch {}
-
-  try {
-    const d = await fetchJson(`https://stat.ripe.net/data/whois/data.json?resource=${ip}`);
-    const obj = d?.data?.records?.[0] ?? [];
-    const rows: Row[] = [];
-    for (const r of obj) {
-      const key = r.key ?? r.type ?? "info";
-      const val = Array.isArray(r.value) ? r.value.join(", ") : (r.value ?? "");
+    for (const r of records) {
+      const ro = asObj(r);
+      const key = str(ro.key) || str(ro.type) || "info";
+      const val = Array.isArray(ro.value) ? ro.value.map(x => str(x)).join(", ") : str(ro.value);
       if (!val) continue;
-      rows.push({ k: key, v: val });
+      rows.push({ k: key, v: val.slice(0, 300) });
       if (key === "netname" && !facts.rdapName) facts.rdapName = val;
       if (key === "country") voteCountry(facts, val);
       if (key === "abuse-mailbox") facts.abuse = uniq([...(facts.abuse || []), val]);
+      if (key === "org-name" && !facts.asnName) facts.asnName = val;
+      if (key === "descr" && !facts.allocationName) facts.allocationName = val;
     }
     if (rows.length) out.push({ title: "RIPE Stat WHOIS", rows: rows.slice(0, 30) });
-  } catch {}
+  }
+  // PTR przez Google DoH (niezależnie od geo)
+  {
+    const ptrResp = await doh(ip, "PTR");
+    const ptrs = answersOfType(ptrResp, 12).map((a: any) => str(a.data).replace(/\.$/, "")).filter(Boolean);
+    if (ptrs.length && !facts.ptr) facts.ptr = ptrs[0];
+  }
 }
 
 async function probeIp2c(ip: string, facts: Facts, out: Card[]) {
   try {
-    const res = await fetch(`https://ip2c.org/${ip}`);
+    const res = await fetchWithTimeout(`https://ip2c.org/${encodeURIComponent(ip)}`);
+    const t0 = performance.now();
+    if (!res.ok) { srcPush(facts, "ip2c.org", false, performance.now() - t0); return; }
     const txt = await res.text();
+    srcPush(facts, "ip2c.org", true, performance.now() - t0);
     const parts = txt.split(";");
-    if (parts[0] === "1") {
+    if (parts[0] === "1" && str(parts[3])) {
       out.push({ title: "ip2c.org", rows: [
-        { k: "Status", v: parts[0] }, { k: "Kod kraju (2)", v: parts[1] ?? "—" },
-        { k: "Kod kraju (3)", v: parts[2] ?? "—" }, { k: "Nazwa kraju", v: parts[3] ?? "—" },
+        { k: "Kod kraju (2)", v: str(parts[1]) || "—" },
+        { k: "Kod kraju (3)", v: str(parts[2]) || "—" },
+        { k: "Nazwa kraju", v: str(parts[3]) || "—" },
       ]});
       voteCountry(facts, parts[3]);
     }
-  } catch {}
+  } catch { srcPush(facts, "ip2c.org", false, 0); }
 }
 
 async function probeShodan(ip: string, facts: Facts, out: Card[]) {
   try {
-    const res = await fetch(`https://internetdb.shodan.io/${ip}`);
+    const t0 = performance.now();
+    const res = await fetchWithTimeout(`https://internetdb.shodan.io/${encodeURIComponent(ip)}`);
     if (res.status === 404) {
+      srcPush(facts, "Shodan InternetDB", true, performance.now() - t0);
       out.push({ title: "Shodan InternetDB", rows: [{ k: "Info", v: "Brak danych w Shodan dla tego IP" }] });
       return;
     }
-    const d = await res.json();
+    if (!res.ok) { srcPush(facts, "Shodan InternetDB", false, performance.now() - t0); return; }
+    const d = asObj(await res.json());
+    srcPush(facts, "Shodan InternetDB", true, performance.now() - t0);
     out.push({ title: "Shodan InternetDB", rows: [
-      { k: "Porty", v: (d.ports || []).join(", ") || "—" },
-      { k: "Hostnames", v: (d.hostnames || []).join(", ") || "—" },
-      { k: "Tagi", v: (d.tags || []).join(", ") || "—" },
-      { k: "CVE", v: (d.vulns || []).join(", ") || "—" },
-      { k: "CPE", v: (d.cpes || []).join(", ") || "—" },
+      { k: "Porty", v: asArr(d.ports).join(", ") || "—" },
+      { k: "Hostnames", v: asArr(d.hostnames).join(", ") || "—" },
+      { k: "Tagi", v: asArr(d.tags).join(", ") || "—" },
+      { k: "CVE", v: asArr(d.vulns).join(", ") || "—", cls: asArr(d.vulns).length ? "bad" : undefined },
+      { k: "CPE", v: asArr(d.cpes).join(", ") || "—" },
     ]});
-    if (Array.isArray(d.ports) && d.ports.length) facts.openPorts = d.ports;
-    if (Array.isArray(d.vulns) && d.vulns.length) {
-      facts.cves = d.vulns;
-      facts.risk = uniq([...(facts.risk || []), `CVE×${d.vulns.length}`]);
+    const ports = asArr(d.ports).map(num).filter((n): n is number => n !== undefined);
+    if (ports.length) facts.openPorts = ports;
+    const vulns = asArr(d.vulns).map(String).filter(Boolean);
+    if (vulns.length) {
+      facts.cves = uniq([...(facts.cves || []), ...vulns]);
+      facts.risk = uniq([...(facts.risk || []), `CVE×${vulns.length}`]);
     }
-    if (Array.isArray(d.hostnames) && d.hostnames.length) {
-      facts.hostnames = d.hostnames;
-      if (!facts.ptr) facts.ptr = d.hostnames[0];
+    const hostnames = asArr(d.hostnames).map(String).filter(Boolean);
+    if (hostnames.length) {
+      facts.hostnames = uniq([...(facts.hostnames || []), ...hostnames]);
+      if (!facts.ptr) facts.ptr = hostnames[0];
     }
-    if (Array.isArray(d.cpes) && d.cpes.length) facts.cpes = d.cpes;
-  } catch {}
+    const cpes = asArr(d.cpes).map(String).filter(Boolean);
+    if (cpes.length) facts.cpes = uniq([...(facts.cpes || []), ...cpes]);
+  } catch { srcPush(facts, "Shodan InternetDB", false, 0); }
 }
 
 async function probeTorExit(ip: string, facts: Facts, out: Card[]) {
-  try {
-    const res = await fetch("https://check.torproject.org/torbulkexitlist");
-    const txt = await res.text();
-    const isTor = txt.split("\n").some(l => l.trim() === ip);
-    if (isTor) facts.risk = uniq([...(facts.risk || []), "Tor"]);
-    out.push({ title: "Tor Exit Node", rows: [{ k: "Czy to exit node Tor", v: String(isTor) }] });
-  } catch {}
+  const txt = await getText("https://check.torproject.org/torbulkexitlist", facts, "Tor exit list");
+  if (!txt) return;
+  const isTor = txt.split("\n").some(l => l.trim() === ip);
+  if (isTor) facts.risk = uniq([...(facts.risk || []), "Tor exit"]);
+  out.push({ title: "Tor Exit Node", rows: [{ k: "Czy to exit node Tor", v: isTor ? "TAK" : "nie", cls: isTor ? "bad" : "good" }] });
 }
 
 // ============================================================
@@ -724,68 +892,73 @@ async function probeTorExit(ip: string, facts: Facts, out: Card[]) {
 // ============================================================
 async function addRipeIntel(ip: string, facts: Facts, out: Card[]): Promise<void> {
   const enc = encodeURIComponent(ip);
-  const prefixResp = await getJson(`https://stat.ripe.net/data/prefix-overview/data.json?resource=${enc}`);
-  if (!prefixResp || prefixResp.status !== "ok" || !prefixResp.data) return;
-  const pd = prefixResp.data;
-  const asns: any[] = Array.isArray(pd.asns) ? pd.asns : [];
-  const prefix: string = pd.resource || "";
+  const prefixResp = asObj(await getJson(`https://stat.ripe.net/data/prefix-overview/data.json?resource=${enc}`, facts, "RIPEstat prefix-overview"));
+  const pd = asObj(prefixResp.data);
+  if (!Object.keys(pd).length) return;
+  const asns: any[] = asArr(pd.asns);
+  const prefix = str(pd.resource);
   if (prefix && !facts.prefix) facts.prefix = prefix;
-  if (asns[0]?.asn) {
+  if (asns[0] && num(asns[0].asn) !== undefined) {
     voteAsn(facts, asns[0].asn);
-    if (asns[0].holder && !facts.asnName) facts.asnName = asns[0].holder;
+    if (!facts.asnName && str(asns[0].holder)) facts.asnName = str(asns[0].holder);
   }
-  const rirBlock = pd.block ? `${pd.block.resource || ""} — ${pd.block.desc || pd.block.name || ""}`.trim() : "—";
+  const block = asObj(pd.block);
+  const rirBlock = `${str(block.resource)} ${str(block.desc) || str(block.name)}`.trim();
   out.push({ title: "🛰️ RIPEstat — prefix / ASN", rows: [
     { k: "Prefix", v: prefix || "—" },
     { k: "Ogłoszony", v: String(pd.announced ?? "—") },
-    { k: "ASN", v: asns.map((a: any) => `AS${a.asn} ${a.holder || ""}`.trim()).join(", ") || "—" },
+    { k: "ASN", v: asns.map((a: any) => `AS${num(a.asn) ?? "?"} ${str(a.holder)}`.trim()).join(", ") || "—" },
     { k: "Blok RIR", v: rirBlock || "—" },
-    { k: "Powiązane prefiksy", v: String(pd.actual_num_related ?? (pd.related_prefixes?.length || 0)) },
+    { k: "Powiązane prefiksy", v: String(pd.actual_num_related ?? asArr(pd.related_prefixes).length) },
   ]});
 
-  const asn = asns[0]?.asn;
-  if (!asn) return;
+  const asn = num(asns[0]?.asn);
+  if (asn === undefined) return;
   const [routing, asOv, neigh, abuse, rpki] = await Promise.all([
-    getJson(`https://stat.ripe.net/data/routing-status/data.json?resource=${encodeURIComponent(prefix || ip)}`),
-    getJson(`https://stat.ripe.net/data/as-overview/data.json?resource=AS${asn}`),
-    getJson(`https://stat.ripe.net/data/asn-neighbours/data.json?resource=AS${asn}`),
-    getJson(`https://stat.ripe.net/data/abuse-contact-finder/data.json?resource=${enc}`),
-    prefix ? getJson(`https://stat.ripe.net/data/rpki-validation/data.json?resource=AS${asn}&prefix=${encodeURIComponent(prefix)}`) : Promise.resolve(null),
+    getJson(`https://stat.ripe.net/data/routing-status/data.json?resource=${encodeURIComponent(prefix || ip)}`, facts, "RIPEstat routing-status"),
+    getJson(`https://stat.ripe.net/data/as-overview/data.json?resource=AS${asn}`, facts, "RIPEstat as-overview"),
+    getJson(`https://stat.ripe.net/data/asn-neighbours/data.json?resource=AS${asn}`, facts, "RIPEstat asn-neighbours"),
+    getJson(`https://stat.ripe.net/data/abuse-contact-finder/data.json?resource=${enc}`, facts, "RIPEstat abuse-contact"),
+    prefix ? getJson(`https://stat.ripe.net/data/rpki-validation/data.json?resource=AS${asn}&prefix=${encodeURIComponent(prefix)}`, facts, "RIPEstat rpki") : Promise.resolve(null),
   ]);
 
-  const rd = routing?.data;
-  if (rd) {
-    const vis4 = rd.visibility?.v4;
-    const vis6 = rd.visibility?.v6;
+  const rd = asObj(asObj(routing).data);
+  if (Object.keys(rd).length) {
+    const vis4 = asObj(rd.visibility?.v4);
+    const vis6 = asObj(rd.visibility?.v6);
+    const firstSeen = asObj(rd.first_seen);
+    const lastSeen = asObj(rd.last_seen);
     out.push({ title: "🛰️ RIPEstat — status routingu", rows: [
-      { k: "Prefix", v: rd.resource || prefix || "—" },
-      { k: "Pierwsze ogłoszenie", v: rd.first_seen ? `${rd.first_seen.prefix} / AS${rd.first_seen.origin} / ${rd.first_seen.time}` : "—" },
-      { k: "Ostatnio widziany", v: rd.last_seen ? `${rd.last_seen.prefix} / AS${rd.last_seen.origin} / ${rd.last_seen.time}` : "—" },
-      { k: "Widoczność v4", v: vis4 ? `${vis4.ris_peers_seeing}/${vis4.total_ris_peers} peers RIS` : "—" },
-      { k: "Widoczność v6", v: vis6 ? `${vis6.ris_peers_seeing}/${vis6.total_ris_peers} peers RIS` : "—" },
-      { k: "Origins", v: (rd.origins || []).map((o: any) => `AS${o.origin}`).join(", ") || "—" },
-      { k: "More specifics", v: (rd.more_specifics || []).map((p: any) => `${p.prefix} (AS${p.origin})`).join(", ") || "—" },
-      { k: "Less specifics", v: (rd.less_specifics || []).map((p: any) => `${p.prefix} (AS${p.origin})`).join(", ") || "—" },
+      { k: "Prefix", v: str(rd.resource) || prefix || "—" },
+      { k: "Pierwsze ogłoszenie", v: firstSeen.prefix ? `${str(firstSeen.prefix)} / AS${num(firstSeen.origin) ?? "?"} / ${str(firstSeen.time)}` : "—" },
+      { k: "Ostatnio widziany", v: lastSeen.prefix ? `${str(lastSeen.prefix)} / AS${num(lastSeen.origin) ?? "?"} / ${str(lastSeen.time)}` : "—" },
+      { k: "Widoczność v4", v: num(vis4.ris_peers_seeing) !== undefined ? `${vis4.ris_peers_seeing}/${vis4.total_ris_peers} peers RIS` : "—" },
+      { k: "Widoczność v6", v: num(vis6.ris_peers_seeing) !== undefined ? `${vis6.ris_peers_seeing}/${vis6.total_ris_peers} peers RIS` : "—" },
+      { k: "Origins", v: asArr(rd.origins).map((o: any) => `AS${num(asObj(o).origin) ?? "?"}`).join(", ") || "—" },
+      { k: "More specifics", v: asArr(rd.more_specifics).map((p: any) => `${str(asObj(p).prefix)} (AS${num(asObj(p).origin) ?? "?"})`).join(", ") || "—" },
+      { k: "Less specifics", v: asArr(rd.less_specifics).map((p: any) => `${str(asObj(p).prefix)} (AS${num(asObj(p).origin) ?? "?"})`).join(", ") || "—" },
     ]});
   }
 
-  const ad = asOv?.data;
-  if (ad) {
+  const ad = asObj(asObj(asOv).data);
+  if (Object.keys(ad).length) {
+    const blk = asObj(ad.block);
+    if (!facts.asnName && str(ad.holder)) facts.asnName = str(ad.holder);
     out.push({ title: "🛰️ RIPEstat — ASN", rows: [
-      { k: "ASN", v: `AS${ad.resource}` },
-      { k: "Holder", v: ad.holder || "—" },
+      { k: "ASN", v: `AS${num(ad.resource) ?? asn}` },
+      { k: "Holder", v: str(ad.holder) || "—" },
       { k: "Ogłoszony", v: String(ad.announced ?? "—") },
-      { k: "Blok", v: ad.block ? `${ad.block.resource} — ${ad.block.name || ad.block.desc || ""}` : "—" },
+      { k: "Blok", v: blk.resource ? `${str(blk.resource)} — ${str(blk.name) || str(blk.desc)}` : "—" },
     ]});
   }
 
-  const nd = neigh?.data;
-  if (nd) {
-    const counts = nd.neighbour_counts || {};
-    const tops = (nd.neighbours || []).slice()
-      .sort((a: any, b: any) => (b.power || 0) - (a.power || 0) || (b.v4_peers || 0) - (a.v4_peers || 0))
+  const nd = asObj(asObj(neigh).data);
+  if (Object.keys(nd).length) {
+    const counts = asObj(nd.neighbour_counts);
+    const tops = asArr(nd.neighbours).slice()
+      .sort((a: any, b: any) => (num(b.power) || 0) - (num(a.power) || 0) || (num(b.v4_peers) || 0) - (num(a.v4_peers) || 0))
       .slice(0, 10)
-      .map((n: any) => `AS${n.asn} (${n.type}, ${n.v4_peers || 0} v4 peers)`);
+      .map((n: any) => `AS${num(asObj(n).asn) ?? "?"} (${str(n.type)}, ${num(n.v4_peers) ?? 0} v4 peers)`);
     out.push({ title: "🛰️ RIPEstat — sąsiedzi ASN", rows: [
       { k: "Left / Right", v: `${counts.left ?? "—"} / ${counts.right ?? "—"}` },
       { k: "Unikalni", v: String(counts.unique ?? "—") },
@@ -794,21 +967,22 @@ async function addRipeIntel(ip: string, facts: Facts, out: Card[]): Promise<void
     ]});
   }
 
-  const abuseContacts: string[] = abuse?.data?.abuse_contacts || [];
+  const abuseContacts: string[] = asArr(asObj(asObj(asObj(abuse).data)).abuse_contacts).map(String).filter(Boolean);
   if (abuseContacts.length) {
     facts.abuse = uniq([...(facts.abuse || []), ...abuseContacts]);
     out.push({ title: "🛰️ RIPEstat — kontakty abuse", rows: [
-      { k: "RIR", v: abuse.data.authoritative_rir || "—" },
+      { k: "RIR", v: str(asObj(asObj(abuse).data).authoritative_rir) || "—" },
       { k: "E-mail", v: abuseContacts.join(", ") },
     ]});
   }
 
-  const rk = rpki?.data;
-  if (rk) {
-    const roas = (rk.validating_roas || []).map((r: any) => `${r.prefix} (AS${r.origin}, max ${r.max_length ?? "—"})`);
+  const rk = asObj(asObj(rpki).data);
+  if (Object.keys(rk).length) {
+    const roas = asArr(rk.validating_roas).map((r: any) => `${str(asObj(r).prefix)} (AS${num(asObj(r).origin) ?? "?"}, max ${str(asObj(r).max_length) || "—"})`);
+    const status = str(rk.status);
     out.push({ title: "🛰️ RIPEstat — RPKI", rows: [
-      { k: "Status", v: rk.status || "—" },
-      { k: "Walidator", v: rk.validator || "—" },
+      { k: "Status", v: status || "—", cls: status === "invalid" ? "bad" : status === "valid" ? "good" : undefined },
+      { k: "Walidator", v: str(rk.validator) || "—" },
       { k: "ROA", v: roas.join(", ") || "—" },
     ]});
   }
@@ -817,8 +991,8 @@ async function addRipeIntel(ip: string, facts: Facts, out: Card[]): Promise<void
 async function addCymruIntel(ip: string, facts: Facts, out: Card[]): Promise<void> {
   const qname = cymruOriginName(ip);
   if (!qname) return;
-  const d = await getJson(`https://dns.google/resolve?name=${encodeURIComponent(qname)}&type=TXT`);
-  const raw = (d?.Answer || []).find((a: any) => a.type === 16)?.data;
+  const d = await getJson(`https://dns.google/resolve?name=${encodeURIComponent(qname)}&type=TXT`, facts, "Team Cymru origin");
+  const raw = asArr(asObj(d).Answer).find((a: any) => a.type === 16)?.data;
   if (!raw) return;
   const [asn, prefix, cc, rir, date] = String(raw).replace(/"/g, "").split("|").map((s: string) => s.trim());
   voteAsn(facts, asn);
@@ -826,169 +1000,182 @@ async function addCymruIntel(ip: string, facts: Facts, out: Card[]): Promise<voi
   if (rir && !facts.rir) facts.rir = rir.toUpperCase();
   voteCountry(facts, cc);
   out.push({ title: "🛰️ Team Cymru — pochodzenie ASN", rows: [
-    { k: "ASN", v: asn ? `AS${asn}` : "—" },
-    { k: "Prefix", v: prefix || "—" }, { k: "Kraj", v: cc || "—" },
+    { k: "ASN", v: /^\d+$/.test(asn) ? `AS${asn}` : asn || "—" },
+    { k: "Prefix", v: prefix || "—" },
+    { k: "Kraj", v: cc || "—" },
     { k: "Rejestr", v: rir ? rir.toUpperCase() : "—" },
     { k: "Przydział", v: date || "—" },
   ]});
-  if (!asn) return;
-  const ad = await getJson(`https://dns.google/resolve?name=${encodeURIComponent(`AS${asn}.asn.cymru.com`)}&type=TXT`);
-  const atxt = (ad?.Answer || []).find((a: any) => a.type === 16)?.data;
+  if (!/^\d+$/.test(asn)) return;
+  const ad = await getJson(`https://dns.google/resolve?name=${encodeURIComponent(`AS${asn}.asn.cymru.com`)}&type=TXT`, facts, "Team Cymru ASN");
+  const atxt = asArr(asObj(ad).Answer).find((a: any) => a.type === 16)?.data;
   if (!atxt) return;
   const [asn2, acc, rir2, date2, name] = String(atxt).replace(/"/g, "").split("|").map((s: string) => s.trim());
   if (name && !facts.asnName) facts.asnName = name;
   out.push({ title: "🛰️ Team Cymru — ASN", rows: [
     { k: "ASN", v: asn2 ? `AS${asn2}` : "—" },
-    { k: "Nazwa", v: name || "—" }, { k: "Kraj", v: acc || "—" },
+    { k: "Nazwa", v: name || "—" },
+    { k: "Kraj", v: acc || "—" },
     { k: "Rejestr", v: rir2 ? rir2.toUpperCase() : "—" },
     { k: "Przydział", v: date2 || "—" },
   ]});
 }
 
 async function addIpGuideIntel(ip: string, facts: Facts, out: Card[]): Promise<void> {
-  const d = await getJson(`https://ip.guide/${encodeURIComponent(ip)}`);
-  if (!d) return;
-  const net = d.network || {};
-  const as = net.autonomous_system || {};
-  const loc = d.location || {};
-  const rows: Row[] = [
-    { k: "Sieć CIDR", v: net.cidr || "—" },
-    { k: "Zakres hostów", v: net.hosts ? `${net.hosts.start} – ${net.hosts.end}` : "—" },
-    { k: "ASN", v: as.asn ? `AS${as.asn}` : "—" },
-    { k: "Nazwa ASN", v: as.name || "—" },
-    { k: "Organizacja", v: as.organization || "—" },
-    { k: "Kraj ASN / RIR", v: [as.country, as.rir].filter(Boolean).join(" / ") || "—" },
-    { k: "Lokalizacja", v: [loc.city, loc.country].filter(Boolean).join(", ") || "—" },
-    { k: "Strefa czasowa", v: loc.timezone || "—" },
-    { k: "Lat/Lon", v: loc.latitude !== undefined && loc.longitude !== undefined ? `${loc.latitude}, ${loc.longitude}` : "—" },
-  ];
+  const d = asObj(await getJson(`https://ip.guide/${encodeURIComponent(ip)}`, facts, "ip.guide"));
+  if (!Object.keys(d).length) return;
+  const net = asObj(d.network);
+  const as = asObj(net.autonomous_system);
+  const loc = asObj(d.location);
   voteAsn(facts, as.asn);
-  if (!facts.asnName && as.organization) facts.asnName = as.organization;
-  if (!facts.networkCidr && net.cidr) facts.networkCidr = net.cidr;
-  if (!facts.rir && as.rir) facts.rir = String(as.rir).toUpperCase();
+  if (!facts.asnName && str(as.organization)) facts.asnName = str(as.organization);
+  if (!facts.networkCidr && str(net.cidr)) facts.networkCidr = str(net.cidr);
+  if (!facts.rir && str(as.rir)) facts.rir = str(as.rir).toUpperCase();
   voteCountry(facts, loc.country);
-  if (!facts.city && loc.city) facts.city = loc.city;
-  if (!facts.timezone && loc.timezone) facts.timezone = loc.timezone;
-  out.push({ title: "🛰️ ip.guide — sieć / ASN", rows });
+  if (!facts.city && str(loc.city)) facts.city = str(loc.city);
+  if (!facts.timezone && str(loc.timezone)) facts.timezone = str(loc.timezone);
+  out.push({ title: "🛰️ ip.guide — sieć / ASN", rows: [
+    { k: "Sieć CIDR", v: str(net.cidr) || "—" },
+    { k: "Zakres hostów", v: net.hosts ? `${str(asObj(net.hosts).start)} – ${str(asObj(net.hosts).end)}` : "—" },
+    { k: "ASN", v: num(as.asn) !== undefined ? `AS${as.asn}` : "—" },
+    { k: "Nazwa ASN", v: str(as.name) || "—" },
+    { k: "Organizacja", v: str(as.organization) || "—" },
+    { k: "Kraj ASN / RIR", v: [str(as.country), str(as.rir)].filter(Boolean).join(" / ") || "—" },
+    { k: "Lokalizacja", v: [str(loc.city), str(loc.country)].filter(Boolean).join(", ") || "—" },
+    { k: "Strefa czasowa", v: str(loc.timezone) || "—" },
+    { k: "Lat/Lon", v: num(loc.latitude) !== undefined ? `${loc.latitude}, ${loc.longitude}` : "—" },
+  ]});
 }
 
 async function addRipeHierarchyIntel(ip: string, facts: Facts, out: Card[]): Promise<void> {
   const [ni, h] = await Promise.all([
-    getJson(`https://stat.ripe.net/data/network-info/data.json?resource=${encodeURIComponent(ip)}`),
-    getJson(`https://stat.ripe.net/data/address-space-hierarchy/data.json?resource=${encodeURIComponent(ip)}`),
+    getJson(`https://stat.ripe.net/data/network-info/data.json?resource=${encodeURIComponent(ip)}`, facts, "RIPEstat network-info"),
+    getJson(`https://stat.ripe.net/data/address-space-hierarchy/data.json?resource=${encodeURIComponent(ip)}`, facts, "RIPEstat hierarchy"),
   ]);
-  const nd = ni?.data; const hd = h?.data;
-  if (!nd && !hd) return;
+  const nd = asObj(asObj(ni).data);
+  const hd = asObj(asObj(h).data);
+  if (!Object.keys(nd).length && !Object.keys(hd).length) return;
   const rows: Row[] = [];
-  if (nd) {
-    if (nd.prefix) {
-      rows.push({ k: "Prefix", v: nd.prefix });
-      if (!facts.prefix) facts.prefix = nd.prefix;
-      if (!facts.networkCidr) facts.networkCidr = nd.prefix;
+  if (Object.keys(nd).length) {
+    if (str(nd.prefix)) {
+      rows.push({ k: "Prefix", v: str(nd.prefix) });
+      if (!facts.prefix) facts.prefix = str(nd.prefix);
+      if (!facts.networkCidr) facts.networkCidr = str(nd.prefix);
     }
-    if (Array.isArray(nd.asns) && nd.asns.length) {
-      rows.push({ k: "ASN", v: nd.asns.map((a: string) => `AS${a}`).join(", ") });
-      voteAsn(facts, nd.asns[0]);
+    const asns = asArr(nd.asns).map(String).filter(Boolean);
+    if (asns.length) {
+      rows.push({ k: "ASN", v: asns.map(a => `AS${a}`).join(", ") });
+      voteAsn(facts, asns[0]);
     }
   }
-  if (hd) {
+  if (Object.keys(hd).length) {
     if (hd.rir) { rows.push({ k: "RIR", v: String(hd.rir).toUpperCase() }); if (!facts.rir) facts.rir = String(hd.rir).toUpperCase(); }
-    const less = Array.isArray(hd.less_specific) ? hd.less_specific[0] : undefined;
-    if (less) {
-      const allocation = less.inetnum || less.resource || "";
-      const name = less.netname || "";
-      const descr = Array.isArray(less.descr) ? less.descr.join(" ") : (less.descr || "");
+    const less = asArr(hd.less_specific)[0];
+    if (less && typeof less === "object") {
+      const lo = asObj(less);
+      const allocation = str(lo.inetnum) || str(lo.resource);
+      const name = str(lo.netname);
+      const descr = asArr(lo.descr).join(" ") || str(lo.descr);
       if (allocation) rows.push({ k: "Alokacja", v: allocation });
       if (name) rows.push({ k: "Nazwa alokacji", v: name });
-      if (descr) rows.push({ k: "Opis alokacji", v: String(descr).slice(0, 300) });
-      if (less.country) { rows.push({ k: "Kraj alokacji", v: less.country }); voteCountry(facts, less.country); }
-      if (less.org) rows.push({ k: "Organizacja", v: less.org });
-      facts.allocation = allocation || facts.allocation;
-      facts.allocationName = name || facts.allocationName;
+      if (descr) rows.push({ k: "Opis alokacji", v: descr.slice(0, 300) });
+      if (str(lo.country)) { rows.push({ k: "Kraj alokacji", v: str(lo.country) }); voteCountry(facts, lo.country); }
+      if (str(lo.org)) rows.push({ k: "Organizacja", v: str(lo.org) });
+      if (allocation && !facts.allocation) facts.allocation = allocation;
+      if (name && !facts.allocationName) facts.allocationName = name;
     }
-    const exact = Array.isArray(hd.exact) ? hd.exact : [];
-    if (exact.length) rows.push({ k: "Dokładne wpisy", v: exact.slice(0, 6).map((x: any) => `${x.inetnum || x.resource || ""} ${x.netname || ""}`.trim()).join(" · ") });
-    const more = Array.isArray(hd.more_specific) ? hd.more_specific : [];
-    if (more.length) rows.push({ k: "More specific", v: more.slice(0, 12).map((x: any) => x.inetnum || x.resource || "").filter(Boolean).join(", ") });
+    const exact = asArr(hd.exact).slice(0, 6).map((x: any) => `${str(asObj(x).inetnum) || str(asObj(x).resource)} ${str(asObj(x).netname)}`.trim()).filter(Boolean);
+    if (exact.length) rows.push({ k: "Dokładne wpisy", v: exact.join(" · ") });
+    const more = asArr(hd.more_specific).slice(0, 12).map((x: any) => str(asObj(x).inetnum) || str(asObj(x).resource)).filter(Boolean);
+    if (more.length) rows.push({ k: "More specific", v: more.join(", ") });
   }
   if (rows.length) out.push({ title: "🛰️ RIPE — hierarchia / alokacja adresów", rows });
 }
 
 async function addRoutingHistoryIntel(ip: string, facts: Facts, out: Card[]): Promise<void> {
   const resource = facts.prefix || facts.networkCidr || ip;
-  const d = await getJson(`https://stat.ripe.net/data/routing-history/data.json?resource=${encodeURIComponent(resource)}&max_rows=20`);
-  const hd = d?.data;
-  if (!hd || !Array.isArray(hd.by_origin) || !hd.by_origin.length) return;
-  const byOrigin: any[] = hd.by_origin;
-  const origins = uniq(byOrigin.map((o: any) => `AS${o.origin}`));
+  const d = asObj(await getJson(`https://stat.ripe.net/data/routing-history/data.json?resource=${encodeURIComponent(resource)}&max_rows=20`, facts, "RIPEstat routing-history"));
+  const hd = asObj(d.data);
+  const byOrigin: any[] = asArr(hd.by_origin);
+  if (!byOrigin.length) return;
+  const origins = uniq(byOrigin.map((o: any) => `AS${num(asObj(o).origin) ?? "?"}`));
   let first = "", last = "";
   for (const origin of byOrigin) {
-    for (const prefix of origin.prefixes || []) {
-      for (const timeline of prefix.timelines || []) {
-        if (timeline.starttime && (!first || timeline.starttime < first)) first = timeline.starttime;
-        if (timeline.endtime && (!last || timeline.endtime > last)) last = timeline.endtime;
+    for (const prefix of asArr(asObj(origin).prefixes)) {
+      for (const timeline of asArr(asObj(prefix).timelines)) {
+        const tl = asObj(timeline);
+        if (str(tl.starttime) && (!first || str(tl.starttime) < first)) first = str(tl.starttime);
+        if (str(tl.endtime) && (!last || str(tl.endtime) > last)) last = str(tl.endtime);
       }
     }
   }
   const top = byOrigin.slice(0, 10).map((o: any) => {
-    const p = (o.prefixes || [])[0];
-    return `AS${o.origin}${p?.prefix ? ` ${p.prefix}` : ""} (${(o.prefixes || []).length} pref.)`;
+    const oo = asObj(o);
+    const p = asArr(oo.prefixes)[0];
+    return `AS${num(oo.origin) ?? "?"}${p ? ` ${str(asObj(p).prefix)}` : ""} (${asArr(oo.prefixes).length} pref.)`;
   });
   facts.bgpOrigins = origins;
   facts.bgpMoas = origins.length > 1;
   out.push({ title: "🛰️ RIPEstat — historia routingu BGP", rows: [
-    { k: "Prefix", v: hd.resource || resource },
+    { k: "Prefix", v: str(hd.resource) || resource },
     { k: "Originy", v: origins.join(", ") || "—" },
     { k: "Liczba originów", v: String(origins.length) },
-    { k: "MOAS (historia)", v: origins.length > 1 ? "⚠️ tak — wielu originów" : "nie" },
+    { k: "MOAS (historia)", v: origins.length > 1 ? "⚠️ tak — wielu originów" : "nie", cls: origins.length > 1 ? "warn" : undefined },
     { k: "Pierwsze ogłoszenie", v: first || "—" },
     { k: "Ostatnie ogłoszenie", v: last || "—" },
     { k: "Trasy (top)", v: top.join(" · ") || "—" },
   ]});
 }
 
-// NOWE: BGPView — upstreams / IX-y / RIR
 async function addBgpViewIntel(ip: string, facts: Facts, out: Card[]): Promise<void> {
-  const d = await getJson(`https://api.bgpview.io/ip/${encodeURIComponent(ip)}`);
-  if (!d || d.status !== "ok" || !d.data) return;
-  const prefixes = d.data.prefixes || [];
+  const d = asObj(await getJson(`https://api.bgpview.io/ip/${encodeURIComponent(ip)}`, facts, "BGPView ip"));
+  const data = asObj(d.data);
+  if (d.status !== "ok" || !Object.keys(data).length) return;
+  const prefixes = asArr(data.prefixes);
   if (!prefixes.length) return;
-  const p = prefixes[0];
-  if (p.asn?.asn) voteAsn(facts, p.asn.asn);
-  if (p.asn?.description && !facts.asnName) facts.asnName = p.asn.description;
-  if (p.prefix && !facts.prefix) facts.prefix = p.prefix;
-  const rir = d.data.rir_allocation?.rir_name;
-  if (rir && !facts.rir) facts.rir = String(rir).toUpperCase();
+  const p = asObj(prefixes[0]);
+  const pasn = asObj(p.asn);
+  if (num(pasn.asn) !== undefined) voteAsn(facts, pasn.asn);
+  if (str(pasn.description) && !facts.asnName) facts.asnName = str(pasn.description);
+  if (str(p.prefix) && !facts.prefix) facts.prefix = str(p.prefix);
+  const rir = str(asObj(data.rir_allocation).rir_name);
+  if (rir && !facts.rir) facts.rir = rir.toUpperCase();
 
   const rows: Row[] = [
-    { k: "Prefix", v: p.prefix || "—" },
-    { k: "Nazwa prefixu", v: p.description || "—" },
-    { k: "ASN", v: p.asn?.asn ? `AS${p.asn.asn} ${p.asn.name || ""} ${p.asn.description || ""}`.trim() : "—" },
+    { k: "Prefix", v: str(p.prefix) || "—" },
+    { k: "Nazwa prefixu", v: str(p.description) || "—" },
+    { k: "ASN", v: num(pasn.asn) !== undefined ? `AS${pasn.asn} ${str(pasn.name)} ${str(pasn.description)}`.trim() : "—" },
     { k: "RIR", v: rir || "—" },
-    { k: "Ilość prefiksów / IP", v: `${prefixes.length}` },
+    { k: "Ilość prefiksów", v: String(prefixes.length) },
   ];
-  if (p.asn?.asn) {
-    const [up, ixs] = await Promise.all([
-      getJson(`https://api.bgpview.io/asn/${p.asn.asn}/upstreams`),
-      getJson(`https://api.bgpview.io/asn/${p.asn.asn}/ixs`),
+  const asn = num(pasn.asn);
+  if (asn !== undefined) {
+    const [up, ixs, downs] = await Promise.all([
+      getJson(`https://api.bgpview.io/asn/${asn}/upstreams`, facts, "BGPView upstreams"),
+      getJson(`https://api.bgpview.io/asn/${asn}/ixs`, facts, "BGPView ixs"),
+      getJson(`https://api.bgpview.io/asn/${asn}/downstreams`, facts, "BGPView downstreams"),
     ]);
-    if (up?.data?.ipv4_upstreams?.length) {
-      const top = up.data.ipv4_upstreams.slice(0, 10).map((u: any) => `AS${u.asn} (${u.name || u.description || ""})`);
-      rows.push({ k: "Upstreams v4", v: top.join(", ") });
+    const ups = asArr(asObj(asObj(up).data).ipv4_upstreams);
+    if (ups.length) {
+      rows.push({ k: "Upstreams v4", v: ups.slice(0, 10).map((u: any) => `AS${num(asObj(u).asn) ?? "?"} (${str(asObj(u).name) || str(asObj(u).description)})`).join(", ") });
     }
-    if (ixs?.data?.ixs?.length) {
-      const names = ixs.data.ixs.slice(0, 10).map((i: any) => i.name);
-      rows.push({ k: "IX", v: names.join(", ") });
-      if (facts.peeringIx === undefined) facts.peeringIx = ixs.data.ixs.length;
+    const downs = asArr(asObj(asObj(downs).data).ipv4_downstreams);
+    if (downs.length) {
+      rows.push({ k: "Downstreams v4", v: downs.slice(0, 10).map((u: any) => `AS${num(asObj(u).asn) ?? "?"} (${str(asObj(u).name) || str(asObj(u).description)})`).join(", ") });
+    }
+    const ixList = asArr(asObj(asObj(ixs).data).ixs);
+    if (ixList.length) {
+      rows.push({ k: "IX", v: ixList.slice(0, 10).map((i: any) => str(asObj(i).name)).filter(Boolean).join(", ") });
+      if (facts.peeringIx === undefined) facts.peeringIx = ixList.length;
     }
   }
   out.push({ title: "🛰️ BGPView — prefix / upstreams / IX", rows });
 }
 
 async function addIpQueryIntel(ip: string, facts: Facts, out: Card[]): Promise<void> {
-  const d = await getJson(`https://api.ipquery.io/${encodeURIComponent(ip)}`);
-  if (!d) return;
-  const risk = d.risk || {};
+  const d = asObj(await getJson(`https://api.ipquery.io/${encodeURIComponent(ip)}`, facts, "ipquery.io"));
+  if (!Object.keys(d).length) return;
+  const risk = asObj(d.risk);
   const flags: string[] = [];
   if (risk.is_vpn) flags.push("VPN");
   if (risk.is_tor) flags.push("Tor");
@@ -996,158 +1183,179 @@ async function addIpQueryIntel(ip: string, facts: Facts, out: Card[]): Promise<v
   if (risk.is_datacenter) flags.push("Datacenter");
   if (risk.is_mobile) flags.push("Mobile");
   if (flags.length) facts.risk = uniq([...(facts.risk || []), ...flags]);
-  if (typeof risk.risk_score === "number") facts.riskScore = Math.max(facts.riskScore || 0, risk.risk_score);
-  if (d.isp?.asn) voteAsn(facts, d.isp.asn);
-  voteCountry(facts, d.location?.country);
-  if (!facts.city && d.location?.city) facts.city = d.location.city;
+  const rs = num(risk.risk_score);
+  if (rs !== undefined) facts.riskScore = Math.max(facts.riskScore || 0, rs);
+  const isp = asObj(d.isp);
+  voteAsn(facts, isp.asn);
+  const loc = asObj(d.location);
+  voteCountry(facts, loc.country);
+  if (!facts.city && str(loc.city)) facts.city = str(loc.city);
+  if (!facts.ptr && str(d.hostname)) facts.ptr = str(d.hostname);
   out.push({ title: "🛡️ IPQuery — ryzyko / sieć", rows: [
-    { k: "ISP", v: d.isp?.isp || d.isp?.org || "—" },
-    { k: "ASN", v: d.isp?.asn || "—" },
-    { k: "Kraj / miasto", v: [d.location?.country, d.location?.city].filter(Boolean).join(", ") || "—" },
-    { k: "VPN", v: String(!!risk.is_vpn) },
-    { k: "Tor", v: String(!!risk.is_tor) },
-    { k: "Proxy", v: String(!!risk.is_proxy) },
+    { k: "ISP", v: str(isp.isp) || str(isp.org) || "—" },
+    { k: "ASN", v: str(isp.asn) || "—" },
+    { k: "Kraj / miasto", v: [str(loc.country), str(loc.city)].filter(Boolean).join(", ") || "—" },
+    { k: "VPN", v: String(!!risk.is_vpn), cls: risk.is_vpn ? "warn" : undefined },
+    { k: "Tor", v: String(!!risk.is_tor), cls: risk.is_tor ? "bad" : undefined },
+    { k: "Proxy", v: String(!!risk.is_proxy), cls: risk.is_proxy ? "bad" : undefined },
     { k: "Datacenter", v: String(!!risk.is_datacenter) },
     { k: "Mobile", v: String(!!risk.is_mobile) },
-    { k: "Risk score", v: String(risk.risk_score ?? "—") },
+    { k: "Risk score", v: rs !== undefined ? String(rs) : "—" },
   ]});
 }
 
+const OTX_KEY = "3c7a438802c2a3d021c76a6f9553369efed134bdccc920d78645c4f6a4eb5c2f";
+const ABUSEIPDB_KEY = "ebda3dfab9c1870e4b612f5a7d1994c9fe3b6ba7af387bd28e55775e2b532ab13c6ec13d5b0f9f9a";
+
 async function addOtxIntel(ip: string, facts: Facts, out: Card[]): Promise<void> {
-  const apiKey = "3c7a438802c2a3d021c76a6f9553369efed134bdccc920d78645c4f6a4eb5c2f";
-  const headers = { "X-OTX-API-KEY": apiKey, "Accept": "application/json" };
+  const headers = { "X-OTX-API-KEY": OTX_KEY, "Accept": "application/json" };
   const kind = ip.includes(":") ? "IPv6" : "IPv4";
   const base = `https://otx.alienvault.com/api/v1/indicators/${kind}/${encodeURIComponent(ip)}`;
-  const d = await getJsonWithHeaders(`${base}/general`, headers);
-  if (!d) return;
-  const pi = d.pulse_info || {};
-  const pulses: any[] = Array.isArray(pi.pulses) ? pi.pulses : [];
-  const count = typeof pi.count === "number" ? pi.count : pulses.length;
+  const d = asObj(await getJsonWithHeaders(`${base}/general`, headers, facts, "OTX general"));
+  if (!Object.keys(d).length) return;
+  const pi = asObj(d.pulse_info);
+  const pulses: any[] = asArr(pi.pulses);
+  const count = num(pi.count) ?? pulses.length;
   facts.otxPulses = count;
-  const validation = (d.validation || []).map((v: any) => v.message || v.name).filter(Boolean);
-  for (const msg of validation) if (/tor/i.test(String(msg))) facts.risk = uniq([...(facts.risk || []), "Tor"]);
-  const related = pi.related?.other || {};
-  const malwareFamilies = (related.malware_families || []).slice(0, 10);
-  const adversaries = (related.adversary || []).slice(0, 10);
-  const industries = (related.industries || []).slice(0, 10);
+  const validation = asArr(d.validation).map((v: any) => str(asObj(v).message) || str(asObj(v).name)).filter(Boolean);
+  for (const msg of validation) if (/tor/i.test(msg)) facts.risk = uniq([...(facts.risk || []), "Tor"]);
+  if (count >= 5) facts.risk = uniq([...(facts.risk || []), `OTX×${count}`]);
+  const related = asObj(pi.related);
+  const other = asObj(related.other);
+  const malwareFamilies = asArr(other.malware_families).slice(0, 10).map(String);
+  const adversaries = asArr(other.adversary).slice(0, 10).map(String);
+  const industries = asArr(other.industries).slice(0, 10).map(String);
   const tags = new Set<string>();
-  const names = pulses.slice(0, 6).map((p: any) => { (p.tags || []).forEach((t: string) => tags.add(t)); return p.name; }).filter(Boolean);
+  const names = pulses.slice(0, 6).map((p: any) => { asArr(asObj(p).tags).forEach((t: any) => tags.add(str(t))); return str(asObj(p).name); }).filter(Boolean);
   const rows: Row[] = [
     { k: "Reputacja", v: String(d.reputation ?? "—") },
-    { k: "Pulsy zagrożeń", v: String(count) },
+    { k: "Pulsy zagrożeń", v: String(count), cls: count >= 5 ? "bad" : count > 0 ? "warn" : "good" },
     { k: "Walidacja", v: validation.join(", ") || "—" },
-    { k: "Malware", v: malwareFamilies.join(", ") || "—" },
+    { k: "Malware", v: malwareFamilies.join(", ") || "—", cls: malwareFamilies.length ? "bad" : undefined },
     { k: "Adwersarze", v: adversaries.join(", ") || "—" },
     { k: "Branże", v: industries.join(", ") || "—" },
     { k: "Tagi", v: Array.from(tags).slice(0, 20).join(", ") || "—" },
     { k: "Ostatnie pulsy", v: names.join(" · ").slice(0, 500) || "—" },
   ];
   const [passive, malware, urlList] = await Promise.all([
-    getJsonWithHeaders(`${base}/passive_dns`, headers),
-    getJsonWithHeaders(`${base}/malware`, headers),
-    getJsonWithHeaders(`${base}/url_list`, headers),
+    getJsonWithHeaders(`${base}/passive_dns`, headers, facts, "OTX passive DNS"),
+    getJsonWithHeaders(`${base}/malware`, headers, facts, "OTX malware"),
+    getJsonWithHeaders(`${base}/url_list`, headers, facts, "OTX url_list"),
   ]);
-  if (passive && Array.isArray(passive.passive_dns) && passive.passive_dns.length) {
-    const p = passive.passive_dns.slice(0, 20).map((r: any) => `${r.hostname || "?"} → ${r.address || "?"}${r.first ? ` (${String(r.first).slice(0, 10)})` : ""}`);
-    rows.push({ k: "Passive DNS", v: p.join(" · ") });
+  const pdns = asArr(asObj(passive).passive_dns);
+  if (pdns.length) {
+    rows.push({ k: "Passive DNS", v: pdns.slice(0, 20).map((r: any) => `${str(asObj(r).hostname) || "?"} → ${str(asObj(r).address) || "?"}${str(asObj(r).first) ? ` (${str(asObj(r).first).slice(0, 10)})` : ""}`).join(" · ") });
   }
-  if (malware && Array.isArray(malware.data) && malware.data.length) {
-    const m = malware.data.slice(0, 10).map((r: any) => {
-      const hash = String(r.hash || "").slice(0, 16);
-      const det = Array.isArray(r.detections) ? r.detections.slice(0, 3).join("/") : "";
+  const mw = asArr(asObj(malware).data);
+  if (mw.length) {
+    rows.push({ k: "Malware samples", v: mw.slice(0, 10).map((r: any) => {
+      const hash = str(asObj(r).hash).slice(0, 16);
+      const det = asArr(asObj(r).detections).slice(0, 3).join("/");
       return `${hash}${det ? ` [${det}]` : ""}`;
-    });
-    rows.push({ k: "Malware samples", v: m.join(" · ") });
+    }).join(" · ") });
   }
-  if (urlList && Array.isArray(urlList.url_list) && urlList.url_list.length) {
-    const u = urlList.url_list.slice(0, 10).map((r: any) => String(r.url || ""));
-    rows.push({ k: "URL-e (próbka)", v: u.join(" · ") });
+  const urls = asArr(asObj(urlList).url_list);
+  if (urls.length) {
+    rows.push({ k: "URL-e (próbka)", v: urls.slice(0, 10).map((r: any) => str(asObj(r).url)).filter(Boolean).join(" · ") });
   }
   out.push({ title: "🛡️ AlienVault OTX — reputacja IP", rows });
 }
 
-// NOWE: OTX dla domeny
 async function addOtxDomainIntel(hostname: string, facts: Facts, out: Card[]): Promise<void> {
-  const apiKey = "3c7a438802c2a3d021c76a6f9553369efed134bdccc920d78645c4f6a4eb5c2f";
-  const headers = { "X-OTX-API-KEY": apiKey, "Accept": "application/json" };
-  const d = await getJsonWithHeaders(`https://otx.alienvault.com/api/v1/indicators/domain/${encodeURIComponent(hostname)}/general`, headers);
-  if (!d) return;
-  const pi = d.pulse_info || {};
-  const pulses: any[] = Array.isArray(pi.pulses) ? pi.pulses : [];
-  const count = typeof pi.count === "number" ? pi.count : pulses.length;
+  const headers = { "X-OTX-API-KEY": OTX_KEY, "Accept": "application/json" };
+  const d = asObj(await getJsonWithHeaders(`https://otx.alienvault.com/api/v1/indicators/domain/${encodeURIComponent(hostname)}/general`, headers, facts, "OTX domain"));
+  if (!Object.keys(d).length) return;
+  const pi = asObj(d.pulse_info);
+  const pulses: any[] = asArr(pi.pulses);
+  const count = num(pi.count) ?? pulses.length;
   if (count === 0) return;
-  const names = pulses.slice(0, 5).map((p: any) => p.name).filter(Boolean);
+  const names = pulses.slice(0, 5).map((p: any) => str(asObj(p).name)).filter(Boolean);
   const tags = new Set<string>();
-  pulses.slice(0, 5).forEach((p: any) => (p.tags || []).forEach((t: string) => tags.add(t)));
+  pulses.slice(0, 5).forEach((p: any) => asArr(asObj(p).tags).forEach((t: any) => tags.add(str(t))));
   out.push({ title: "🛡️ AlienVault OTX — domena", rows: [
     { k: "Reputacja", v: String(d.reputation ?? "—") },
-    { k: "Pulsy", v: String(count) },
+    { k: "Pulsy", v: String(count), cls: count >= 5 ? "bad" : count > 0 ? "warn" : undefined },
     { k: "Tagi", v: Array.from(tags).slice(0, 15).join(", ") || "—" },
     { k: "Ostatnie pulsy", v: names.join(" · ") || "—" },
   ]});
 }
 
 async function addAbuseIpdbIntel(ip: string, facts: Facts, out: Card[]): Promise<void> {
-  const apiKey = "ebda3dfab9c1870e4b612f5a7d1994c9fe3b6ba7af387bd28e55775e2b532ab13c6ec13d5b0f9f9a";
-  const d = await getJsonWithHeaders(
+  const d = asObj(await getJsonWithHeaders(
     `https://api.abuseipdb.com/api/v2/check?ipAddress=${encodeURIComponent(ip)}&maxAgeInDays=90&verbose=true`,
-    { "Key": apiKey, "Accept": "application/json" }
-  );
-  if (!d || !d.data) return;
-  const x = d.data;
-  const score = Number(x.abuseConfidenceScore ?? 0);
-  const reports = Number(x.totalReports ?? 0);
+    { "Key": ABUSEIPDB_KEY, "Accept": "application/json" }, facts, "AbuseIPDB"
+  ));
+  const x = asObj(d.data);
+  if (!Object.keys(x).length) return;
+  const score = num(x.abuseConfidenceScore) ?? 0;
+  const reports = num(x.totalReports) ?? 0;
   facts.abuseipdbScore = score;
   facts.abuseipdbReports = reports;
   if (score >= 25) facts.risk = uniq([...(facts.risk || []), `AbuseIPDB ${score}%`]);
   if (reports > 0) facts.risk = uniq([...(facts.risk || []), `Abuse×${reports}`]);
   voteAsn(facts, x.asn);
   voteCountry(facts, x.countryCode);
+  const reportsArr = asArr(x.reports);
+  const catCounts = new Map<number, number>();
+  for (const r of reportsArr) for (const c of asArr(asObj(r).categories)) {
+    const cn = num(c);
+    if (cn !== undefined) catCounts.set(cn, (catCounts.get(cn) || 0) + 1);
+  }
+  const catNames = Array.from(catCounts.entries()).sort((a, b) => b[1] - a[1]).slice(0, 8)
+    .map(([c, n]) => `${ABUSEIPDB_CATS[c] || `cat ${c}`}×${n}`);
+  facts.abuseipdbCats = catNames;
   const rows: Row[] = [
-    { k: "IP", v: x.ipAddress || "—" },
-    { k: "Publiczne", v: String(x.isPublic) },
+    { k: "IP", v: str(x.ipAddress) || "—" },
+    { k: "Publiczne", v: String(x.isPublic ?? "—") },
     { k: "Wersja IP", v: x.ipVersion !== undefined ? `IPv${x.ipVersion}` : "—" },
-    { k: "Kraj", v: `${flagEmoji(x.countryCode)} ${x.countryCode || "—"}` },
-    { k: "ISP", v: x.isp || "—" }, { k: "Domena", v: x.domain || "—" },
-    { k: "Typ użytkowania", v: x.usageType || "—" },
-    { k: "ASN", v: x.asn || "—" },
-    { k: "Hostnames", v: (x.hostnames || []).join(", ") || "—" },
-    { k: "Whitelist", v: String(x.isWhitelisted) },
-    { k: "Abuse confidence", v: score >= 50 ? `🔴 ${score}%` : score >= 25 ? `🟠 ${score}%` : `🟢 ${score}%` },
+    { k: "Kraj", v: `${flagEmoji(str(x.countryCode))} ${str(x.countryCode) || "—"}` },
+    { k: "ISP", v: str(x.isp) || "—" },
+    { k: "Domena", v: str(x.domain) || "—" },
+    { k: "Typ użytkowania", v: str(x.usageType) || "—" },
+    { k: "ASN", v: str(x.asn) || "—" },
+    { k: "Hostnames", v: asArr(x.hostnames).join(", ") || "—" },
+    { k: "Whitelist", v: String(x.isWhitelisted ?? "—") },
+    { k: "Abuse confidence", v: score >= 50 ? `🔴 ${score}%` : score >= 25 ? `🟠 ${score}%` : `🟢 ${score}%`, cls: score >= 50 ? "bad" : score >= 25 ? "warn" : "good" },
     { k: "Łącznie raportów", v: String(reports) },
     { k: "Różni użytkownicy", v: String(x.numDistinctUsers ?? 0) },
-    { k: "Ostatni raport", v: x.lastReportedAt || "—" },
+    { k: "Ostatni raport", v: str(x.lastReportedAt) || "—" },
   ];
-  if (Array.isArray(x.reports) && x.reports.length) {
-    const rep = x.reports.slice(0, 10).map((r: any) => {
-      const cat = (r.categories || []).join("/");
-      const when = String(r.reportedAt || "").slice(0, 10);
-      const comment = r.comment ? ` — ${String(r.comment).slice(0, 80)}` : "";
-      return `${when} [${cat}]${comment}`;
-    });
-    rows.push({ k: "Raporty (10)", v: rep.join(" · ") });
+  if (catNames.length) rows.push({ k: "Kategorie raportów", v: catNames.join(", ") });
+  if (reportsArr.length) {
+    rows.push({ k: "Raporty (10)", v: reportsArr.slice(0, 10).map((r: any) => {
+      const cat = asArr(asObj(r).categories).map(c => ABUSEIPDB_CATS[num(c) ?? -1] || String(c)).join("/");
+      const when = str(asObj(r).reportedAt).slice(0, 10);
+      const comment = str(asObj(r).comment).slice(0, 80);
+      return `${when} [${cat}]${comment ? ` — ${comment}` : ""}`;
+    }).join(" · ") });
   }
   out.push({ title: "🛡️ AbuseIPDB — raporty nadużyć", rows });
 }
 
 async function addIpapiIsIntel(ip: string, facts: Facts, out: Card[]): Promise<void> {
-  const d = await getJson(`https://api.ipapi.is/?q=${encodeURIComponent(ip)}`);
-  if (!d) return;
-  if (d.asn) voteAsn(facts, String(d.asn).split(" ")[0]);
+  const d = asObj(await getJson(`https://api.ipapi.is/?q=${encodeURIComponent(ip)}`, facts, "ipapi.is"));
+  if (!Object.keys(d).length) return;
+  voteAsn(facts, str(d.asn).split(" ")[0]);
   voteCountry(facts, d.country);
-  if (!facts.city && d.city) facts.city = d.city;
-  if (!facts.timezone && d.timezone) facts.timezone = d.timezone;
+  if (!facts.city && str(d.city)) facts.city = str(d.city);
+  if (!facts.timezone && str(d.timezone)) facts.timezone = str(d.timezone);
+  if (!facts.ptr && str(d.hostname)) facts.ptr = str(d.hostname);
+  const dc = asObj(d.datacenter);
   out.push({ title: "🛡️ ipapi.is — host / firma", rows: [
-    { k: "Hostname", v: d.hostname || "—" }, { k: "Firma", v: d.company || "—" },
-    { k: "ASN", v: d.asn || "—" },
-    { k: "Kraj / region", v: [d.country, d.region].filter(Boolean).join(", ") || "—" },
-    { k: "Miasto", v: d.city || "—" }, { k: "Strefa czasowa", v: d.timezone || "—" },
-    { k: "Bogon / prywatny", v: String(d.is_bogon ?? "—") },
+    { k: "Hostname", v: str(d.hostname) || "—" },
+    { k: "Firma", v: str(d.company) || "—" },
+    { k: "ASN", v: str(d.asn) || "—" },
+    { k: "Kraj / region", v: [str(d.country), str(d.region)].filter(Boolean).join(", ") || "—" },
+    { k: "Miasto", v: str(d.city) || "—" },
+    { k: "Strefa czasowa", v: str(d.timezone) || "—" },
+    { k: "Bogon / prywatny", v: String(d.is_bogon ?? "—"), cls: d.is_bogon ? "warn" : undefined },
+    { k: "Datacenter", v: dc.datacenter ? `${str(dc.datacenter)} (${str(dc.region)})` : "—" },
   ]});
+  if (str(dc.datacenter)) facts.risk = uniq([...(facts.risk || []), "Datacenter"]);
 }
 
 async function addReverseIpIntel(ip: string, facts: Facts, out: Card[]): Promise<void> {
-  const txt = await getText(`https://api.hackertarget.com/reverseiplookup/?q=${encodeURIComponent(ip)}`);
+  const txt = await getText(`https://api.hackertarget.com/reverseiplookup/?q=${encodeURIComponent(ip)}`, facts, "HackerTarget reverse IP");
   if (!txt) return;
   const clean = txt.trim();
   if (!clean || /error|api count exceeded|invalid/i.test(clean.slice(0, 120))) return;
@@ -1160,74 +1368,82 @@ async function addReverseIpIntel(ip: string, facts: Facts, out: Card[]): Promise
   ]});
 }
 
-// NOWE: URLhaus (abuse.ch) — złośliwe URL-e hostowane na IP/domenie
-async function addUrlhausIntel(ip: string, hostname: string | undefined, facts: Facts, out: Card[]): Promise<void> {
-  const target = hostname || ip;
-  const ctl = new AbortController();
-  const timer = setTimeout(() => ctl.abort(), 15000);
-  try {
-    const body = new URLSearchParams({ host: target });
-    const res = await fetch("https://urlhaus-api.abuse.ch/v1/host/", {
-      method: "POST",
-      body,
-      signal: ctl.signal,
-    });
-    if (!res.ok) return;
-    const d = await res.json();
-    if (!d || d.query_status === "no_results" || !Array.isArray(d.urls) || !d.urls.length) {
-      out.push({ title: "🦠 URLhaus (abuse.ch)", rows: [{ k: "Status", v: "✅ brak zgłoszeń URL" }] });
-      return;
-    }
-    const urls = d.urls.slice(0, 15).map((u: any) => {
-      const tags = (u.tags || []).slice(0, 3).join(",");
-      return `[${u.threat || "?"}] ${u.url}${u.date_added ? ` (${String(u.date_added).slice(0, 10)})` : ""}${tags ? ` [${tags}]` : ""}`;
-    });
-    const blacks = d.blacklists ? Object.keys(d.blacklists) : [];
-    out.push({ title: "🦠 URLhaus (abuse.ch)", rows: [
-      { k: "Status", v: `🔴 ${d.urls.length} złośliwych URL` },
-      { k: "URL-e (top)", v: urls.join(" · ") },
-      { k: "Czarne listy URLhaus", v: blacks.join(", ") || "—" },
-    ]});
-    facts.risk = uniq([...(facts.risk || []), `URLhaus×${d.urls.length}`]);
-    facts.urlhausUrls = (facts.urlhausUrls || []).concat(d.urls.slice(0, 20).map((u: any) => String(u.url || "")));
-  } catch { /* API może być CORS-blocked — pomiń cicho */ }
-  finally { clearTimeout(timer); }
+async function addGreyNoiseIntel(ip: string, facts: Facts, out: Card[]): Promise<void> {
+  const d = asObj(await getJson(`https://api.greynoise.io/v3/community/${encodeURIComponent(ip)}`, facts, "GreyNoise"));
+  if (!Object.keys(d).length) return;
+  const noise = !!d.noise;
+  const riot = !!d.riot;
+  const classification = str(d.classification);
+  facts.greynoise = {
+    noise, riot, classification,
+    name: str(d.name), actor: str(d.actor), lastSeen: str(d.last_seen),
+  };
+  if (noise && classification.toLowerCase() === "malicious") facts.risk = uniq([...(facts.risk || []), "GreyNoise: malicious"]);
+  else if (noise) facts.risk = uniq([...(facts.risk || []), "GreyNoise: noise"]);
+  const cls: RowCls | undefined = classification.toLowerCase() === "malicious" ? "bad" : noise ? "warn" : "good";
+  out.push({ title: "🛡️ GreyNoise — klasyfikacja ruchu", rows: [
+    { k: "Noise", v: String(noise) },
+    { k: "RIOT (znany serwis)", v: String(riot) },
+    { k: "Klasyfikacja", v: classification || "—", cls },
+    { k: "Nazwa", v: str(d.name) || "—" },
+    { k: "Aktor", v: str(d.actor) || "—" },
+    { k: "Ostatnio widziany", v: str(d.last_seen) || "—" },
+    { k: "Link viz", v: `<a class="ext" href="https://viz.greynoise.io/ip/${encodeURIComponent(ip)}" target="_blank" rel="noopener noreferrer">viz.greynoise.io</a>`, html: true },
+  ]});
 }
 
-// NOWE: ThreatFox (abuse.ch) — IOC malware dla IP/domeny
+async function addUrlhausIntel(ip: string, hostname: string | undefined, facts: Facts, out: Card[]): Promise<void> {
+  const targets = uniq([hostname, ip].filter(Boolean) as string[]);
+  let total = 0;
+  const allUrls: string[] = [];
+  const blacks = new Set<string>();
+  for (const target of targets) {
+    const d = asObj(await postJson("https://urlhaus-api.abuse.ch/v1/host/", new URLSearchParams({ host: target }).toString(), {}, facts, "URLhaus"));
+    if (!Object.keys(d).length) return;
+    if (d.query_status === "no_results" || !asArr(d.urls).length) continue;
+    total += asArr(d.urls).length;
+    allUrls.push(...asArr(d.urls).slice(0, 15).map((u: any) => `[${str(asObj(u).threat) || "?"}] ${str(asObj(u).url)}${str(asObj(u).date_added) ? ` (${str(asObj(u).date_added).slice(0, 10)})` : ""}`));
+    for (const b of Object.keys(asObj(d.blacklists))) blacks.add(b);
+  }
+  if (!total) {
+    out.push({ title: "🦠 URLhaus (abuse.ch)", rows: [{ k: "Status", v: "✅ brak zgłoszeń URL", cls: "good" }] });
+    return;
+  }
+  out.push({ title: "🦠 URLhaus (abuse.ch)", rows: [
+    { k: "Status", v: `🔴 ${total} złośliwych URL`, cls: "bad" },
+    { k: "URL-e (top)", v: allUrls.slice(0, 15).join(" · ") },
+    { k: "Czarne listy URLhaus", v: Array.from(blacks).join(", ") || "—" },
+  ]});
+  facts.risk = uniq([...(facts.risk || []), `URLhaus×${total}`]);
+  facts.urlhausUrls = (facts.urlhausUrls || []).concat(allUrls.slice(0, 20));
+}
+
 async function addThreatFoxIntel(ip: string, hostname: string | undefined, facts: Facts, out: Card[]): Promise<void> {
-  const target = hostname || ip;
-  const ctl = new AbortController();
-  const timer = setTimeout(() => ctl.abort(), 15000);
-  try {
-    const res = await fetch("https://threatfox-api.abuse.ch/api/v1/", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ query: "search_ioc", search_term: target, exact_match: true }),
-      signal: ctl.signal,
-    });
-    if (!res.ok) return;
-    const d = await res.json();
-    if (!d || d.query_status === "no_results" || !Array.isArray(d.data) || !d.data.length) {
-      out.push({ title: "🔬 ThreatFox (abuse.ch)", rows: [{ k: "Status", v: "✅ brak IOC" }] });
-      return;
-    }
-    const iocs = d.data.slice(0, 12).map((i: any) => {
-      const malware = i.malware_printable || i.malware || "?";
-      const type = i.ioc_type || "?";
-      const date = String(i.first_seen_utc || "").slice(0, 10);
-      return `[${malware}] ${type} (${date})`;
-    });
-    out.push({ title: "🔬 ThreatFox (abuse.ch)", rows: [
-      { k: "Status", v: `🔴 ${d.data.length} IOC` },
-      { k: "IOC (top 12)", v: iocs.join(" · ") },
-    ]});
-    facts.risk = uniq([...(facts.risk || []), `ThreatFox×${d.data.length}`]);
-    facts.threatfoxIocs = (facts.threatfoxIocs || []).concat(
-      d.data.slice(0, 20).map((i: any) => ({ ioc: String(i.ioc || ""), malware: String(i.malware_printable || i.malware || "?") }))
-    );
-  } catch { /* pomiń cicho */ }
-  finally { clearTimeout(timer); }
+  const targets = uniq([hostname, ip].filter(Boolean) as string[]);
+  const iocs: any[] = [];
+  for (const target of targets) {
+    const d = asObj(await postJson("https://threatfox-api.abuse.ch/api/v1/",
+      JSON.stringify({ query: "search_ioc", search_term: target, exact_match: true }),
+      { "Content-Type": "application/json" }, facts, "ThreatFox"));
+    if (!Object.keys(d).length) return;
+    if (d.query_status === "no_results" || !asArr(d.data).length) continue;
+    iocs.push(...asArr(d.data));
+  }
+  if (!iocs.length) {
+    out.push({ title: "🔬 ThreatFox (abuse.ch)", rows: [{ k: "Status", v: "✅ brak IOC", cls: "good" }] });
+    return;
+  }
+  out.push({ title: "🔬 ThreatFox (abuse.ch)", rows: [
+    { k: "Status", v: `🔴 ${iocs.length} IOC`, cls: "bad" },
+    { k: "IOC (top 12)", v: iocs.slice(0, 12).map((i: any) => {
+      const io = asObj(i);
+      return `[${str(io.malware_printable) || str(io.malware) || "?"}] ${str(io.ioc_type) || "?"} (${str(io.first_seen_utc).slice(0, 10)})`;
+    }).join(" · ") },
+  ]});
+  facts.risk = uniq([...(facts.risk || []), `ThreatFox×${iocs.length}`]);
+  facts.threatfoxIocs = (facts.threatfoxIocs || []).concat(
+    iocs.slice(0, 20).map((i: any) => ({ ioc: str(asObj(i).ioc), malware: str(asObj(i).malware_printable) || str(asObj(i).malware) || "?" }))
+  );
 }
 
 const DNSBL_IP_ZONES: Array<{ zone: string; name: string }> = [
@@ -1250,8 +1466,7 @@ const DNSBL_DOMAIN_ZONES: Array<{ zone: string; name: string }> = [
 
 async function checkDnsbl(qname: string): Promise<{ listed: boolean; code?: string; blocked?: boolean }> {
   const d = await doh(qname, "A");
-  if (!d) return { listed: false };
-  const answers = (d.Answer || []).filter((a: any) => Number(a.type) === 1).map((a: any) => String(a.data || ""));
+  const answers = answersOfType(d, 1).map((a: any) => str(a.data));
   if (!answers.length) return { listed: false };
   const code = answers[0];
   if (/^127\.255\.255\./.test(code)) return { listed: false, code, blocked: true };
@@ -1264,23 +1479,23 @@ async function addDnsblIntel(ip: string, hostname: string | undefined, facts: Fa
   const listed: string[] = [];
   if (!ip.includes(":")) {
     const reversed = ip.split(".").reverse().join(".");
-    const results = await mapLimit(DNSBL_IP_ZONES, 6, async (z) => ({ z, r: await checkDnsbl(`${reversed}.${z.zone}`) }));
+    const results = await mapLimit(DNSBL_IP_ZONES, 6, async z => ({ z, r: await checkDnsbl(`${reversed}.${z.zone}`) }));
     for (const { z, r } of results) {
       if (!r) continue;
-      if (r.listed) { listed.push(z.name); rows.push({ k: z.name, v: `🔴 LISTED (${r.code || "?"})` }); }
+      if (r.listed) { listed.push(z.name); rows.push({ k: z.name, v: `🔴 LISTED (${r.code || "?"})`, cls: "bad" }); }
       else if (r.blocked) rows.push({ k: z.name, v: "⚠️ niedostępne — resolver blokowany" });
-      else rows.push({ k: z.name, v: "✅ czyste" });
+      else rows.push({ k: z.name, v: "✅ czyste", cls: "good" });
     }
   } else {
     rows.push({ k: "IPv6", v: "pominięto — DNSBL zwykle nie obsługuje IPv6" });
   }
   if (hostname) {
-    const results = await mapLimit(DNSBL_DOMAIN_ZONES, 4, async (z) => ({ z, r: await checkDnsbl(`${hostname}.${z.zone}`) }));
+    const results = await mapLimit(DNSBL_DOMAIN_ZONES, 4, async z => ({ z, r: await checkDnsbl(`${hostname}.${z.zone}`) }));
     for (const { z, r } of results) {
       if (!r) continue;
-      if (r.listed) { listed.push(`domena: ${z.name}`); rows.push({ k: `Domena — ${z.name}`, v: `🔴 LISTED (${r.code || "?"})` }); }
+      if (r.listed) { listed.push(`domena: ${z.name}`); rows.push({ k: `Domena — ${z.name}`, v: `🔴 LISTED (${r.code || "?"})`, cls: "bad" }); }
       else if (r.blocked) rows.push({ k: `Domena — ${z.name}`, v: "⚠️ niedostępne" });
-      else rows.push({ k: `Domena — ${z.name}`, v: "✅ czysta" });
+      else rows.push({ k: `Domena — ${z.name}`, v: "✅ czysta", cls: "good" });
     }
   }
   facts.dnsblListed = listed;
@@ -1289,59 +1504,62 @@ async function addDnsblIntel(ip: string, hostname: string | undefined, facts: Fa
 }
 
 async function addStopForumSpamIntel(ip: string, facts: Facts, out: Card[]): Promise<void> {
-  const d = await getJson(`https://api.stopforumspam.org/api?ip=${encodeURIComponent(ip)}&json`);
-  const x = d?.ip;
-  if (!x) return;
-  const appears = Number(x.appears || 0);
-  const frequency = Number(x.frequency || 0);
+  const d = asObj(await getJson(`https://api.stopforumspam.org/api?ip=${encodeURIComponent(ip)}&json`, facts, "StopForumSpam"));
+  const x = asObj(d.ip);
+  if (!Object.keys(x).length) return;
+  const appears = num(x.appears) ?? 0;
+  const frequency = num(x.frequency) ?? 0;
   if (appears > 0) facts.risk = uniq([...(facts.risk || []), "Spam"]);
   facts.spamAppears = appears;
   facts.spamFrequency = frequency;
   out.push({ title: "🛡️ StopForumSpam — spam / abuse", rows: [
     { k: "Wystąpienia", v: String(appears) },
     { k: "Częstotliwość", v: String(frequency) },
-    { k: "Ostatnio widziany", v: x.lastseen || "—" },
+    { k: "Ostatnio widziany", v: str(x.lastseen) || "—" },
     { k: "ASN", v: x.asn ? `AS${x.asn}` : "—" },
-    { k: "Kraj", v: x.country || "—" },
-    { k: "Ocena", v: appears > 0 ? `🔴 IP widziane w spamie (${appears}×)` : "✅ brak zgłoszeń" },
+    { k: "Kraj", v: str(x.country) || "—" },
+    { k: "Ocena", v: appears > 0 ? `🔴 IP widziane w spamie (${appears}×)` : "✅ brak zgłoszeń", cls: appears > 0 ? "bad" : "good" },
   ]});
 }
 
 async function addTorRelayIntel(ip: string, facts: Facts, out: Card[]): Promise<void> {
-  const d = await getJson(`https://onionoo.torproject.org/details?search=${encodeURIComponent(ip)}`);
-  const relays: any[] = Array.isArray(d?.relays) ? d.relays : [];
+  const d = asObj(await getJson(`https://onionoo.torproject.org/details?search=${encodeURIComponent(ip)}`, facts, "Onionoo"));
+  const relays: any[] = asArr(d.relays);
   if (!relays.length) return;
-  const r = relays[0];
-  const flags: string[] = Array.isArray(r.flags) ? r.flags : [];
-  facts.torRelay = r.nickname || r.fingerprint || "tak";
+  const r = asObj(relays[0]);
+  const flags: string[] = asArr(r.flags).map(String);
+  facts.torRelay = str(r.nickname) || str(r.fingerprint) || "tak";
   facts.risk = uniq([...(facts.risk || []), flags.includes("Exit") ? "Tor exit" : "Tor relay"]);
   out.push({ title: "🧅 Tor — relay / exit", rows: [
-    { k: "Nickname", v: r.nickname || "—" },
-    { k: "Fingerprint", v: r.fingerprint || "—" },
+    { k: "Nickname", v: str(r.nickname) || "—" },
+    { k: "Fingerprint", v: str(r.fingerprint) || "—" },
     { k: "Flagi", v: flags.join(", ") || "—" },
-    { k: "Exit", v: String(flags.includes("Exit")) },
-    { k: "Kraj", v: r.country_name || r.country || "—" },
-    { k: "ASN", v: r.as_name || "—" },
-    { k: "Pierwszy raz", v: r.first_seen || "—" },
-    { k: "Ostatnio", v: r.last_seen || "—" },
-    { k: "Wersja", v: r.version || "—" },
+    { k: "Exit", v: String(flags.includes("Exit")), cls: flags.includes("Exit") ? "bad" : undefined },
+    { k: "Kraj", v: str(r.country_name) || str(r.country) || "—" },
+    { k: "ASN", v: str(r.as_name) || "—" },
+    { k: "Pierwszy raz", v: str(r.first_seen) || "—" },
+    { k: "Ostatnio", v: str(r.last_seen) || "—" },
+    { k: "Wersja", v: str(r.version) || "—" },
     { k: "Consensus weight", v: String(r.consensus_weight ?? "—") },
-    { k: "OR addresses", v: (r.or_addresses || []).join(", ") || "—" },
+    { k: "OR addresses", v: asArr(r.or_addresses).join(", ") || "—" },
   ]});
 }
 
+// ============================================================
+// PHASE 3 — PORTY
+// ============================================================
 function addPortIntel(facts: Facts, out: Card[]): void {
   const ports = facts.openPorts || [];
   if (!ports.length) return;
   const label = (p: number) => `${p}${PORT_SERVICES[p] ? ` ${PORT_SERVICES[p]}` : ""}`;
-  const web = ports.filter(p => [80,443,3000,5000,8000,8080,8443,8888,9000,9443].includes(p));
-  const remote = ports.filter(p => [22,23,3389,5900,5901].includes(p));
-  const databases = ports.filter(p => [1433,1521,3306,5432,5984,6379,9200,9300,11211,27017].includes(p));
-  const risky = ports.filter(p => [21,23,69,111,135,139,445,512,513,514,873,2049,2375,2376,3389,5900,6379,9200,27017].includes(p));
+  const web = ports.filter(p => [80, 443, 3000, 5000, 8000, 8008, 8080, 8081, 8443, 8888, 9000, 9443].includes(p));
+  const remote = ports.filter(p => [22, 23, 3389, 5900, 5901, 5985, 5986].includes(p));
+  const databases = ports.filter(p => [1433, 1521, 3306, 5432, 5984, 6379, 9200, 9300, 11211, 27017, 27018, 9042].includes(p));
+  const risky = ports.filter(p => [21, 23, 69, 111, 135, 139, 445, 512, 513, 514, 873, 2049, 2375, 3389, 5900, 6379, 9200, 27017, 50070, 7001].includes(p));
   const host = facts.hostname || facts.ip || "";
   const urls = web.map(p => {
-    const scheme = [443,8443,9443].includes(p) ? "https" : "http";
-    return `${scheme}://${host}${[80,443].includes(p) ? "" : `:${p}`}`;
+    const scheme = [443, 8443, 9443].includes(p) ? "https" : "http";
+    return `${scheme}://${host}${[80, 443].includes(p) ? "" : `:${p}`}`;
   });
   facts.riskyServices = risky.map(label);
   facts.webUrls = urls;
@@ -1349,9 +1567,9 @@ function addPortIntel(facts: Facts, out: Card[]): void {
   out.push({ title: "🚪 Otwarte porty — interpretacja", rows: [
     { k: "Porty", v: ports.map(label).join(", ") },
     { k: "Web", v: urls.length ? webHtml : "brak typowych portów HTTP", html: urls.length > 0 },
-    { k: "Zdalny dostęp", v: remote.map(label).join(", ") || "—" },
-    { k: "Bazy / cache", v: databases.map(label).join(", ") || "—" },
-    { k: "Ryzykowne", v: risky.length ? `🔴 ${risky.map(label).join(", ")}` : "✅ brak" },
+    { k: "Zdalny dostęp", v: remote.map(label).join(", ") || "—", cls: remote.length ? "warn" : undefined },
+    { k: "Bazy / cache", v: databases.map(label).join(", ") || "—", cls: databases.length ? "warn" : undefined },
+    { k: "Ryzykowne", v: risky.length ? `🔴 ${risky.map(label).join(", ")}` : "✅ brak", cls: risky.length ? "bad" : "good" },
     { k: "Wniosek", v: risky.length ? "Sprawdź ekspozycję wymienionych usług i ich wersje" : "Brak typowo ryzykownych portów" },
   ]});
 }
@@ -1359,10 +1577,11 @@ function addPortIntel(facts: Facts, out: Card[]): void {
 // ─── CVE enrichment ──────────────────────────────────────────
 function parseNvdCvss(metrics: any): { score?: number; severity?: string } {
   for (const key of ["cvssMetricV40", "cvssMetricV31", "cvssMetricV30", "cvssMetricV2"]) {
-    const arr = metrics?.[key];
-    if (Array.isArray(arr) && arr.length) {
-      const c = arr[0]?.cvssData || {};
-      if (typeof c.baseScore === "number") return { score: c.baseScore, severity: c.baseSeverity || arr[0]?.baseSeverity };
+    const arr = asArr(asObj(metrics)[key]);
+    if (arr.length) {
+      const c = asObj(asObj(arr[0]).cvssData);
+      const s = num(c.baseScore);
+      if (s !== undefined) return { score: s, severity: str(c.baseSeverity) || str(asObj(arr[0]).baseSeverity) };
     }
   }
   return {};
@@ -1370,97 +1589,124 @@ function parseNvdCvss(metrics: any): { score?: number; severity?: string } {
 function parseCnaCvss(metrics: any[]): { score?: number; severity?: string } {
   for (const metric of metrics || []) {
     for (const key of ["cvssV4_0", "cvssV3_1", "cvssV3_0", "cvssV2_0"]) {
-      const c = metric?.[key];
-      if (c && typeof c.baseScore === "number") return { score: c.baseScore, severity: c.baseSeverity };
+      const c = asObj(asObj(metric)[key]);
+      const s = num(c.baseScore);
+      if (s !== undefined) return { score: s, severity: str(c.baseSeverity) };
     }
   }
   return {};
+}
+function cveRisk(cvss?: number, epss?: number): number {
+  const c = cvss !== undefined ? cvss / 10 : 0;
+  const e = epss !== undefined ? epss : 0;
+  return Math.round((0.4 * c + 0.6 * e) * 100) / 100;
 }
 
 async function addCveEnrichment(facts: Facts, out: Card[]): Promise<void> {
   const cves = uniq((facts.cves || []).filter(c => /^CVE-\d{4}-\d+$/i.test(c)).map(c => c.toUpperCase())).slice(0, 12);
   if (!cves.length) return;
-  const epssResp = await getJson(`https://api.first.org/data/v1/epss?cve=${encodeURIComponent(cves.join(","))}`);
+  const epssResp = asObj(await getJson(`https://api.first.org/data/v1/epss?cve=${encodeURIComponent(cves.join(","))}`, facts, "FIRST EPSS"));
   const epssMap = new Map<string, any>();
-  for (const item of epssResp?.data || []) epssMap.set(String(item.cve).toUpperCase(), item);
-  const sorted = cves.slice().sort((a, b) => Number(epssMap.get(b)?.epss || 0) - Number(epssMap.get(a)?.epss || 0));
+  for (const item of asArr(epssResp.data)) epssMap.set(String(asObj(item).cve).toUpperCase(), item);
+  const sorted = cves.slice().sort((a, b) => (num(epssMap.get(b)?.epss) || 0) - (num(epssMap.get(a)?.epss) || 0));
   const detailedIds = sorted.slice(0, 4);
   const details = await mapLimit(detailedIds, 2, async (id) => {
-    const nvd = await getJson(`https://services.nvd.nist.gov/rest/json/cves/2.0?cveId=${encodeURIComponent(id)}`);
-    const vuln = nvd?.vulnerabilities?.[0]?.cve;
-    if (vuln) {
+    const nvd = asObj(await getJson(`https://services.nvd.nist.gov/rest/json/cves/2.0?cveId=${encodeURIComponent(id)}`, facts, "NVD"));
+    const vuln = asObj(asArr(asObj(nvd.vulnerabilities)[0]).cve);
+    if (Object.keys(vuln).length) {
       const cvss = parseNvdCvss(vuln.metrics);
-      const description = (vuln.descriptions || []).find((x: any) => x.lang === "en")?.value || "";
-      const cwe = (vuln.weaknesses || []).flatMap((w: any) => w.description || []).map((x: any) => x.value).find(Boolean);
-      return { id, cvss: cvss.score, severity: cvss.severity, title: description.slice(0, 220), description, cwe, published: vuln.published, refs: (vuln.references || []).map((r: any) => r.url).filter(Boolean) } as CveMeta;
+      const description = asArr(vuln.descriptions).find((x: any) => str(asObj(x).lang) === "en");
+      const desc = str(asObj(description).value, 2000);
+      const cwe = asArr(vuln.weaknesses).flatMap((w: any) => asArr(asObj(w).description)).map((x: any) => str(asObj(x).value)).find(Boolean);
+      return {
+        id, cvss: cvss.score, severity: cvss.severity, title: desc.slice(0, 220), description: desc,
+        cwe, published: str(vuln.published),
+        refs: asArr(vuln.references).map((r: any) => str(asObj(r).url)).filter(Boolean),
+      } as CveMeta;
     }
-    const circl = await getJson(`https://cve.circl.lu/api/cve/${encodeURIComponent(id)}`);
-    const cna = circl?.containers?.cna || {};
-    const adp = Array.isArray(circl?.containers?.adp) ? circl.containers.adp : [];
-    const metrics = [...(cna.metrics || []), ...adp.flatMap((a: any) => a.metrics || [])];
+    const circl = asObj(await getJson(`https://cve.circl.lu/api/cve/${encodeURIComponent(id)}`, facts, "CVE CIRCL"));
+    const cna = asObj(asObj(circl.containers).cna);
+    if (!Object.keys(cna).length) return { id } as CveMeta;
+    const adp = asArr(asObj(circl.containers).adp);
+    const metrics = [...asArr(cna.metrics), ...adp.flatMap((a: any) => asArr(asObj(a).metrics))];
     const cvss = parseCnaCvss(metrics);
-    const description = (cna.descriptions || []).find((x: any) => x.lang === "en")?.value || (cna.descriptions || [])[0]?.value || "";
-    const cwe = (cna.problemTypes || []).flatMap((p: any) => p.descriptions || []).map((x: any) => x.cweId || x.description).find(Boolean);
-    return { id, cvss: cvss.score, severity: cvss.severity, title: cna.title || description.slice(0, 220), description, cwe, published: circl?.cveMetadata?.datePublished, refs: (cna.references || []).map((r: any) => r.url).filter(Boolean) } as CveMeta;
+    const descs = asArr(cna.descriptions);
+    const description = str(asObj(descs.find((x: any) => str(asObj(x).lang) === "en")).value, 2000) || str(asObj(descs[0]).value, 2000);
+    const cwe = asArr(cna.problemTypes).flatMap((p: any) => asArr(asObj(p).descriptions)).map((x: any) => str(asObj(x).cweId) || str(asObj(x).description)).find(Boolean);
+    return {
+      id, cvss: cvss.score, severity: cvss.severity,
+      title: str(cna.title) || description.slice(0, 220), description, cwe,
+      published: str(asObj(circl.cveMetadata).datePublished),
+      refs: asArr(cna.references).map((r: any) => str(asObj(r).url)).filter(Boolean),
+    } as CveMeta;
   });
   const detailMap = new Map(details.filter(Boolean).map(item => [item.id.toUpperCase(), item]));
   const all: CveMeta[] = cves.map(id => {
     const epss = epssMap.get(id);
-    return { ...(detailMap.get(id) || { id }), id, epss: epss ? Number(epss.epss) : undefined, percentile: epss ? Number(epss.percentile) : undefined };
+    const ep = epss ? num(asObj(epss).epss) : undefined;
+    const base = detailMap.get(id) || { id };
+    return { ...base, id, epss: ep, percentile: epss ? num(asObj(epss).percentile) : undefined, risk: cveRisk(base.cvss, ep) };
   });
-  all.sort((a, b) => (b.epss || 0) - (a.epss || 0));
+  all.sort((a, b) => (b.risk || 0) - (a.risk || 0));
   facts.cveDetails = all;
   const best = all.find(c => c.epss !== undefined);
   if (best?.epss !== undefined) { facts.epssMax = best.epss; facts.epssCve = best.id; }
   const rows: Row[] = [];
-  if (best?.epss !== undefined) rows.push({ k: "Najwyższy EPSS", v: `${best.id} — ${(best.epss * 100).toFixed(2)}%` });
+  if (best?.epss !== undefined) rows.push({ k: "Najwyższy EPSS", v: `${best.id} — ${(best.epss * 100).toFixed(2)}%`, cls: "bad" });
   for (const cve of all) {
     const bits: string[] = [];
     if (cve.cvss !== undefined) bits.push(`CVSS ${cve.cvss}${cve.severity ? ` ${cve.severity}` : ""}`);
     if (cve.epss !== undefined) bits.push(`EPSS ${(cve.epss * 100).toFixed(2)}%${cve.percentile !== undefined ? ` (p${(cve.percentile * 100).toFixed(1)})` : ""}`);
     if (cve.cwe) bits.push(String(cve.cwe).slice(0, 60));
+    bits.push(`risk ${(cve.risk! * 100).toFixed(0)}%`);
     const suffix = cve.title ? ` — ${cve.title}` : "";
-    rows.push({ k: cve.id, v: `${bits.join(" · ")}${suffix}`.slice(0, 600) || "—" });
+    rows.push({
+      k: cve.id,
+      v: `${bits.join(" · ")}${suffix}`.slice(0, 600) || "—",
+      cls: (cve.cvss ?? 0) >= 7 || (cve.epss ?? 0) >= 0.2 ? "bad" : (cve.cvss ?? 0) >= 4 || (cve.epss ?? 0) >= 0.05 ? "warn" : undefined,
+    });
   }
-  out.push({ title: "🎯 CVE — priorytetyzacja (CVSS / EPSS)", rows });
+  out.push({ title: "🎯 CVE — priorytetyzacja (CVSS / EPSS / risk)", rows });
 }
 
 // ─── PeeringDB ───────────────────────────────────────────────
 async function addPeeringDb(asn: string, facts: Facts, out: Card[]): Promise<void> {
   const asnNum = asnNumber(asn);
-  if (!asnNum) return;
-  const d = await getJson(`https://www.peeringdb.com/api/net?asn=${encodeURIComponent(asnNum)}`);
-  const net = d?.data?.[0];
-  if (!net) return;
-  facts.peeringName = net.name;
-  facts.peeringIx = typeof net.ix_count === "number" ? net.ix_count : facts.peeringIx;
-  facts.peeringFac = typeof net.fac_count === "number" ? net.fac_count : undefined;
+  if (!/^\d+$/.test(asnNum)) return;
+  const d = asObj(await getJson(`https://www.peeringdb.com/api/net?asn=${encodeURIComponent(asnNum)}`, facts, "PeeringDB net"));
+  const net = asObj(asArr(d.data)[0]);
+  if (!Object.keys(net).length) return;
+  facts.peeringName = str(net.name);
+  const ixCount = num(net.ix_count);
+  const facCount = num(net.fac_count);
+  facts.peeringIx = ixCount !== undefined ? ixCount : facts.peeringIx;
+  facts.peeringFac = facCount !== undefined ? facCount : facts.peeringFac;
   out.push({ title: "🛰️ PeeringDB — sieć", rows: [
-    { k: "Nazwa", v: net.name || "—" },
+    { k: "Nazwa", v: str(net.name) || "—" },
     { k: "ASN", v: net.asn ? `AS${net.asn}` : "—" },
-    { k: "Typ", v: net.info_type || (net.info_types || []).join(", ") || "—" },
-    { k: "Ruch", v: net.info_traffic || "—" },
-    { k: "Ratio", v: net.info_ratio || "—" },
-    { k: "Zasięg", v: net.info_scope || "—" },
+    { k: "Typ", v: str(net.info_type) || asArr(net.info_types).join(", ") || "—" },
+    { k: "Ruch", v: str(net.info_traffic) || "—" },
+    { k: "Ratio", v: str(net.info_ratio) || "—" },
+    { k: "Zasięg", v: str(net.info_scope) || "—" },
     { k: "IPv6", v: String(!!net.info_ipv6) },
-    { k: "IRR AS-SET", v: net.irr_as_set || "—" },
+    { k: "IRR AS-SET", v: str(net.irr_as_set) || "—" },
     { k: "Prefiksy v4 / v6", v: `${net.info_prefixes4 ?? "—"} / ${net.info_prefixes6 ?? "—"}` },
     { k: "IX / facility", v: `${net.ix_count ?? "—"} / ${net.fac_count ?? "—"}` },
-    { k: "Polityka", v: net.policy_general || "—" },
-    { k: "WWW", v: net.website || "—" },
-    { k: "Looking glass", v: net.looking_glass || "—" },
-    { k: "Route server", v: net.route_server || "—" },
+    { k: "Polityka", v: str(net.policy_general) || "—" },
+    { k: "WWW", v: str(net.website) || "—" },
+    { k: "Looking glass", v: str(net.looking_glass) || "—" },
+    { k: "Route server", v: str(net.route_server) || "—" },
   ]});
   const [ix, fac] = await Promise.all([
-    getJson(`https://www.peeringdb.com/api/netixlan?net_id=${encodeURIComponent(String(net.id))}`),
-    getJson(`https://www.peeringdb.com/api/netfac?net_id=${encodeURIComponent(String(net.id))}`),
+    getJson(`https://www.peeringdb.com/api/netixlan?net_id=${encodeURIComponent(String(net.id))}`, facts, "PeeringDB netixlan"),
+    getJson(`https://www.peeringdb.com/api/netfac?net_id=${encodeURIComponent(String(net.id))}`, facts, "PeeringDB netfac"),
   ]);
-  const ixs: any[] = Array.isArray(ix?.data) ? ix.data.slice() : [];
-  const facs: any[] = Array.isArray(fac?.data) ? fac.data.slice() : [];
+  const ixs: any[] = asArr(asObj(ix).data);
+  const facs: any[] = asArr(asObj(fac).data);
   if (ixs.length || facs.length) {
-    const topIx = ixs.sort((a: any, b: any) => (b.speed || 0) - (a.speed || 0)).slice(0, 12)
-      .map((i: any) => `${i.name}${i.speed ? ` (${Math.round(i.speed / 1000)} G)` : ""}${i.ipaddr4 ? `, ${i.ipaddr4}` : ""}`);
-    const topFac = facs.slice(0, 12).map((f: any) => `${f.name}${f.city ? ` — ${f.city}` : ""}${f.country ? `, ${f.country}` : ""}`);
+    const topIx = ixs.slice().sort((a: any, b: any) => (num(b.speed) || 0) - (num(a.speed) || 0)).slice(0, 12)
+      .map((i: any) => `${str(asObj(i).name)}${num(asObj(i).speed) ? ` (${Math.round(num(asObj(i).speed)! / 1000)} G)` : ""}${str(asObj(i).ipaddr4) ? `, ${str(asObj(i).ipaddr4)}` : ""}`);
+    const topFac = facs.slice(0, 12).map((f: any) => `${str(asObj(f).name)}${str(asObj(f).city) ? ` — ${str(asObj(f).city)}` : ""}${str(asObj(f).country) ? `, ${str(asObj(f).country)}` : ""}`);
     out.push({ title: "🛰️ PeeringDB — IX / facility", rows: [
       { k: "IX (top)", v: topIx.join(" · ") || "—" },
       { k: "Facility (top)", v: topFac.join(" · ") || "—" },
@@ -1472,12 +1718,15 @@ async function addPeeringDb(asn: string, facts: Facts, out: Card[]): Promise<voi
 // PHASE 5 — DOMENA
 // ============================================================
 async function addDomainIntel(hostname: string, facts: Facts, out: Card[]): Promise<void> {
-  const rdap = await getJson(`https://rdap.org/domain/${encodeURIComponent(hostname)}`);
-  if (rdap) {
+  const rdap = asObj(await getJson(`https://rdap.org/domain/${encodeURIComponent(hostname)}`, facts, "RDAP domain"));
+  if (Object.keys(rdap).length) {
     const events = new Map<string, string>();
-    for (const ev of rdap.events || []) if (ev.eventAction) events.set(String(ev.eventAction), String(ev.eventDate || ""));
-    const registrar = findRegistrar(rdap.entities);
-    const nameservers = (rdap.nameservers || []).map((n: any) => n.ldhName).filter(Boolean);
+    for (const ev of asArr(rdap.events)) {
+      const eo = asObj(ev);
+      if (str(eo.eventAction)) events.set(str(eo.eventAction), str(eo.eventDate));
+    }
+    const registrar = findRegistrar(asArr(rdap.entities));
+    const nameservers = asArr(rdap.nameservers).map((n: any) => str(asObj(n).ldhName)).filter(Boolean);
     facts.domainRegistrar = registrar;
     facts.domainCreated = events.get("registration");
     facts.domainExpires = events.get("expiration");
@@ -1485,31 +1734,33 @@ async function addDomainIntel(hostname: string, facts: Facts, out: Card[]): Prom
     facts.domainAgeDays = daysSince(facts.domainCreated);
     facts.domainExpiryDays = daysUntil(facts.domainExpires);
     facts.dnsProvider = detectDnsProvider(nameservers);
+    const statuses = asArr(rdap.status).map(String);
     out.push({ title: "🌐 RDAP — domena", rows: [
-      { k: "Domena", v: rdap.ldhName || hostname },
-      { k: "Handle", v: rdap.handle || "—" },
+      { k: "Domena", v: str(rdap.ldhName) || hostname },
+      { k: "Handle", v: str(rdap.handle) || "—" },
       { k: "Rejestrator", v: registrar || "—" },
       { k: "Utworzona", v: events.get("registration") || "—" },
-      { k: "Wiek", v: facts.domainAgeDays !== undefined ? `${facts.domainAgeDays} dni` : "—" },
+      { k: "Wiek", v: facts.domainAgeDays !== undefined ? `${facts.domainAgeDays} dni` : "—", cls: facts.domainAgeDays !== undefined && facts.domainAgeDays < 30 ? "warn" : undefined },
       { k: "Wygasa", v: events.get("expiration") || "—" },
       { k: "Ostatnia zmiana", v: events.get("last changed") || "—" },
-      { k: "Status", v: (rdap.status || []).join(", ") || "—" },
+      { k: "Status", v: statuses.join(", ") || "—" },
       { k: "Nameservery", v: nameservers.join(", ") || "—" },
       { k: "DNS provider", v: facts.dnsProvider || "—" },
-      { k: "DNSSEC", v: rdap.secureDNS ? String(!!rdap.secureDNS.delegationSigned) : "—" },
+      { k: "DNSSEC", v: rdap.secureDNS !== undefined ? String(!!asObj(rdap.secureDNS).delegationSigned) : "—" },
     ]});
   }
   const types = ["A", "AAAA", "MX", "TXT", "NS", "CAA", "SOA"];
-  const answers = await Promise.all(types.map(t => getJson(`https://dns.google/resolve?name=${encodeURIComponent(hostname)}&type=${t}`)));
+  const answers = await Promise.all(types.map(t => getJson(`https://dns.google/resolve?name=${encodeURIComponent(hostname)}&type=${t}`, facts, `DNS ${t}`)));
   const dnsRows: Row[] = [];
   for (let i = 0; i < types.length; i++) {
-    const vals = (answers[i]?.Answer || []).map((a: any) => a.data).filter(Boolean);
+    const vals = asArr(asObj(answers[i]).Answer).map((a: any) => str(asObj(a).data)).filter(Boolean);
     if (vals.length) dnsRows.push({ k: types[i], v: vals.join(" | ") });
   }
   if (dnsRows.length) out.push({ title: "🌐 DNS — rekordy domeny", rows: dnsRows });
-  const ct = await getJson(`https://crt.sh/?q=${encodeURIComponent("%." + hostname)}&output=json`);
-  if (Array.isArray(ct)) {
-    const subs = uniq(ct.flatMap((x: any) => String(x.name_value || "").split(/\r?\n/)).map((s: string) => s.trim().toLowerCase()).filter(Boolean)).sort();
+  const ct = await getJson(`https://crt.sh/?q=${encodeURIComponent("%." + hostname)}&output=json`, facts, "crt.sh");
+  const ctArr = asArr(ct);
+  if (ctArr.length) {
+    const subs = uniq(ctArr.flatMap((x: any) => str(asObj(x).name_value).split(/\r?\n/)).map((s: string) => s.trim().toLowerCase()).filter(Boolean)).sort();
     facts.subdomainCount = Math.max(facts.subdomainCount || 0, subs.length);
     if (subs.length) {
       const shown = subs.slice(0, 60);
@@ -1519,7 +1770,7 @@ async function addDomainIntel(hostname: string, facts: Facts, out: Card[]): Prom
       ]});
     }
   }
-  const ht = await getText(`https://api.hackertarget.com/hostsearch/?q=${encodeURIComponent(hostname)}`);
+  const ht = await getText(`https://api.hackertarget.com/hostsearch/?q=${encodeURIComponent(hostname)}`, facts, "HackerTarget hostsearch");
   if (ht) {
     const lines = ht.trim().split(/\r?\n/).map((s: string) => s.trim()).filter(Boolean);
     if (lines.length && !/error|api count exceeded/i.test(lines[0])) {
@@ -1532,27 +1783,35 @@ async function addDomainIntel(hostname: string, facts: Facts, out: Card[]): Prom
   }
 }
 
-// NOWE: Wayback Machine — historia URL domeny
+const WAYBACK_INTERESTING = [/admin/i, /login|logon|signin/i, /config|\.env|\.git|\.svn|\.hg|\.bzr/i, /backup|\.bak|\.old|\.sql|\.dump|\.tar|\.zip/i, /wp-admin|wp-login|xmlrpc/i, /phpmyadmin|pma\//i, /api\/v|swagger|openapi|graphql/i, /\.php|\.asp|\.jsp/i, /debug|test|dev|staging|uat/i, /jenkins|jira|confluence|gitlab|grafana|kibana/i, /dashboard|panel|cpanel|webmin/i];
 async function addWaybackIntel(hostname: string, facts: Facts, out: Card[]): Promise<void> {
-  const url = `https://web.archive.org/cdx/search/cdx?url=${encodeURIComponent(hostname)}/*&output=json&limit=60&collapse=urlkey&fl=original,timestamp`;
-  const d = await getJson(url);
-  if (!Array.isArray(d) || d.length < 2) return;
-  const rows = d.slice(1);
-  const urls = uniq(rows.map((r: any[]) => String(r[0] || "")).filter(Boolean));
-  const stamps = rows.map((r: any[]) => String(r[1] || "")).filter(Boolean).sort();
-  if (!urls.length) return;
+  const d = await getJson(`https://web.archive.org/cdx/search/cdx?url=${encodeURIComponent(hostname)}/*&output=json&limit=200&collapse=urlkey&fl=original,timestamp,statuscode,mimetype`, facts, "Wayback CDX");
+  const rows = asArr(d).slice(1);
+  if (!rows.length) return;
+  const urls = uniq(rows.map((r: any) => str(asArr(r)[0])).filter(Boolean));
+  const interesting = uniq(urls.filter(u => WAYBACK_INTERESTING.some(re => re.test(u))));
+  const stamps = rows.map((r: any) => str(asArr(r)[1])).filter(Boolean).sort();
+  const codes = new Map<string, number>();
+  for (const r of rows) {
+    const c = str(asArr(r)[2]);
+    if (c) codes.set(c, (codes.get(c) || 0) + 1);
+  }
+  const topCodes = Array.from(codes.entries()).sort((a, b) => b[1] - a[1]).slice(0, 5).map(([c, n]) => `${c}×${n}`);
   const fmt = (s?: string) => s && s.length >= 8 ? `${s.slice(0, 4)}-${s.slice(4, 6)}-${s.slice(6, 8)}` : "—";
-  out.push({ title: "📚 Wayback Machine — historia URL", rows: [
-    { k: "URL-e w archiwum", v: String(urls.length) },
-    { k: "Najstarszy", v: fmt(stamps[0]) },
-    { k: "Najnowszy", v: fmt(stamps[stamps.length - 1]) },
-    { k: "Próbka URL", v: urls.slice(0, 25).join(" · ") },
-  ]});
   facts.waybackUrls = urls.slice(0, 20);
+  facts.waybackInteresting = interesting.slice(0, 20);
+  const rowsOut: Row[] = [
+    { k: "URL-e w archiwum", v: String(urls.length) },
+    { k: "Najstarszy / najnowszy", v: `${fmt(stamps[0])} → ${fmt(stamps[stamps.length - 1])}` },
+    { k: "Kody HTTP", v: topCodes.join(", ") || "—" },
+  ];
+  if (interesting.length) rowsOut.push({ k: "🔴 Ciekawe ścieżki", v: interesting.slice(0, 25).join(" · "), cls: "warn" });
+  rowsOut.push({ k: "Próbka URL", v: urls.slice(0, 25).join(" · ") });
+  out.push({ title: "📚 Wayback Machine — historia URL", rows: rowsOut });
 }
 
 async function addEmailSecurityIntel(hostname: string, facts: Facts, out: Card[]): Promise<void> {
-  const dkimSelectors = ["default","google","selector1","selector2","k1","mail","dkim","s1","s2","amazonses","mandrill","cm","zoho","protonmail"];
+  const dkimSelectors = ["default","google","selector1","selector2","k1","mail","dkim","s1","s2","amazonses","mandrill","cm","zoho","protonmail","20230601","20240701","sig1","s2048","s1024","mxvault","dkim1","dkim2","selector"];
   const [txt, dmarcResp, bimiResp, mtaStsResp, tlsRptResp, dnskeyResp, dsResp, dkimResults] = await Promise.all([
     doh(hostname, "TXT"),
     doh(`_dmarc.${hostname}`, "TXT"),
@@ -1568,17 +1827,21 @@ async function addEmailSecurityIntel(hostname: string, facts: Facts, out: Card[]
   const bimi = txtValues(bimiResp).find(v => /^v=BIMI1/i.test(v));
   const mtaSts = txtValues(mtaStsResp).find(v => /^v=STSv1/i.test(v));
   const tlsRpt = txtValues(tlsRptResp).find(v => /^v=TLSRPTv1/i.test(v));
-  const dnskeys = (dnskeyResp?.Answer || []).filter((a: any) => Number(a.type) === 48);
-  const dsRecords = (dsResp?.Answer || []).filter((a: any) => Number(a.type) === 43);
+  const dnskeys = answersOfType(dnskeyResp, 48);
+  const dsRecords = answersOfType(dsResp, 43);
   const spfMechanisms = spf ? spf.split(/\s+/).slice(1) : [];
   const spfAll = spfMechanisms.find(m => /^[+\-~?]?all$/i.test(m));
   const spfPolicy = spf ? (spfAll ? spfAll.replace(/all$/i, "") || "+" : "brak all") : "brak";
+  const spfIncludeCount = spfMechanisms.filter(m => /^include:/i.test(m)).length;
   const dmarcTags = new Map<string, string>();
   if (dmarc) for (const part of dmarc.split(";")) {
     const i = part.indexOf("=");
     if (i > 0) dmarcTags.set(part.slice(0, i).trim().toLowerCase(), part.slice(i + 1).trim());
   }
   const dmarcPolicy = dmarc ? (dmarcTags.get("p") || "brak p") : "brak";
+  const dmarcSub = dmarcTags.get("sp");
+  const dmarcRua = dmarcTags.get("rua");
+  const dmarcRuf = dmarcTags.get("ruf");
   const foundDkim: string[] = [];
   for (const r of dkimResults) {
     if (!r) continue;
@@ -1604,9 +1867,10 @@ async function addEmailSecurityIntel(hostname: string, facts: Facts, out: Card[]
   if (!spf) facts.risk = uniq([...(facts.risk || []), "SPF brak"]);
   if (spfAll && /^\+/.test(spfAll)) facts.risk = uniq([...(facts.risk || []), "SPF +all"]);
   out.push({ title: "📧 E-mail security — SPF / DMARC / DKIM / MTA-STS", rows: [
-    { k: "SPF", v: spf ? `${spf}${spfAll ? ` · all: ${spfPolicy || "+"}` : ""}` : "❌ brak" },
-    { k: "DMARC", v: dmarc ? `${dmarc}${dmarcPolicy !== "brak" ? ` · p=${dmarcPolicy}` : ""}` : "❌ brak" },
-    { k: "DKIM", v: foundDkim.length ? foundDkim.join(", ") : "❌ brak wykrytych" },
+    { k: "SPF", v: spf ? `${spf}${spfAll ? ` · all: ${spfPolicy || "+"}` : ""}${spfIncludeCount ? ` · include×${spfIncludeCount}` : ""}` : "❌ brak", cls: spf ? (spfAll && /^\+/.test(spfAll) ? "bad" : "good") : "warn" },
+    { k: "DMARC", v: dmarc ? `${dmarc}${dmarcPolicy !== "brak" ? ` · p=${dmarcPolicy}` : ""}` : "❌ brak", cls: dmarc && /^(reject|quarantine)$/i.test(dmarcPolicy) ? "good" : dmarc ? "warn" : "warn" },
+    { k: "DMARC sp/rua/ruf", v: [dmarcSub && `sp=${dmarcSub}`, dmarcRua && `rua=${dmarcRua}`, dmarcRuf && `ruf=${dmarcRuf}`].filter(Boolean).join(" · ") || "—" },
+    { k: "DKIM", v: foundDkim.length ? foundDkim.join(", ") : "❌ brak wykrytych", cls: foundDkim.length ? "good" : "warn" },
     { k: "BIMI", v: bimi || "brak" },
     { k: "MTA-STS", v: mtaSts || "brak" },
     { k: "TLS-RPT", v: tlsRpt || "brak" },
@@ -1616,19 +1880,22 @@ async function addEmailSecurityIntel(hostname: string, facts: Facts, out: Card[]
 }
 
 async function addCertificateTransparency(hostname: string, facts: Facts, out: Card[]): Promise<void> {
-  const d = await getJson(`https://api.certspotter.com/v1/issuances?domain=${encodeURIComponent(hostname)}&include_subdomains=true&expand=dns_names&expand=issuer`);
-  if (!Array.isArray(d) || !d.length) return;
+  const d = await getJson(`https://api.certspotter.com/v1/issuances?domain=${encodeURIComponent(hostname)}&include_subdomains=true&expand=dns_names&expand=issuer`, facts, "Cert Spotter");
+  const arr = asArr(d);
+  if (!arr.length) return;
   const issuers = new Map<string, number>();
   let earliest = "", latest = "", expired = 0, revoked = 0, wildcard = 0;
   const names: string[] = [];
-  for (const cert of d) {
-    const issuer = cert?.issuer?.friendly_name || cert?.issuer?.name || "nieznany";
+  for (const cert of arr) {
+    const co = asObj(cert);
+    const issuer = str(asObj(co.issuer).friendly_name) || str(asObj(co.issuer).name) || "nieznany";
     issuers.set(issuer, (issuers.get(issuer) || 0) + 1);
-    if (cert?.not_before && (!earliest || cert.not_before < earliest)) earliest = cert.not_before;
-    if (cert?.not_after && (!latest || cert.not_after > latest)) latest = cert.not_after;
-    if (cert?.not_after && Date.parse(cert.not_after) < Date.now()) expired++;
-    if (cert?.revoked) revoked++;
-    for (const raw of cert?.dns_names || []) {
+    const nb = str(co.not_before), na = str(co.not_after);
+    if (nb && (!earliest || nb < earliest)) earliest = nb;
+    if (na && (!latest || na > latest)) latest = na;
+    if (na && Date.parse(na) < Date.now()) expired++;
+    if (co.revoked) revoked++;
+    for (const raw of asArr(co.dns_names)) {
       const name = String(raw).toLowerCase();
       if (name === hostname || name.endsWith(`.${hostname}`)) names.push(name);
     }
@@ -1636,13 +1903,13 @@ async function addCertificateTransparency(hostname: string, facts: Facts, out: C
   const un = uniq(names);
   for (const n of un) if (n.startsWith("*.")) wildcard++;
   const issuerText = Array.from(issuers.entries()).sort((a, b) => b[1] - a[1]).slice(0, 8).map(([n, c]) => `${n} (${c})`);
-  facts.certCount = d.length;
+  facts.certCount = arr.length;
   facts.certIssuers = Array.from(issuers.keys());
   facts.certExpired = expired;
   facts.certWildcard = wildcard;
   facts.subdomainCount = Math.max(facts.subdomainCount || 0, un.filter(n => !n.startsWith("*.")).length);
   out.push({ title: "📜 Certyfikaty (CT) — certspotter", rows: [
-    { k: "Certyfikaty (strona 1)", v: String(d.length) },
+    { k: "Certyfikaty (strona 1)", v: String(arr.length) },
     { k: "Wystawcy", v: issuerText.join(", ") || "—" },
     { k: "Najstarszy start", v: earliest || "—" },
     { k: "Najpóźniejszy koniec", v: latest || "—" },
@@ -1655,43 +1922,44 @@ async function addCertificateTransparency(hostname: string, facts: Facts, out: C
 }
 
 const COMMON_SUBDOMAINS = [
-  "www","mail","webmail","smtp","imap","pop","mx","ns1","ns2","dns",
-  "vpn","remote","owa","autodiscover","exchange","portal","admin","administrator",
-  "login","sso","auth","id","dashboard","console","manage","cpanel","webadmin",
-  "api","api-dev","api-staging","ws","graphql","dev","test","staging","uat",
-  "qa","demo","beta","sandbox","git","gitlab","github","bitbucket","jenkins",
+  "www","mail","webmail","smtp","imap","pop","pop3","mx","mx1","mx2","ns1","ns2","ns3","dns","dns1","dns2",
+  "vpn","remote","owa","autodiscover","exchange","portal","admin","administrator","admin2","root",
+  "login","logon","sso","auth","id","dashboard","console","manage","cpanel","webadmin","panel","account","accounts",
+  "api","api-dev","api-staging","api2","ws","graphql","dev","test","testing","staging","uat","stage",
+  "qa","demo","beta","sandbox","alpha","git","gitlab","github","bitbucket","jenkins",
   "ci","cd","build","jira","confluence","wiki","docs","grafana","kibana",
-  "prometheus","monitor","status","backup","db","mysql","postgres","mssql",
-  "redis","mongo","ftp","sftp","ssh","s3","cdn","static","assets","media",
-  "files","download","crm","erp","intranet","extranet","support","help","shop",
-  "store","blog","forum","m","mobile","app","ldap","radius","proxy","gw",
-  "gateway","firewall","devops","registry","docker","k8s","vault","sonar","nexus",
+  "prometheus","monitor","monitoring","status","statuspage","backup","db","database","mysql","postgres","postgresql","mssql",
+  "redis","mongo","ftp","sftp","ssh","s3","cdn","static","assets","media","img","images",
+  "files","file","download","downloads","crm","erp","intranet","extranet","support","help","helpdesk","shop",
+  "store","blog","forum","community","m","mobile","app","apps","my","secure","ldap","radius","proxy","gw",
+  "gateway","firewall","devops","registry","docker","k8s","kubernetes","vault","sonar","nexus","artifactory",
+  "cloud","cdn1","cdn2","edge","origin","mail2","smtp2","mx3","mx10","newsletter","bounce","tracking",
+  "go","link","links","redirect","search","cdn-images","assets2","static1","static2","uploads",
 ];
 const ENTRY_POINT_GROUPS: Array<{ label: string; names: string[] }> = [
-  { label: "Panele / logowanie", names: ["admin","administrator","console","dashboard","manage","portal","login","sso","auth","id","panel","cpanel","webadmin"] },
+  { label: "Panele / logowanie", names: ["admin","administrator","console","dashboard","manage","portal","login","logon","sso","auth","id","panel","cpanel","webadmin","account","accounts"] },
   { label: "Zdalny dostęp", names: ["vpn","remote","owa","exchange","autodiscover","ssh","rdp","citrix"] },
-  { label: "DevOps / CI", names: ["git","gitlab","github","bitbucket","jenkins","ci","cd","build","jira","confluence","wiki","sonar","nexus","registry","docker","k8s","vault"] },
-  { label: "Środowiska nieprodukcyjne", names: ["dev","test","staging","uat","qa","demo","beta","sandbox","api-dev","api-staging"] },
-  { label: "Bazy / backup", names: ["db","mysql","postgres","mssql","redis","mongo","backup","ftp","sftp","s3"] },
+  { label: "DevOps / CI", names: ["git","gitlab","github","bitbucket","jenkins","ci","cd","build","jira","confluence","wiki","sonar","nexus","registry","docker","k8s","kubernetes","vault","artifactory"] },
+  { label: "Środowiska nieprodukcyjne", names: ["dev","test","testing","staging","uat","qa","demo","beta","sandbox","alpha","api-dev","api-staging","stage"] },
+  { label: "Bazy / backup", names: ["db","database","mysql","postgres","postgresql","mssql","redis","mongo","backup","ftp","sftp","s3"] },
   { label: "API / aplikacje", names: ["api","ws","graphql","app","apps","mobile","m"] },
-  { label: "Monitoring", names: ["grafana","kibana","prometheus","monitor","status"] },
-  { label: "Poczta", names: ["mail","webmail","smtp","imap","pop","mx"] },
+  { label: "Monitoring", names: ["grafana","kibana","prometheus","monitor","monitoring","status","statuspage"] },
+  { label: "Poczta", names: ["mail","webmail","smtp","imap","pop","pop3","mx","mx1","mx2"] },
 ];
 
 async function probeSubdomain(hostname: string, sub: string): Promise<SubdomainHit | null> {
   const fqdn = `${sub}.${hostname}`;
   const d = await doh(fqdn, "A");
-  if (!d) return null;
-  const answers: any[] = Array.isArray(d.Answer) ? d.Answer : [];
-  const cname = answers.find((a: any) => Number(a.type) === 5)?.data?.replace(/\.$/, "");
-  const ips = answers.filter((a: any) => Number(a.type) === 1 || Number(a.type) === 28).map((a: any) => String(a.data));
+  const answers: any[] = asArr(asObj(d).Answer);
+  const cname = answersOfType(d, 5).map((a: any) => str(a.data).replace(/\.$/, "")).find(Boolean);
+  const ips = answers.filter((a: any) => Number(a.type) === 1 || Number(a.type) === 28).map((a: any) => str(a.data)).filter(Boolean);
   if (!cname && !ips.length) return null;
   let dangling = false; let service: string | undefined;
   if (cname) {
     service = takeoverService(cname);
     if (!ips.length) {
       const t = await doh(cname, "A");
-      const ta = (t?.Answer || []).filter((a: any) => Number(a.type) === 1 || Number(a.type) === 28);
+      const ta = asArr(asObj(t).Answer).filter((a: any) => Number(a.type) === 1 || Number(a.type) === 28);
       dangling = ta.length === 0;
     }
   }
@@ -1715,7 +1983,7 @@ async function addCommonSubdomains(hostname: string, facts: Facts, out: Card[]):
   facts.takeoverCandidates = dangling.map(h => h.name);
   if (dangling.length) facts.risk = uniq([...(facts.risk || []), `Takeover×${dangling.length}`]);
   const rows: Row[] = [];
-  if (dangling.length) rows.push({ k: "Takeover (dangling CNAME)", v: `🔴 ${dangling.map(h => `${h.name} → ${h.cname}`).join(", ")}` });
+  if (dangling.length) rows.push({ k: "Takeover (dangling CNAME)", v: `🔴 ${dangling.map(h => `${h.name} → ${h.cname}`).join(", ")}`, cls: "bad" });
   if (serviceCnames.length) rows.push({ k: "CNAME do usług hostingowych", v: serviceCnames.map(h => `${h.name} → ${h.cname} (${h.service})`).join(", ") });
   const ep: string[] = [];
   for (const g of ENTRY_POINT_GROUPS) {
@@ -1746,6 +2014,8 @@ async function addRobotsSecurityTxt(hostname: string, facts: Facts, out: Card[])
     if (disallow.length) rows.push({ k: "Disallow", v: disallow.slice(0, 40).join(", ") });
     if (allow.length) rows.push({ k: "Allow", v: allow.slice(0, 15).join(", ") });
     if (sitemaps.length) rows.push({ k: "Sitemap", v: sitemaps.slice(0, 10).join(", ") });
+    const juicy = disallow.filter(d => /admin|login|config|backup|\.env|\.git|private|internal|dashboard|panel/i.test(d));
+    if (juicy.length) rows.push({ k: "🔴 Warte sprawdzenia", v: juicy.slice(0, 20).join(", "), cls: "warn" });
   }
   if (security && !/<html|<!doctype/i.test(security.slice(0, 200))) {
     const lines = security.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
@@ -1754,7 +2024,7 @@ async function addRobotsSecurityTxt(hostname: string, facts: Facts, out: Card[])
     const expires = getValues("Expires");
     const policy = getValues("Policy");
     facts.securityTxt = contacts;
-    rows.push({ k: "security.txt", v: "znaleziony" });
+    rows.push({ k: "security.txt", v: "znaleziony", cls: "good" });
     if (contacts.length) rows.push({ k: "Contact", v: contacts.join(", ") });
     if (expires.length) rows.push({ k: "Expires", v: expires.join(", ") });
     if (policy.length) rows.push({ k: "Policy", v: policy.join(", ") });
@@ -1763,35 +2033,60 @@ async function addRobotsSecurityTxt(hostname: string, facts: Facts, out: Card[])
 }
 
 // ============================================================
-// SUMMARY / PRIORITIES / LINKS
+// WERDYKT / SUMMARY / PRIORITIES / LINKS
 // ============================================================
+function computeVerdict(f: Facts): { label: string; score: number; cls: RowCls } {
+  let score = 0;
+  if (f.urlhausUrls?.length) score += 40;
+  if (f.threatfoxIocs?.length) score += 40;
+  if ((f.abuseipdbScore ?? 0) >= 75) score += 30; else if ((f.abuseipdbScore ?? 0) >= 25) score += 15;
+  if ((f.dnsblListed || []).length) score += 15;
+  if ((f.greynoise?.classification || "").toLowerCase() === "malicious") score += 25;
+  if ((f.otxPulses ?? 0) >= 10) score += 10; else if ((f.otxPulses ?? 0) >= 3) score += 5;
+  if (f.torRelay) score += 10;
+  if ((f.spamAppears ?? 0) > 0) score += 5;
+  if ((f.epssMax ?? 0) >= 0.3) score += 10; else if ((f.epssMax ?? 0) >= 0.1) score += 5;
+  if ((f.risk || []).some(r => /Znany atakujący|Tor exit/i.test(r))) score += 10;
+  score = Math.min(100, score);
+  if (score >= 50) return { label: "🔴 MALICIOUS / WYSOKIE RYZYKO", score, cls: "bad" };
+  if (score >= 20) return { label: "🟠 PODEJRZANY / ŚREDNIE RYZYKO", score, cls: "warn" };
+  return { label: "🟢 CZYSTY / NISKIE RYZYKO", score, cls: "good" };
+}
+
 function buildSummary(f: Facts): Card | null {
   const rows: Row[] = [];
-  const add = (k: string, v: unknown) => { if (v === undefined || v === null || v === "") return; rows.push({ k, v: String(v) }); };
+  const add = (k: string, v: unknown, cls?: RowCls) => {
+    const s = str(v);
+    if (!s) return;
+    rows.push({ k, v: s, cls });
+  };
+
+  const verdict = computeVerdict(f);
+  f.verdict = verdict.label;
+  const n = Math.round(verdict.score / 10);
+  add("Werdykt", `${verdict.label} — ${verdict.score}/100 ${"█".repeat(n)}${"░".repeat(10 - n)}`, verdict.cls);
 
   add("IP", f.ip);
   add("Domena / host", f.hostname);
   add("PTR", f.ptr);
 
-  // Kraj z flagą + konsensusem
   const cv = consensus(f._countryVotes);
   if (cv.top) {
-    let s = `${flagEmoji(cv.top)} ${cv.top} (${cv.count}/${cv.total})`;
+    let s = `${flagEmoji(cv.top)} ${cv.top} (${cv.count}/${cv.total} · ${cv.pct}%)`;
     const others = cv.others.filter(([, c]) => c >= 2);
     if (others.length) s += ` — inne: ${others.slice(0, 2).map(([k, c]) => `${k}(${c})`).join(", ")}`;
-    add("Kraj", s);
+    add("Kraj (konsensus)", s);
   }
   add("Kontynent", f.continent);
   add("Miasto", f.city);
   add("Strefa czasowa", f.timezone);
 
-  // ASN z konsensusem
   const av = consensus(f._asnVotes);
   if (av.top) {
-    let s = `AS${av.top} (${av.count}/${av.total})`;
+    let s = `AS${av.top} (${av.count}/${av.total} · ${av.pct}%)`;
     const others = av.others.filter(([, c]) => c >= 2);
     if (others.length) s += ` — inne: ${others.slice(0, 2).map(([k, c]) => `AS${k}(${c})`).join(", ")}`;
-    add("ASN", s);
+    add("ASN (konsensus)", s);
   }
   add("Operator", f.asnName || f.peeringName);
   add("Prefix", f.prefix || f.networkCidr);
@@ -1801,58 +2096,56 @@ function buildSummary(f: Facts): Card | null {
   add("Zakres IP", f.ipRangeStart && f.ipRangeEnd ? `${f.ipRangeStart} – ${f.ipRangeEnd}` : undefined);
   add("Abuse", (f.abuse || []).join(", "));
 
-  // Risk score z wizualizacją
   const riskBits: string[] = [...(f.risk || [])];
   if (f.riskScore !== undefined) {
-    const n = Math.min(10, Math.max(0, Math.round(f.riskScore / 10)));
-    const bar = "█".repeat(n) + "░".repeat(10 - n);
-    riskBits.push(`${f.riskScore}/100 ${bar}`);
+    const n2 = Math.min(10, Math.max(0, Math.round(f.riskScore / 10)));
+    riskBits.push(`${f.riskScore}/100 ${"█".repeat(n2)}${"░".repeat(10 - n2)}`);
   }
-  add("Ryzyko", riskBits.join(" · "));
+  add("Ryzyko", riskBits.join(" · "), riskBits.length ? "warn" : undefined);
 
-  add("AbuseIPDB", f.abuseipdbScore !== undefined ? `${f.abuseipdbScore}% · ${f.abuseipdbReports ?? 0} raportów` : undefined);
-  add("Blacklisty", f.dnsblListed?.length ? `🔴 ${f.dnsblListed.length} (${f.dnsblListed.slice(0, 3).join(", ")}${f.dnsblListed.length > 3 ? "…" : ""})` : "✅ brak");
-  add("Malware URL (URLhaus)", f.urlhausUrls?.length ? `🔴 ${f.urlhausUrls.length}` : undefined);
-  add("IOC (ThreatFox)", f.threatfoxIocs?.length ? `🔴 ${f.threatfoxIocs.length}` : undefined);
+  add("AbuseIPDB", f.abuseipdbScore !== undefined ? `${f.abuseipdbScore}% · ${f.abuseipdbReports ?? 0} raportów${f.abuseipdbCats?.length ? ` · ${f.abuseipdbCats.slice(0, 3).join(", ")}` : ""}` : undefined, (f.abuseipdbScore ?? 0) >= 25 ? "warn" : undefined);
+  add("GreyNoise", f.greynoise ? `${f.greynoise.classification || "—"}${f.greynoise.actor ? ` · ${f.greynoise.actor}` : ""}` : undefined, (f.greynoise?.classification || "").toLowerCase() === "malicious" ? "bad" : undefined);
+  add("Blacklisty", f.dnsblListed?.length ? `🔴 ${f.dnsblListed.length} (${f.dnsblListed.slice(0, 3).join(", ")}${f.dnsblListed.length > 3 ? "…" : ""})` : "✅ brak", f.dnsblListed?.length ? "bad" : "good");
+  add("Malware URL (URLhaus)", f.urlhausUrls?.length ? `🔴 ${f.urlhausUrls.length}` : undefined, f.urlhausUrls?.length ? "bad" : undefined);
+  add("IOC (ThreatFox)", f.threatfoxIocs?.length ? `🔴 ${f.threatfoxIocs.length}` : undefined, f.threatfoxIocs?.length ? "bad" : undefined);
   add("Otwarte porty", (f.openPorts || []).join(", "));
-  add("CVE", (f.cves || []).slice(0, 20).join(", "));
+  add("CVE", (f.cves || []).slice(0, 20).join(", "), (f.cves || []).length ? "warn" : undefined);
   add("CPE", (f.cpes || []).slice(0, 5).join(", "));
   add("Domeny na IP", f.reverseIpCount);
   add("Pulsy OTX", f.otxPulses);
   add("PeeringDB IX / facility", f.peeringIx !== undefined || f.peeringFac !== undefined ? `${f.peeringIx ?? "—"} / ${f.peeringFac ?? "—"}` : undefined);
   add("Subdomeny", f.subdomainCount);
   add("Rejestrator", f.domainRegistrar);
-  add("Wiek domeny", f.domainAgeDays !== undefined ? `${f.domainAgeDays} dni` : undefined);
-  add("Wygasa", f.domainExpiryDays !== undefined ? `${f.domainExpires} (za ${f.domainExpiryDays} dni)` : f.domainExpires);
+  add("Wiek domeny", f.domainAgeDays !== undefined ? `${f.domainAgeDays} dni` : undefined, f.domainAgeDays !== undefined && f.domainAgeDays < 30 ? "warn" : undefined);
+  add("Wygasa", f.domainExpiryDays !== undefined ? `${f.domainExpires} (za ${f.domainExpiryDays} dni)` : f.domainExpires, f.domainExpiryDays !== undefined && f.domainExpiryDays < 30 ? "warn" : undefined);
   add("DNS provider", f.dnsProvider);
   add("Nameservery", (f.nameservers || []).join(", "));
   add("E-mail security", f.emailSecurity);
   add("Certyfikaty CT", f.certCount);
   add("Wayback URL-e", f.waybackUrls?.length);
-  return rows.length ? { title: "🎯 Podsumowanie celu", rows } : null;
+  return rows.length ? { title: "🎯 Podsumowanie celu", cat: "Summary" } as any : null;
 }
 
 function buildPriorities(f: Facts): Card | null {
   const rows: Row[] = [];
   const add = (k: string, v: string) => rows.push({ k, v });
 
-  // KRYTYCZNE
   if (f.urlhausUrls?.length) add("🔴 Malware hosting (URLhaus)", `${f.urlhausUrls.length} złośliwych URL na tym hoście — sprawdź ${f.urlhausUrls.slice(0, 3).join(", ")}`);
   if (f.threatfoxIocs?.length) add("🔴 IOC malware (ThreatFox)", `${f.threatfoxIocs.length} IOC: ${f.threatfoxIocs.slice(0, 3).map(i => i.malware).join(", ")}`);
+  if ((f.greynoise?.classification || "").toLowerCase() === "malicious") add("🔴 GreyNoise malicious", `Aktor: ${f.greynoise?.actor || "—"} · ostatnio: ${f.greynoise?.lastSeen || "—"}`);
   if (f.takeoverCandidates?.length) add("🔴 Subdomain takeover", `Kandydaci: ${f.takeoverCandidates.join(", ")}`);
   if (f.cves?.length) add("🔴 Podatności", `${f.cves.length} CVE${f.epssMax !== undefined ? `, max EPSS ${(f.epssMax * 100).toFixed(2)}%${f.epssCve ? ` (${f.epssCve})` : ""}` : ""} — zweryfikuj wersje usług`);
   if (f.riskyServices?.length) add("🔴 Ekspozycja usług", `Sprawdź: ${f.riskyServices.join(", ")}`);
   if (f.dnsblListed?.length) add("🔴 Blacklisty", f.dnsblListed.join(", "));
-  if (f.abuseipdbScore !== undefined && f.abuseipdbScore >= 25) add("🔴 AbuseIPDB", `${f.abuseipdbScore}% — IP zgłaszane za nadużycia (${f.abuseipdbReports ?? 0} raportów)`);
+  if ((f.abuseipdbScore ?? 0) >= 25) add("🔴 AbuseIPDB", `${f.abuseipdbScore}% — IP zgłaszane za nadużycia (${f.abuseipdbReports ?? 0} raportów${f.abuseipdbCats?.length ? `: ${f.abuseipdbCats.slice(0, 4).join(", ")}` : ""})`);
 
-  // ŚREDNIE
   if (f.spamAppears && f.spamAppears > 0) add("🟠 StopForumSpam", `${f.spamAppears}× zgłoszeń spam`);
   if (f.dmarcPolicy && /^(none|brak)/i.test(f.dmarcPolicy)) add("🟠 E-mail", `DMARC: ${f.dmarcPolicy} — możliwy spoofing domeny`);
   if (f.spfPolicy && /^\+/.test(f.spfPolicy)) add("🟠 E-mail", "SPF +all — polityka permisywna");
   if (f.domainAgeDays !== undefined && f.domainAgeDays < 30) add("🟠 Młoda domena", `Wiek: ${f.domainAgeDays} dni — możliwy phishing`);
   if (f.domainExpiryDays !== undefined && f.domainExpiryDays < 30 && f.domainExpiryDays >= 0) add("🟠 Domena wygasa", `Za ${f.domainExpiryDays} dni — ryzyko przejęcia`);
+  if (f.waybackInteresting?.length) add("🟠 Wayback — ciekawe ścieżki", f.waybackInteresting.slice(0, 8).join(", "));
 
-  // INFO
   if (f.entryPoints?.length) add("🟡 Punkty wejścia", f.entryPoints.slice(0, 25).join(", "));
   if (f.bgpMoas) add("🟡 BGP", `MOAS — wielu originów w historii (${(f.bgpOrigins || []).join(", ")})`);
   if (f.torRelay) add("🟡 Tor", `Relay/exit: ${f.torRelay}`);
@@ -1861,7 +2154,13 @@ function buildPriorities(f: Facts): Card | null {
   if (f.commonSubdomains?.length) add("Rekonesans", `${f.commonSubdomains.length} dodatkowych subdomen do sprawdzenia`);
   if (f.waybackUrls?.length) add("Rekonesans", `${f.waybackUrls.length} historycznych URL w Wayback — potencjalnie zapomniane assety`);
 
-  return rows.length ? { title: "🧭 Priorytety pentestu (dane pasywne)", rows } : null;
+  return rows.length ? { title: "🧭 Priorytety pentestu (dane pasywne)", cat: "Summary" } as any : null;
+}
+
+// Podmiana wierszy kart summary/priorities po fakcie (funkcje zwracają karty z pustymi rows i uzupełniamy)
+function fillSummaryCards(summary: Card | null, priorities: Card | null, f: Facts) {
+  const s = buildSummary(f); if (summary && s) { summary.rows = s.rows; }
+  const p = buildPriorities(f); if (priorities && p) { priorities.rows = p.rows; }
 }
 
 function buildLinks(f: Facts): Card {
@@ -1879,11 +2178,14 @@ function buildLinks(f: Facts): Card {
     add("ThreatFox", `https://threatfox.abuse.ch/browse.php?search=ioc:${ip}`);
     add("URLScan IP", `https://urlscan.io/ip/${ip}`);
     add("RIPEstat", `https://stat.ripe.net/${ip}`);
+    add("BGP.tools", `https://bgp.tools/ip/${ip}`);
+    add("IPinfo", `https://ipinfo.io/${ip}`);
   }
   const asn = asnNumber(f.asn);
   if (asn) {
     add("BGP.tools ASN", `https://bgp.tools/as/${encodeURIComponent(asn)}`);
     add("PeeringDB", `https://www.peeringdb.com/asn/${encodeURIComponent(asn)}`);
+    add("HE.net ASN", `https://bgp.he.net/AS${encodeURIComponent(asn)}`);
   }
   if (f.prefix) add("BGP.tools prefix", `https://bgp.tools/prefix/${encodeURIComponent(f.prefix)}`);
   if (f.hostname) {
@@ -1893,8 +2195,25 @@ function buildLinks(f: Facts): Card {
     add("URLScan domena", `https://urlscan.io/domain/${h}`);
     add("MXToolbox", `https://mxtoolbox.com/SuperTool.aspx?action=dns%3a${h}`);
     add("Wayback", `https://web.archive.org/web/*/${h}/*`);
+    add("VirusTotal domena", `https://www.virustotal.com/gui/domain/${h}`);
+    add("Google dork", `https://www.google.com/search?q=site:${h}`);
   }
   return { title: "🔗 Dalsza analiza (linki zewnętrzne)", rows: [{ k: "Otwórz", v: links.join(" · "), html: true }] };
+}
+
+function buildSourceStats(f: Facts): Card {
+  const src = f._src || [];
+  const ok = src.filter(s => s.ok);
+  const bad = src.filter(s => !s.ok);
+  const avg = ok.length ? Math.round(ok.reduce((s, x) => s + x.ms, 0) / ok.length) : 0;
+  return {
+    title: "📊 Statystyki źródeł",
+    rows: [
+      { k: "Źródła OK / wszystkie", v: `${ok.length} / ${src.length}`, cls: ok.length > src.length / 2 ? "good" : "warn" },
+      { k: "Śr. czas odpowiedzi", v: `${avg} ms` },
+      { k: "Nieodpowiedziały", v: bad.slice(0, 15).map(b => b.name).join(", ") || "✅ wszystkie odpowiedziały", cls: bad.length ? "warn" : "good" },
+    ],
+  };
 }
 
 // ============================================================
@@ -1912,8 +2231,9 @@ async function scan(raw: string) {
 
   let target = raw.trim();
   try { if (/^https?:\/\//i.test(target)) target = new URL(target).hostname; } catch {}
+  target = target.replace(/\/.*$/, "").replace(/:\d+$/, "");
   if (!target) {
-    try { const d = await fetchJson("https://ipapi.co/json/"); target = d.ip; } catch { target = ""; }
+    try { const d = asObj(await fetchJson("https://ipapi.co/json/")); target = str(d.ip); } catch { target = ""; }
   }
   let hostname = "";
   if (target && !isIP(target)) {
@@ -1922,9 +2242,13 @@ async function scan(raw: string) {
     target = await resolveDomain(target);
   }
   const ip = target;
-  if (!ip) { status.textContent = "Nie udało się ustalić IP."; btn.disabled = false; return; }
+  if (!ip || !isIP(ip)) { status.textContent = "Nie udało się ustalić IP celu."; btn.disabled = false; return; }
   const facts: Facts = { ip, hostname: hostname || undefined, risk: [] };
   step(10, `Skanowanie ${ip}…`);
+
+  // Summary i priorities jako karty-klatki (wypełniane na końcu)
+  const summaryCard: Card = { title: "🎯 Podsumowanie celu", rows: [] };
+  const prioritiesCard: Card = { title: "🧭 Priorytety pentestu (dane pasywne)", rows: [] };
 
   // PHASE 1 — Geolokalizacja + RDAP
   await Promise.allSettled([
@@ -1935,7 +2259,7 @@ async function scan(raw: string) {
 
   step(30, "BGP, reputacja, threat intel…");
 
-  // PHASE 2 — BGP + reputacja + threat intel + Shodan + Tor + URLhaus/ThreatFox
+  // PHASE 2 — BGP + reputacja + threat intel
   await Promise.allSettled([
     addRipeIntel(ip, facts, cards),
     addCymruIntel(ip, facts, cards),
@@ -1947,6 +2271,7 @@ async function scan(raw: string) {
     addOtxIntel(ip, facts, cards),
     addAbuseIpdbIntel(ip, facts, cards),
     addIpapiIsIntel(ip, facts, cards),
+    addGreyNoiseIntel(ip, facts, cards),
     addReverseIpIntel(ip, facts, cards),
     addUrlhausIntel(ip, hostname || undefined, facts, cards),
     addThreatFoxIntel(ip, hostname || undefined, facts, cards),
@@ -1968,7 +2293,7 @@ async function scan(raw: string) {
     await addCveEnrichment(facts, cards).catch(() => {});
   }
 
-  // PHASE 5 — Domena (DNS/CT/subdomeny/email/robots/OTX/Wayback)
+  // PHASE 5 — Domena
   if (hostname) {
     step(80, "Analiza domeny, DNS, CT, subdomen, Wayback…");
     await Promise.allSettled([
@@ -1988,20 +2313,22 @@ async function scan(raw: string) {
     await addPeeringDb(facts.asn, facts, cards).catch(() => {});
   }
 
-  // PHASE 7 — Kategoryzacja + Podsumowanie + Priorytety
+  // PHASE 7 — Podsumowanie
   step(96, "Podsumowanie…");
-  const summary = buildSummary(facts);
-  const priorities = buildPriorities(facts);
+  fillSummaryCards(summaryCard, prioritiesCard, facts);
   const sorted = categorize(cards);
   const finalCards: Card[] = [];
-  if (summary) finalCards.push(summary);
-  if (priorities) finalCards.push(priorities);
+  if (summaryCard.rows.length) finalCards.push(summaryCard);
+  if (prioritiesCard.rows.length) finalCards.push(prioritiesCard);
   finalCards.push(...sorted);
   finalCards.push(buildLinks(facts));
+  finalCards.push(buildSourceStats(facts));
 
   renderCards(finalCards);
   bar.style.width = "100%";
-  status.textContent = `Zakończono. Zebrano ${finalCards.length} kart dla ${ip}.`;
+  const ok = (facts._src || []).filter(s => s.ok).length;
+  const all = (facts._src || []).length;
+  status.textContent = `Zakończono. ${finalCards.length} kart · źródła: ${ok}/${all} odpowiedziało.`;
   btn.disabled = false;
 }
 
@@ -2029,3 +2356,4 @@ if (document.readyState === "loading") {
 } else {
   init();
 }
+
