@@ -207,6 +207,28 @@ async function getText(url: string, timeoutMs = CONFIG.TIMEOUT_MS): Promise<stri
     return await res.text();
   } catch { return null; }
 }
+async function readResponsePrefix(response: Response, maxBytes = 65_536): Promise<string> {
+  if (!response.body) return "";
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let length = 0;
+  try {
+    while (length < maxBytes) {
+      const { value, done } = await reader.read();
+      if (done || !value) break;
+      const chunk = value.subarray(0, Math.max(0, maxBytes - length));
+      chunks.push(chunk);
+      length += chunk.length;
+      if (chunk.length < value.length) break;
+    }
+  } finally {
+    await reader.cancel().catch(() => {});
+  }
+  const bytes = new Uint8Array(length);
+  let offset = 0;
+  for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.length; }
+  return new TextDecoder().decode(bytes);
+}
 async function mapLimit<T, R>(items: T[], limit: number, fn: (item: T, index: number) => Promise<R>): Promise<R[]> {
   const results = new Array<R>(items.length);
   let next = 0;
@@ -322,6 +344,11 @@ function cleanVersion(v?: string): string | undefined {
   if (!s || /^(unknown|none|n\/a|undefined|null|x|\*)$/i.test(s)) return undefined;
   return s.slice(0, 40);
 }
+function extractVersion(raw?: string): string | undefined {
+  if (!raw) return undefined;
+  const match = String(raw).trim().match(/^v?(\d+(?:\.\d+){0,4}(?:[-+~][A-Za-z0-9._-]+)?)/i);
+  return match ? cleanVersion(match[1]) : undefined;
+}
 function cpeTokens(raw: string): { part: string; vendor: string; product: string; version?: string } | null {
   const s = String(raw || "").trim();
   let part = "", vendor = "", product = "", version = "";
@@ -355,13 +382,22 @@ function matchProductVersion(text: string): Array<{ name: string; version?: stri
 }
 function addTech(f: Facts, tech: Tech) {
   if (!tech?.name) return;
-  const name = tech.name.trim();
+  const rawName = tech.name.trim();
+  const canonical: Record<string, string> = {
+    apache: "Apache HTTP Server", "apache httpd": "Apache HTTP Server", "microsoft iis": "Microsoft IIS",
+    "express": "Express.js", "nextjs": "Next.js", "vue": "Vue.js", "tomcat": "Apache Tomcat",
+    "jquery": "jQuery", "php-fpm": "PHP-FPM", "postgres": "PostgreSQL",
+  };
+  const name = canonical[rawName.toLowerCase()] || rawName;
   if (!name || name.length > 60) return;
   const norm = (s: string) => s.toLowerCase().replace(/\s+/g, " ").trim();
   const list = f.technologies || (f.technologies = []);
-  const version = cleanVersion(tech.version);
-  const existing = list.find(t => norm(t.name) === norm(name) && norm(t.version || "") === norm(version || ""));
+  const version = extractVersion(tech.version) || cleanVersion(tech.version);
+  const sameName = list.filter(t => norm(t.name) === norm(name));
+  const existing = sameName.find(t => norm(t.version || "") === norm(version || ""))
+    || (version ? sameName.find(t => !t.version) : sameName.length === 1 ? sameName[0] : undefined);
   if (existing) {
+    if (!existing.version && version) existing.version = version;
     if (!existing.category && tech.category) existing.category = tech.category;
     const sources = uniq([...(existing.source || "").split(" · "), tech.source].filter(Boolean));
     existing.source = sources.slice(0, 4).join(" · ");
@@ -435,6 +471,10 @@ const HEADER_TECH: Array<[string, RegExp, string, string?]> = [
   ["x-powered-by", /servlet/i, "Java Servlet", "Aplikacja / Java"],
   ["x-powered-by", /next\.js/i, "Next.js", "Framework JS"],
   ["x-powered-by", /nuxt/i, "Nuxt", "Framework JS"],
+  ["x-powered-by", /node(?:\.js)?(?:\s*[:/]?\s*v?([\d.]+))?/i, "Node.js", "Język / runtime"],
+  ["x-runtime", /ruby(?:\s*[-/]?\s*v?([\d.]+))?/i, "Ruby", "Język / runtime"],
+  ["x-generator", /\bghost(?:\s*([\d.]+))?/i, "Ghost", "CMS"],
+  ["x-generator", /\bmagento(?:\s*([\d.]+))?/i, "Magento", "Platforma e-commerce"],
   ["x-generator", /\bdrupal(?:\s*([\d.]+))?/i, "Drupal", "CMS"],
   ["x-generator", /\bwordpress(?:\s*([\d.]+))?/i, "WordPress", "CMS"],
   ["x-generator", /\bjoomla(?:!?(?:\s*([\d.]+))?)?/i, "Joomla", "CMS"],
@@ -607,6 +647,7 @@ function renderCards(cards: Card[]) {
     card.className = "card";
     if (c.title === "🌐 DNS — rekordy domeny") card.classList.add("dns-card");
     if (c.title === "🤖 robots.txt / security.txt") card.classList.add("robots-card");
+    if (c.title === "🧩 Aplikacje / technologie i wersje") card.classList.add("tech-card");
     if (c.title === "🧩 Nagłówki HTTP / aplikacja") card.classList.add("http-header-card");
     if (c.title === "Mapa") {
       card.innerHTML = `<h3>${esc(c.title)}</h3>` + c.rows.map(r => `<div class="map">${r.v}</div>`).join("");
@@ -939,13 +980,13 @@ async function addWhatWebIntel(hostname: string | undefined, ip: string, facts: 
   if (allow) facts.httpMethods = allow.split(/[,\s]+/).map(x => x.trim().toUpperCase()).filter(Boolean);
   if (server) {
     const m = /^([^\[\/]+)(?:[\/\[]([^\]]+))?/.exec(server);
-    if (m) addTech(facts, { name: m[1].trim(), version: cleanVersion(m[2]), category: "Serwer WWW", source: "WhatWeb" });
+    if (m) addTech(facts, { name: m[1].trim(), version: extractVersion(m[2]), category: "Serwer WWW", source: "WhatWeb · banner HTTP" });
     setIfEmpty(facts, "serverHeader", server);
   }
   if (powered) for (const pv of matchProductVersion(powered)) addTech(facts, { name: pv.name, version: pv.version, category: "Nagłówek HTTP", source: "WhatWeb" });
   if (metaGen) {
     const m = /^([^\d]+?)\s*v?([\d.]+)?/i.exec(metaGen);
-    if (m) addTech(facts, { name: m[1].trim(), version: cleanVersion(m[2]), category: "CMS / generator", source: "WhatWeb" });
+    if (m) addTech(facts, { name: m[1].trim(), version: extractVersion(m[2]), category: "CMS / generator", source: "WhatWeb · generator strony" });
   }
   const lower = raw.toLowerCase();
   for (const [re, name, category] of WHATWEB_TECH) if (re.test(lower)) addTech(facts, { name, category, source: "WhatWeb" });
@@ -958,10 +999,18 @@ async function addWhatWebIntel(hostname: string | undefined, ip: string, facts: 
     [/\bReact\[([^\]]+)\]/i, "React", "Framework JS"], [/\bVue(?:\.js)?\[([^\]]+)\]/i, "Vue.js", "Framework JS"],
     [/\bBootstrap\[([^\]]+)\]/i, "Bootstrap", "Biblioteka CSS"], [/\bMagento\[([^\]]+)\]/i, "Magento", "Platforma e-commerce"],
     [/\bPrestaShop\[([^\]]+)\]/i, "PrestaShop", "Platforma e-commerce"], [/\bTomcat\[([^\]]+)\]/i, "Apache Tomcat", "Aplikacja / Java"],
+    [/\bLaravel\[([^\]]+)\]/i, "Laravel", "Framework PHP"], [/\bSymfony\[([^\]]+)\]/i, "Symfony", "Framework PHP"],
+    [/\bDjango\[([^\]]+)\]/i, "Django", "Framework Python"], [/\bFlask\[([^\]]+)\]/i, "Flask", "Framework Python"],
+    [/\bRails\[([^\]]+)\]/i, "Ruby on Rails", "Framework Ruby"], [/\bExpress(?:\.js)?\[([^\]]+)\]/i, "Express.js", "Framework Node.js"],
+    [/\bNext\.js\[([^\]]+)\]/i, "Next.js", "Framework JS"], [/\bNuxt(?:\.js)?\[([^\]]+)\]/i, "Nuxt", "Framework JS"],
+    [/\bAngular\[([^\]]+)\]/i, "Angular", "Framework JS"], [/\bGhost\[([^\]]+)\]/i, "Ghost", "CMS"],
+    [/\bShopify\[([^\]]+)\]/i, "Shopify", "Platforma e-commerce"], [/\bMagento\[([^\]]+)\]/i, "Magento", "Platforma e-commerce"],
+    [/\bMySQL\[([^\]]+)\]/i, "MySQL", "Baza danych"], [/\bPostgreSQL\[([^\]]+)\]/i, "PostgreSQL", "Baza danych"],
+    [/\bRedis\[([^\]]+)\]/i, "Redis", "Baza danych / cache"], [/\bOpenSSL\[([^\]]+)\]/i, "OpenSSL", "Biblioteka kryptograficzna"],
   ];
   for (const [re, name, category] of versionedPlugins) {
     const version = re.exec(raw)?.[1];
-    if (version) addTech(facts, { name, version, category, source: "WhatWeb · wersja z fingerprintu" });
+    if (version) addTech(facts, { name, version: extractVersion(version), category, source: "WhatWeb · wersja z fingerprintu" });
   }
   const waf = detectWafFromText(raw);
   const edge = detectEdgeFromText(raw);
@@ -2278,16 +2327,19 @@ async function addRobotsSecurityTxt(hostname: string, facts: Facts, out: Card[])
   out.push({ title: "🤖 robots.txt / security.txt", rows });
 }
 async function addHttpHeadersIntel(hostname: string | undefined, ip: string, facts: Facts, out: Card[]): Promise<void> {
-  // Use HEAD through a CORS proxy so the browser can read the target's response
-  // headers without downloading the page body or relying on a daily-quota API.
+  // A byte-ranged GET exposes useful HTML metadata while limiting the body read.
   const authority = hostname || (ip.includes(":") ? `[${ip}]` : ip);
   const candidates = [`https://${authority}`, `http://${authority}`];
   let used = "", failure = "Nie uzyskano odpowiedzi ze źródła proxy.";
   let finalStatus = "", headers: Record<string, string[]> = {};
+  let pageBody = "";
   for (const candidate of candidates) {
     let response: Response | undefined;
     try {
-      response = await fetchWithTimeout(`https://proxy.cors.dev/${candidate}`, 30_000, { method: "HEAD", credentials: "omit" });
+      response = await fetchWithTimeout(`https://proxy.cors.dev/${candidate}`, 30_000, {
+        method: "GET", credentials: "omit",
+        headers: { Range: "bytes=0-65535", Accept: "text/html,application/xhtml+xml;q=0.9,*/*;q=0.5" },
+      });
     } catch (error) {
       const err = error as Error;
       failure = err.name === "AbortError"
@@ -2298,29 +2350,16 @@ async function addHttpHeadersIntel(hostname: string | undefined, ip: string, fac
     const source = response.headers.get("x-cors-source")?.toLowerCase();
     const proxyError = response.headers.get("x-cors-error");
     if (source === "gateway" || (!response.ok && source !== "upstream" && response.status !== 405 && response.status !== 501)) {
+      await response.body?.cancel().catch(() => {});
       failure = response.status === 429
         ? "Proxy ograniczyło częstotliwość zapytań (HTTP 429). Odczekaj chwilę i spróbuj ponownie."
         : `Proxy nie pobrało odpowiedzi${proxyError ? ` (${proxyError})` : ` · HTTP ${response.status}`}.`;
       continue;
     }
-    if ((response.status === 405 || response.status === 501) && source !== "gateway") {
-      // Some servers reject HEAD even though GET works. Retry once with GET;
-      // only response headers are consumed and the body is immediately canceled.
-      try {
-        const headResponse = response;
-        const getResponse = await fetchWithTimeout(`https://proxy.cors.dev/${candidate}`, 30_000, { method: "GET", credentials: "omit" });
-        await headResponse.body?.cancel().catch(() => {});
-        await getResponse.body?.cancel().catch(() => {});
-        response = getResponse;
-      } catch (error) {
-        const err = error as Error;
-        failure = err.name === "AbortError" ? `Przekroczono limit czasu dla ${candidate}.` : "Nie udało się ponowić zapytania metodą GET.";
-        continue;
-      }
-    }
     const getSource = response.headers.get("x-cors-source")?.toLowerCase();
     const getProxyError = response.headers.get("x-cors-error");
     if (getSource === "gateway" || (!response.ok && getSource !== "upstream")) {
+      await response.body?.cancel().catch(() => {});
       failure = response.status === 429
         ? "Proxy ograniczyło częstotliwość zapytań (HTTP 429). Odczekaj chwilę i spróbuj ponownie."
         : `Proxy nie pobrało odpowiedzi${getProxyError ? ` (${getProxyError})` : ` · HTTP ${response.status}`}.`;
@@ -2334,6 +2373,7 @@ async function addHttpHeadersIntel(hostname: string | undefined, ip: string, fac
       if (name.startsWith("x-cors-") || name.startsWith("access-control-")) return;
       (headers[name] ||= []).push(value);
     });
+    try { pageBody = await readResponsePrefix(response); } catch { pageBody = ""; }
     break;
   }
   if (!used || !finalStatus) {
@@ -2341,7 +2381,7 @@ async function addHttpHeadersIntel(hostname: string | undefined, ip: string, fac
       { k: "Wynik", v: "Nie udało się pobrać nagłówków odpowiedzi HTTP." },
       { k: "Przyczyna", v: failure },
       { k: "Sprawdzane adresy", v: candidates.join(" · ") },
-      { k: "Źródło", v: "cors.dev — publiczne proxy CORS" },
+      { k: "Źródło", v: "cors.dev — publiczne proxy CORS; sprawdzono HTTPS i HTTP" },
     ] });
     return;
   }
@@ -2350,6 +2390,46 @@ async function addHttpHeadersIntel(hostname: string | undefined, ip: string, fac
   const cookies = values("set-cookie");
   facts.httpHeaders = headers;
   facts.headerSource = used;
+  const allowedMethods = uniq(values("allow").flatMap(value => value.split(/[\s,]+/).map(method => method.trim().toUpperCase()).filter(Boolean)));
+  if (allowedMethods.length) facts.httpMethods = uniq([...(facts.httpMethods || []), ...allowedMethods]);
+  const contentType = first("content-type") || "";
+  const htmlDoc = /html|xhtml/i.test(contentType) || /<html|<!doctype\s+html/i.test(pageBody.slice(0, 500));
+  let htmlTitle = "", generator = "";
+  if (htmlDoc && pageBody) {
+    const parsedHtml = new DOMParser().parseFromString(pageBody, "text/html");
+    htmlTitle = parsedHtml.title.replace(/\s+/g, " ").trim().slice(0, 240);
+    const generatorMeta = Array.from(parsedHtml.querySelectorAll("meta")).find(meta =>
+      [meta.getAttribute("name"), meta.getAttribute("property")].some(value => value?.toLowerCase() === "generator")
+    );
+    generator = generatorMeta?.getAttribute("content")?.replace(/\s+/g, " ").trim().slice(0, 180) || "";
+    if (htmlTitle && !facts.httpTitle) facts.httpTitle = htmlTitle;
+    if (generator) {
+      const versioned = /^(.+?)\s+v?(\d+(?:\.\d+){0,4}(?:[-+~][\w.-]+)?)$/i.exec(generator);
+      const productName = (versioned?.[1] || generator).trim();
+      addTech(facts, { name: productName, version: versioned?.[2], category: "CMS / generator", source: `HTML · meta generator: ${generator}` });
+    }
+    const assetRefs = Array.from(pageBody.matchAll(/<(?:script|link)\b[^>]*(?:src|href)\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))[^>]*>/gi))
+      .map(m => m[1] || m[2] || m[3] || "").join("\n");
+    const fingerprintText = `${pageBody.slice(0, 65_536)}\n${assetRefs}`;
+    const htmlFingerprints: Array<[RegExp, string, string, RegExp?]> = [
+      [/wp-content|wp-includes|wp-json/i, "WordPress", "CMS"],
+      [/drupal\.settings|\/sites\/(?:default|all)\/(?:modules|themes)\//i, "Drupal", "CMS"],
+      [/cdn\.shopify\.com|Shopify\.theme/i, "Shopify", "Platforma e-commerce"],
+      [/\/_next\/static\//i, "Next.js", "Framework JS"], [/\/_nuxt\//i, "Nuxt", "Framework JS"],
+      [/\/jquery(?:-|\/)(\d+(?:\.\d+){0,2})[^/]*\.js/i, "jQuery", "Biblioteka JS", /\/jquery(?:-|\/)(\d+(?:\.\d+){0,2})/i],
+      [/\/bootstrap(?:-|\/)(\d+(?:\.\d+){0,2})[^/]*\.(?:js|css)/i, "Bootstrap", "Biblioteka CSS", /\/bootstrap(?:-|\/)(\d+(?:\.\d+){0,2})/i],
+      [/\/angular(?:\.min)?\.js/i, "Angular", "Framework JS"], [/\/vue(?:\.runtime)?(?:\.global)?(?:\.prod)?(?:\.min)?\.js/i, "Vue.js", "Framework JS"],
+      [/react-dom(?:\.production)?(?:\.min)?\.js/i, "React", "Framework JS"],
+      [/\/bootstrap(?:\.min)?\.(?:js|css)/i, "Bootstrap", "Biblioteka CSS"],
+      [/\/@vite\/client|vite\/modulepreload/i, "Vite", "Narzędzie frontend"], [/astro-island|astro\/components/i, "Astro", "Framework JS"],
+      [/___gatsby|\/page-data\//i, "Gatsby", "Framework JS"], [/webpackChunk|webpackJsonp/i, "Webpack", "Narzędzie frontend"],
+      [/data-sveltekit|sveltekit/i, "SvelteKit", "Framework JS"],
+    ];
+    for (const [pattern, name, category, versionPattern] of htmlFingerprints) {
+      const match = versionPattern?.exec(fingerprintText);
+      if (pattern.test(fingerprintText)) addTech(facts, { name, version: extractVersion(match?.[1]), category, source: "HTML · metadane / ścieżka zasobu" });
+    }
+  }
   const raw = [finalStatus, ...Object.entries(headers).flatMap(([key, vals]) => vals.map(value => `${key}: ${value}`))].join("\n");
   const server = values("server").join(" · ");
   const powered = values("x-powered-by").join(" · ");
@@ -2357,7 +2437,11 @@ async function addHttpHeadersIntel(hostname: string | undefined, ip: string, fac
   if (powered) facts.poweredBy = mergeSignal(facts.poweredBy, powered);
   for (const [header, re, name, category] of HEADER_TECH) for (const value of values(header)) {
     const match = re.exec(value);
-    if (match) addTech(facts, { name, version: cleanVersion(match[1]), category: category || "Technologia", source: `${header}: ${value}` });
+    if (match) addTech(facts, { name, version: extractVersion(match[1]), category: category || "Technologia", source: `${header}: ${value}` });
+  }
+  for (const value of values("alt-svc")) {
+    if (/(?:^|[,\s])h3(?:-[\w.-]+)?\s*=/i.test(value)) addTech(facts, { name: "HTTP/3 (QUIC)", category: "Protokół", source: `alt-svc: ${value}` });
+    if (/(?:^|[,\s])h2\s*=/i.test(value)) addTech(facts, { name: "HTTP/2", category: "Protokół", source: `alt-svc: ${value}` });
   }
   for (const value of [server, powered, ...values("via")]) if (value) {
     for (const product of matchProductVersion(value)) addTech(facts, { name: product.name, version: product.version, category: "Nagłówek HTTP", source: "Banner HTTP" });
@@ -2402,11 +2486,12 @@ async function addHttpHeadersIntel(hostname: string | undefined, ip: string, fac
 
   const secureProbe = used.startsWith("https://");
   const valid: string[] = [], missing: string[] = [], headerIssues: string[] = [];
-  const csp = first("content-security-policy");
-  const cspReport = first("content-security-policy-report-only");
-  if (csp?.trim()) {
+  const cspValues = values("content-security-policy").filter(value => value.trim());
+  const cspReportValues = values("content-security-policy-report-only").filter(value => value.trim());
+  const cspReport = cspReportValues[0];
+  if (cspValues.length) {
     valid.push("CSP");
-    if (/['"]unsafe-(?:inline|eval)['"]|\bdefault-src\s+\*/i.test(csp)) headerIssues.push("CSP zawiera szeroką lub osłabiającą regułę (unsafe-* albo default-src *)");
+    if (cspValues.some(value => /['"]unsafe-(?:inline|eval)['"]|\bdefault-src\s+\*/i.test(value))) headerIssues.push("Co najmniej jedna polityka CSP zawiera szeroką lub osłabiającą regułę (unsafe-* albo default-src *)");
   } else missing.push("Content-Security-Policy");
   if (!secureProbe) { /* HSTS is meaningful only on the HTTPS response. */ }
   else {
@@ -2418,7 +2503,7 @@ async function addHttpHeadersIntel(hostname: string | undefined, ip: string, fac
     } else { missing.push("Strict-Transport-Security"); if (hsts) headerIssues.push("HSTS jest obecny, ale max-age nie jest poprawny lub wynosi 0"); }
   }
   const xfo = first("x-frame-options")?.trim().toLowerCase();
-  const frameAncestors = /(?:^|;)\s*frame-ancestors\b/i.test(csp || "");
+  const frameAncestors = cspValues.some(value => /(?:^|;)\s*frame-ancestors\b/i.test(value));
   if (frameAncestors || xfo === "deny" || xfo === "sameorigin") valid.push("Ochrona przed osadzaniem (frame-ancestors / X-Frame-Options)");
   else missing.push("Ochrona przed osadzaniem (frame-ancestors / X-Frame-Options)");
   if (first("x-frame-options") && !["deny", "sameorigin"].includes(xfo || "") && !frameAncestors) headerIssues.push("X-Frame-Options ma nierozpoznaną wartość");
@@ -2454,21 +2539,29 @@ async function addHttpHeadersIntel(hostname: string | undefined, ip: string, fac
   if (waf) facts.waf = mergeSignal(facts.waf, waf);
   const rows: Row[] = [{ k: "Badany adres", v: used }];
   rows.push({ k: "Status końcowy", v: finalStatus });
-  rows.push({ k: "Źródło pobrania", v: "cors.dev · publiczne proxy CORS · żądanie HEAD, przekierowania obsługiwane przez proxy" });
+  rows.push({ k: "Pobranie", v: "cors.dev · publiczne proxy CORS · GET z limitem odczytu 64 KB; sprawdzany HTTPS, a następnie HTTP" });
+  if (contentType) rows.push({ k: "Typ odpowiedzi", v: contentType });
+  if (first("content-length")) rows.push({ k: "Rozmiar odpowiedzi", v: `${first("content-length")} B${pageBody.length >= 65_536 ? " · odczytano tylko początek strony" : ""}` });
   if (server) rows.push({ k: "Serwer / banner", v: server });
   if (powered) rows.push({ k: "X-Powered-By", v: powered });
   if (facts.httpTitle) rows.push({ k: "Tytuł strony", v: facts.httpTitle });
+  if (generator) rows.push({ k: "Generator wskazany w HTML", v: generator });
   if (facts.httpFinalUrl) rows.push({ k: "Końcowy URL", v: facts.httpFinalUrl });
   if (facts.httpMethods?.length) rows.push({ k: "Metody HTTP", v: facts.httpMethods.join(", ") });
-  const headerTech = (facts.technologies || []).filter(tech => /^(?:server|x-|via|Nazwa cookie:|Banner HTTP)/i.test(tech.source || ""));
-  if (headerTech.length) rows.push({ k: "Technologie i dowody", v: uniq(headerTech.map(tech => `${tech.name}${tech.version ? ` ${tech.version}` : ""} · ${tech.source}`)).slice(0, 20).join("\n") });
+  const headerTech = (facts.technologies || []).filter(tech => (tech.source || "").split(" · ").some(source => /^(?:server|x-|via|alt-svc|Nazwa cookie:|Banner HTTP|HTML)/i.test(source)));
+  if (headerTech.length) rows.push({ k: "Wykryte aplikacje / komponenty", v: uniq(headerTech.map(tech => `${tech.name}${tech.version ? ` ${tech.version}` : " · wersji nie ujawniono"} · ${tech.source}`)).slice(0, 25).join("\n") });
+  const infra = ["via", "x-cache", "x-cache-hits", "x-served-by", "cf-ray", "x-amz-cf-id", "x-vercel-id", "server-timing", "location", "last-modified", "cache-control", "vary", "alt-svc"]
+    .flatMap(key => values(key).map(value => `${key}: ${value}`));
+  if (infra.length) rows.push({ k: "Proxy, cache i dostarczanie", v: infra.slice(0, 20).join("\n") });
   if (facts.edgeProvider) rows.push({ k: "CDN / reverse proxy (sygnał)", v: facts.edgeProvider });
   if (facts.waf) rows.push({ k: "WAF (sygnał)", v: `${facts.waf} · wskaźnik odpowiedzi, nie potwierdzenie konfiguracji` });
-  rows.push({ k: "Nagłówki ochronne (ocena orientacyjna)", v: `${valid.length}/${facts.securityHeaderCount} widocznych · ${facts.securityScore}%${!secureProbe ? " · HSTS pominięto, sprawdzono HTTP" : ""}${missing.length ? ` · do sprawdzenia: ${missing.join(", ")}` : ""}` });
-  rows.push({ k: "Ograniczenia odczytu", v: "cors.dev otrzymuje badany publiczny adres; nie przekazujemy cookies ani danych logowania. Proxy ukrywa Set-Cookie i może zmieniać część nagłówków CORS / bezpieczeństwa, więc ta ocena jest orientacyjna." });
-  if (headerIssues.length) rows.push({ k: "Uwagi do polityk", v: headerIssues.join(" · ") });
-  if (csp) rows.push({ k: "CSP (egzekwowana)", v: csp.slice(0, 1500) });
-  if (cspReport) rows.push({ k: "CSP Report-Only", v: cspReport.slice(0, 1000) });
+  rows.push({ k: "Nagłówki ochronne", v: `${valid.length}/${facts.securityHeaderCount} rozpoznanych · wynik orientacyjny ${facts.securityScore}%${!secureProbe ? " · HSTS pominięto, ponieważ odpowiedź pochodzi z HTTP" : ""}` });
+  if (valid.length) rows.push({ k: "Znalezione zabezpieczenia", v: valid.join("\n") });
+  if (missing.length) rows.push({ k: "Niezaobserwowane zabezpieczenia", v: missing.join("\n") });
+  if (headerIssues.length) rows.push({ k: "Uwagi do konfiguracji", v: headerIssues.join("\n") });
+  rows.push({ k: "Ograniczenia odczytu", v: "Żądanie nie wysyła cookies ani danych logowania, a treść odpowiedzi jest czytana maksymalnie do 64 KB. Publiczne proxy może ukryć Set-Cookie albo zmienić nagłówki. „Niezaobserwowane” oznacza brak nagłówka w odczytanej odpowiedzi — proxy lub wariant odpowiedzi mogą mieć wpływ na wynik." });
+  if (cspValues.length) rows.push({ k: "CSP (egzekwowana)", v: cspValues.join("\n---\n").slice(0, 2500) });
+  if (cspReportValues.length) rows.push({ k: "CSP Report-Only", v: cspReportValues.join("\n---\n").slice(0, 1500) });
   const hsts = first("strict-transport-security");
   if (hsts) rows.push({ k: "HSTS", v: `${hsts}${!secureProbe ? " · odebrano po HTTP, ta odpowiedź nie ustanawia HSTS" : ""}` });
   if (cookies.length) rows.push({ k: "Cookies (wartości ukryte)", v: cookieSummaries.slice(0, 20).join("\n") });
@@ -2865,26 +2958,61 @@ async function addTlsIntel(hostname: string | undefined, ip: string, facts: Fact
     { k: "SAN", v: names.slice(0, 30).join(", ") || "—" },
   ]});
 }
+function techSourceFamilies(source: string): string[] {
+  const parts = source.split(" · ").map(s => s.trim()).filter(Boolean);
+  const families = parts.map(part => {
+    const s = part.toLowerCase();
+    if (s.includes("whatweb")) return "WhatWeb";
+    if (s.includes("internetdb")) return "Shodan InternetDB";
+    if (s.includes("cookie")) return "Nazwa cookie";
+    if (/^(server|x-|via|banner http)/.test(s)) return "Nagłówki HTTP";
+    if (s.includes("mx / spf") || s === "txt" || s.includes("dns https")) return "DNS / poczta";
+    if (s.includes("well-known")) return "well-known";
+    if (s.includes("crt.sh")) return "Certificate Transparency";
+    return part;
+  });
+  return uniq(families);
+}
 function addTechnologiesCard(facts: Facts, out: Card[]): void {
   const techs = (facts.technologies || []).filter(t => t.name);
-  if (!techs.length) return;
+  if (!techs.length) {
+    out.push({ title: "🧩 Aplikacje / technologie i wersje", rows: [
+      { k: "Wynik", v: "Nie udało się potwierdzić technologii. Niektóre serwery ukrywają bannery, a proxy lub fingerprint może nie zwrócić danych." },
+      { k: "Co sprawdzono", v: "Nagłówki HTTP, fingerprint WhatWeb, cookies, dane CPE z InternetDB oraz wybrane rekordy i pliki publiczne." },
+    ] });
+    return;
+  }
   const byCat = new Map<string, Tech[]>();
+  const byName = new Map<string, Tech[]>();
   for (const t of techs) {
-    const c = t.category || "Inne";
-    if (!byCat.has(c)) byCat.set(c, []);
-    byCat.get(c)!.push(t);
+    const category = t.category || "Inne";
+    if (!byCat.has(category)) byCat.set(category, []);
+    byCat.get(category)!.push(t);
+    const key = t.name.toLowerCase();
+    if (!byName.has(key)) byName.set(key, []);
+    byName.get(key)!.push(t);
   }
   const fmt = (t: Tech) => `${t.name}${t.version ? ` ${t.version}` : ""}`;
-  const withVersion = techs.filter(t => t.version).length;
+  const namesCount = byName.size;
+  const namesWithVersion = Array.from(byName.values()).filter(group => group.some(t => t.version)).length;
   const rows: Row[] = [
-    { k: "Wykryte technologie", v: `${techs.length} · ${withVersion} z rozpoznaną wersją` },
-    { k: "Jak czytać", v: "Wersja pojawia się tylko wtedy, gdy źródło ujawniło ją wprost. Nagłówki i fingerprinty mogą być ukryte, zmienione lub nieaktualne; obecność technologii nie potwierdza podatności." },
+    { k: "Wynik skanowania", v: `${namesCount} różnych produktów / usług · wersję odczytano dla ${namesWithVersion}` },
+    { k: "Zakres", v: "Sprawdzono publiczne bannery i nagłówki HTTP, fingerprint WhatWeb, nazwy cookies, CPE z InternetDB oraz wybrane rekordy DNS i pliki publiczne." },
+    { k: "Jak interpretować", v: "„Wersja odczytana” oznacza, że źródło podało numer wprost. „Sygnał pośredni” wskazuje fingerprint lub nazwę cookie. Serwer może ukrywać albo zmieniać te dane; wykrycie nie potwierdza podatności." },
   ];
-  for (const [cat, list] of Array.from(byCat.entries()).sort((a, b) => a[0].localeCompare(b[0]))) {
-    rows.push({ k: cat, v: uniq(list.map(fmt)).sort().join(", ").slice(0, 500) });
+  for (const [category, list] of Array.from(byCat.entries()).sort((a, b) => a[0].localeCompare(b[0]))) {
+    rows.push({ k: `${category} (${list.length})`, v: uniq(list.map(fmt)).sort().join("\n") });
   }
-  const evidence = techs.slice(0, 45).map(t => `${fmt(t)} · ${t.source || "źródło nieopisane"}`);
-  if (evidence.length) rows.push({ k: "Źródła i dowody", v: evidence.join("\n") });
+  const conflicting = Array.from(byName.values()).filter(group => uniq(group.map(t => t.version).filter(Boolean) as string[]).length > 1);
+  if (conflicting.length) {
+    rows.push({ k: "Różne wersje w źródłach", v: conflicting.map(group => `${group[0].name}: ${group.filter(t => t.version).map(t => `${t.version} [${techSourceFamilies(t.source || "").join(", ") || "źródło nieopisane"}]`).join(" · ")}`).join("\n") });
+  }
+  const evidence = techs.slice(0, 60).map(t => {
+    const families = techSourceFamilies(t.source || "");
+    const quality = t.version ? "wersja odczytana" : families.some(s => s === "Nazwa cookie" || s === "DNS / poczta") ? "sygnał pośredni" : "fingerprint";
+    return `${fmt(t)} · ${quality} · ${families.join(", ") || "źródło nieopisane"}`;
+  });
+  rows.push({ k: "Dowody dla wykryć", v: evidence.join("\n") + (techs.length > evidence.length ? `\n… oraz ${techs.length - evidence.length} dalszych wpisów` : "") });
   out.push({ title: "🧩 Aplikacje / technologie i wersje", rows });
 }
 function buildSummary(f: Facts): Card | null {
@@ -2929,9 +3057,19 @@ function buildSummary(f: Facts): Card | null {
   add("Blacklisty", f.dnsblListed?.length ? `🔴 ${f.dnsblListed.length} (${f.dnsblListed.slice(0, 3).join(", ")}${f.dnsblListed.length > 3 ? "…" : ""})` : "✅ brak");
   const techs = f.technologies || [];
   if (techs.length) {
-    const withVer = techs.filter(t => t.version);
-    const top = techs.slice(0, 12).map(t => `${t.name}${t.version ? ` ${t.version}` : ""}`);
-    add("Technologie", `${techs.length} (${withVer.length} z wersją): ${top.join(", ")}${techs.length > top.length ? " …" : ""}`);
+    const groups = new Map<string, Tech[]>();
+    for (const tech of techs) {
+      const key = tech.name.toLowerCase();
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key)!.push(tech);
+    }
+    const products = Array.from(groups.values());
+    const withVersion = products.filter(group => group.some(tech => tech.version));
+    const top = products.slice(0, 10).map(group => {
+      const versions = uniq(group.map(tech => tech.version).filter(Boolean) as string[]);
+      return `${group[0].name}${versions.length ? ` ${versions.join(" / ")}` : ""}`;
+    });
+    add("Technologie", `${products.length} produktów (${withVersion.length} z wersją): ${top.join(", ")}${products.length > top.length ? " …" : ""}`);
   }
   if (f.serverHeader || f.poweredBy) add("Banner HTTP", [f.serverHeader, f.poweredBy].filter(Boolean).join(" · "));
   add("Tytuł strony", f.httpTitle);
