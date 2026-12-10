@@ -229,6 +229,22 @@ async function readResponsePrefix(response: Response, maxBytes = 65_536): Promis
   for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.length; }
   return new TextDecoder().decode(bytes);
 }
+function parseHttpHeaderBlocks(raw: string): Array<{ status: string; headers: Record<string, string[]> }> {
+  const blocks: Array<{ status: string; headers: Record<string, string[]> }> = [];
+  let current: { status: string; headers: Record<string, string[]> } | undefined;
+  for (const line of raw.split(/\r?\n/)) {
+    const status = /^HTTP\/\S+\s+(\d{3})(?:\s+(.*))?$/i.exec(line.trim());
+    if (status) {
+      current = { status: `HTTP ${status[1]}${status[2] ? ` ${status[2]}` : ""}`, headers: {} };
+      blocks.push(current);
+      continue;
+    }
+    if (!current) continue;
+    const header = /^([^:\s]+):\s*(.*)$/.exec(line);
+    if (header) (current.headers[header[1].toLowerCase()] ||= []).push(header[2].trim());
+  }
+  return blocks;
+}
 async function mapLimit<T, R>(items: T[], limit: number, fn: (item: T, index: number) => Promise<R>): Promise<R[]> {
   const results = new Array<R>(items.length);
   let next = 0;
@@ -366,7 +382,16 @@ function parseCpe(raw: string): { vendor: string; product: string; version?: str
   const t = cpeTokens(raw);
   if (!t) return null;
   const pretty = (x: string) => x.replace(/_/g, " ").replace(/\b\w/g, c => c.toUpperCase());
-  return { vendor: t.vendor, product: pretty(t.product), version: t.version };
+  const vendor = t.vendor.toLowerCase(), product = t.product.toLowerCase();
+  const knownProducts: Record<string, string> = {
+    "apache:http_server": "Apache HTTP Server", "microsoft:internet_information_services": "Microsoft IIS",
+    "apache:tomcat": "Apache Tomcat", "nginx:nginx": "nginx", "openresty:openresty": "OpenResty",
+    "php:php": "PHP", "wordpress:wordpress": "WordPress", "drupal:drupal": "Drupal",
+    "djangoproject:django": "Django", "rubyonrails:rails": "Ruby on Rails", "expressjs:express": "Express.js",
+    "vercel:next.js": "Next.js", "caddyserver:caddy": "Caddy", "openbsd:openssh": "OpenSSH",
+    "openssl:openssl": "OpenSSL", "postgresql:postgresql": "PostgreSQL", "mysql:mysql": "MySQL",
+  };
+  return { vendor: t.vendor, product: knownProducts[`${vendor}:${product}`] || pretty(t.product), version: t.version };
 }
 function cpeToMatchString(raw: string): string | null {
   const t = cpeTokens(raw);
@@ -914,7 +939,7 @@ async function probeShodan(ip: string, facts: Facts, out: Card[]) {
     ]});
     if (ports.length) {
       facts.openPorts = uniq([...(facts.openPorts || []), ...ports]).sort((a, b) => a - b);
-      const details: PortSvc[] = ports.map((p: number) => ({ port: p, service: PORT_SERVICES[p] || "nieznana", source: "IP" }));
+      const details: PortSvc[] = ports.map((p: number) => ({ port: p, service: PORT_SERVICES[p] || "nieznana", source: "Shodan InternetDB" }));
       facts.portDetails = [...(facts.portDetails || []), ...details.filter(d => !(facts.portDetails || []).some(x => x.port === d.port))];
     }
     if (vulns.length) {
@@ -929,7 +954,7 @@ async function probeShodan(ip: string, facts: Facts, out: Card[]) {
       facts.cpes = uniq([...(facts.cpes || []), ...cpes]);
       for (const cpe of cpes) {
         const parsed = parseCpe(cpe);
-        if (parsed) addTech(facts, { name: parsed.product, version: parsed.version, category: "Wykryte CPE (Shodan)", source: "InternetDB" });
+        if (parsed) addTech(facts, { name: parsed.product, version: parsed.version, category: "Katalog produktów Shodan (CPE)", source: `InternetDB · CPE: ${cpe}` });
       }
     }
   } catch {}
@@ -2333,6 +2358,8 @@ async function addHttpHeadersIntel(hostname: string | undefined, ip: string, fac
   let used = "", failure = "Nie uzyskano odpowiedzi ze źródła proxy.";
   let finalStatus = "", headers: Record<string, string[]> = {};
   let pageBody = "";
+  let usedHackerTarget = false;
+  let fallbackRedirects: string[] = [];
   for (const candidate of candidates) {
     let response: Response | undefined;
     try {
@@ -2376,12 +2403,37 @@ async function addHttpHeadersIntel(hostname: string | undefined, ip: string, fac
     try { pageBody = await readResponsePrefix(response); } catch { pageBody = ""; }
     break;
   }
+  if (!used || Object.keys(headers).length < 3) {
+    const target = used || candidates[0];
+    const fallbackText = await getText(`https://api.hackertarget.com/httpheaders/?q=${encodeURIComponent(target)}`, 25_000);
+    if (fallbackText && !/^(?:error|api count exceeded|valid key required|too many|quota|invalid)/i.test(fallbackText.trim())) {
+      const blocks = parseHttpHeaderBlocks(fallbackText);
+      const finalBlock = blocks[blocks.length - 1];
+      if (finalBlock && Object.keys(finalBlock.headers).length) {
+        const merged: Record<string, string[]> = { ...finalBlock.headers };
+        for (const [key, vals] of Object.entries(headers)) merged[key] = uniq([...(merged[key] || []), ...vals]);
+        headers = merged;
+        finalStatus ||= finalBlock.status;
+        used ||= target;
+        usedHackerTarget = true;
+        fallbackRedirects = blocks.slice(0, -1).map(block => {
+          const location = block.headers.location?.[0];
+          return `${block.status}${location ? ` → ${location}` : ""}`;
+        });
+      }
+    } else if (fallbackText) {
+      failure = `${failure} Dodatkowe źródło HackerTarget nie zwróciło danych (limit zapytań lub błąd usługi).`;
+    } else {
+      failure = `${failure} Nie udało się też pobrać zapasowego wyniku z HackerTarget.`;
+    }
+  }
   if (!used || !finalStatus) {
     out.push({ title: "🧩 Nagłówki HTTP / aplikacja", rows: [
       { k: "Wynik", v: "Nie udało się pobrać nagłówków odpowiedzi HTTP." },
       { k: "Przyczyna", v: failure },
       { k: "Sprawdzane adresy", v: candidates.join(" · ") },
       { k: "Źródło", v: "cors.dev — publiczne proxy CORS; sprawdzono HTTPS i HTTP" },
+      { k: "Dodatkowe źródło", v: "HackerTarget HTTP Headers — używane awaryjnie przy braku lub skąpej odpowiedzi proxy" },
     ] });
     return;
   }
@@ -2389,7 +2441,7 @@ async function addHttpHeadersIntel(hostname: string | undefined, ip: string, fac
   const first = (key: string) => values(key)[0];
   const cookies = values("set-cookie");
   facts.httpHeaders = headers;
-  facts.headerSource = used;
+  facts.headerSource = usedHackerTarget ? "cors.dev + HackerTarget HTTP Headers" : "cors.dev";
   const allowedMethods = uniq(values("allow").flatMap(value => value.split(/[\s,]+/).map(method => method.trim().toUpperCase()).filter(Boolean)));
   if (allowedMethods.length) facts.httpMethods = uniq([...(facts.httpMethods || []), ...allowedMethods]);
   const contentType = first("content-type") || "";
@@ -2539,7 +2591,10 @@ async function addHttpHeadersIntel(hostname: string | undefined, ip: string, fac
   if (waf) facts.waf = mergeSignal(facts.waf, waf);
   const rows: Row[] = [{ k: "Badany adres", v: used }];
   rows.push({ k: "Status końcowy", v: finalStatus });
-  rows.push({ k: "Pobranie", v: "cors.dev · publiczne proxy CORS · GET z limitem odczytu 64 KB; sprawdzany HTTPS, a następnie HTTP" });
+  rows.push({ k: "Pobranie", v: usedHackerTarget
+    ? "cors.dev + zapasowe HackerTarget HTTP Headers · HackerTarget śledzi przekierowania; publiczny endpoint może mieć limit zapytań"
+    : "cors.dev · publiczne proxy CORS · GET z limitem odczytu 64 KB; sprawdzany HTTPS, a następnie HTTP" });
+  if (fallbackRedirects.length) rows.push({ k: "Przekierowania", v: fallbackRedirects.join("\n") });
   if (contentType) rows.push({ k: "Typ odpowiedzi", v: contentType });
   if (first("content-length")) rows.push({ k: "Rozmiar odpowiedzi", v: `${first("content-length")} B${pageBody.length >= 65_536 ? " · odczytano tylko początek strony" : ""}` });
   if (server) rows.push({ k: "Serwer / banner", v: server });
@@ -2965,12 +3020,13 @@ function techSourceFamilies(source: string): string[] {
     if (s.includes("whatweb")) return "WhatWeb";
     if (s.includes("internetdb")) return "Shodan InternetDB";
     if (s.includes("cookie")) return "Nazwa cookie";
-    if (/^(server|x-|via|banner http)/.test(s)) return "Nagłówki HTTP";
+    if (/^(server|x-|via|alt-svc|banner http)/.test(s)) return "Nagłówki HTTP";
+    if (s.startsWith("html")) return "HTML strony";
     if (s.includes("mx / spf") || s === "txt" || s.includes("dns https")) return "DNS / poczta";
     if (s.includes("well-known")) return "well-known";
     if (s.includes("crt.sh")) return "Certificate Transparency";
     return part;
-  });
+  }).filter(part => !/^wersja z fingerprintu$/i.test(part));
   return uniq(families);
 }
 function addTechnologiesCard(facts: Facts, out: Card[]): void {
@@ -2997,11 +3053,14 @@ function addTechnologiesCard(facts: Facts, out: Card[]): void {
   const namesWithVersion = Array.from(byName.values()).filter(group => group.some(t => t.version)).length;
   const rows: Row[] = [
     { k: "Wynik skanowania", v: `${namesCount} różnych produktów / usług · wersję odczytano dla ${namesWithVersion}` },
-    { k: "Zakres", v: "Sprawdzono publiczne bannery i nagłówki HTTP, fingerprint WhatWeb, nazwy cookies, CPE z InternetDB oraz wybrane rekordy DNS i pliki publiczne." },
+    { k: "Zakres", v: "Sprawdzono publiczne bannery i nagłówki HTTP, fingerprint WhatWeb, nazwy cookies, katalog CPE z Shodan InternetDB oraz wybrane rekordy DNS i pliki publiczne. CPE to standardowy identyfikator produktu; wpis z katalogu nie oznacza, że wersja jest obecnie aktywna." },
     { k: "Jak interpretować", v: "„Wersja odczytana” oznacza, że źródło podało numer wprost. „Sygnał pośredni” wskazuje fingerprint lub nazwę cookie. Serwer może ukrywać albo zmieniać te dane; wykrycie nie potwierdza podatności." },
   ];
   for (const [category, list] of Array.from(byCat.entries()).sort((a, b) => a[0].localeCompare(b[0]))) {
     rows.push({ k: `${category} (${list.length})`, v: uniq(list.map(fmt)).sort().join("\n") });
+  }
+  if (facts.portDetails?.length) {
+    rows.push({ k: "Usługi sugerowane przez porty", v: `${facts.portDetails.slice(0, 20).map(port => `${port.port}/tcp · ${port.service}`).join("\n")}\nTo typowe skojarzenia numerów portów z usługami z danych Shodan; nie potwierdzają produktu ani wersji działającej na porcie.` });
   }
   const conflicting = Array.from(byName.values()).filter(group => uniq(group.map(t => t.version).filter(Boolean) as string[]).length > 1);
   if (conflicting.length) {
@@ -3009,8 +3068,9 @@ function addTechnologiesCard(facts: Facts, out: Card[]): void {
   }
   const evidence = techs.slice(0, 60).map(t => {
     const families = techSourceFamilies(t.source || "");
-    const quality = t.version ? "wersja odczytana" : families.some(s => s === "Nazwa cookie" || s === "DNS / poczta") ? "sygnał pośredni" : "fingerprint";
-    return `${fmt(t)} · ${quality} · ${families.join(", ") || "źródło nieopisane"}`;
+    const quality = t.version ? "wersja odczytana" : families.includes("Nazwa cookie") ? "wskazówka z cookie" : families.includes("DNS / poczta") ? "wskazówka z DNS" : families.includes("HTML strony") ? "sygnał z HTML" : families.includes("Shodan InternetDB") ? "katalogowy fingerprint CPE" : "fingerprint";
+    const proof = (t.source || "").split(" · ").map(source => source.trim().slice(0, 120)).filter(Boolean).join(" | ");
+    return `${fmt(t)} · ${quality} · ${families.join(", ") || "źródło nieopisane"}${proof ? ` · dowód: ${proof}` : ""}`;
   });
   rows.push({ k: "Dowody dla wykryć", v: evidence.join("\n") + (techs.length > evidence.length ? `\n… oraz ${techs.length - evidence.length} dalszych wpisów` : "") });
   out.push({ title: "🧩 Aplikacje / technologie i wersje", rows });
