@@ -2236,19 +2236,49 @@ async function addRobotsSecurityTxt(hostname: string, facts: Facts, out: Card[])
   if (rows.length) out.push({ title: "🤖 robots.txt / security.txt", rows });
 }
 async function addHttpHeadersIntel(hostname: string | undefined, ip: string, facts: Facts, out: Card[]): Promise<void> {
-  const candidates = hostname
-    ? [`https://${hostname}`, `http://${hostname}`, `https://${ip}`, `http://${ip}`]
-    : [`https://${ip}`, `http://${ip}`];
-  let raw: string | null = null, used = "";
+  // HackerTarget follows redirects itself. Probe the named host first and avoid
+  // probing its IP as a fallback: that can return a different virtual host and
+  // quickly exhaust the API's small daily query allowance.
+  const authority = hostname || (ip.includes(":") ? `[${ip}]` : ip);
+  const candidates = [`https://${authority}`, `http://${authority}`];
+  let raw: string | null = null, used = "", failure = "Brak odpowiedzi ze źródła HTTP Headers.";
   let blocks: ReturnType<typeof parseHttpHeaderBlocks> = [];
   for (const candidate of candidates) {
-    const response = await getText(`https://api.hackertarget.com/httpheaders/?q=${encodeURIComponent(candidate)}`, 9000);
-    if (!response || /^\s*(?:error|api count exceeded|invalid|too many)/i.test(response)) continue;
-    const parsed = parseHttpHeaderBlocks(response);
-    if (parsed.length) { raw = response; blocks = parsed; used = candidate; break; }
+    let response: Response;
+    try {
+      response = await fetchWithTimeout(`https://api.hackertarget.com/httpheaders/?q=${encodeURIComponent(candidate)}`, 9000);
+    } catch (error) {
+      const err = error as Error;
+      failure = err.name === "AbortError"
+        ? `Przekroczono limit czasu podczas pobierania nagłówków dla ${candidate}.`
+        : "Przeglądarka nie mogła połączyć się ze źródłem (błąd sieci lub CORS).";
+      // Both scheme attempts use the same API host, so a CORS/network failure
+      // would make another request fail for the same reason.
+      if (err.name !== "AbortError") break;
+      continue;
+    }
+    const body = await response.text().catch(() => "");
+    const apiError = /(?:api count exceeded|daily (?:query )?limit|quota|too many requests|valid key required|invalid (?:domain|host|input)|^error\b)/i.test(body.trim());
+    if (!response.ok || apiError) {
+      failure = response.status === 429 || /api count exceeded|daily (?:query )?limit|quota|too many requests/i.test(body)
+        ? "Dzienny limit zapytań źródła HTTP Headers został wyczerpany. Spróbuj ponownie później."
+        : `Źródło HTTP Headers zwróciło błąd${response.status ? ` HTTP ${response.status}` : ""}${body.trim() ? `: ${body.trim().slice(0, 180)}` : "."}`;
+      if (response.status === 429 || apiError) break;
+      continue;
+    }
+    const parsed = parseHttpHeaderBlocks(body);
+    if (parsed.length) { raw = body; blocks = parsed; used = candidate; break; }
+    failure = body.trim()
+      ? `Źródło odpowiedziało, ale nie zwróciło rozpoznawalnych nagłówków: ${body.trim().slice(0, 180)}`
+      : `Źródło zwróciło pustą odpowiedź dla ${candidate}.`;
   }
   if (!raw || !blocks.length) {
-    out.push({ title: "🧩 Nagłówki HTTP / aplikacja", rows: [{ k: "Wynik", v: "Nie udało się pobrać odpowiedzi HTTP. Usługa źródłowa mogła odrzucić zapytanie, host może blokować pomiar albo nie odpowiadać przez HTTP(S)." }] });
+    out.push({ title: "🧩 Nagłówki HTTP / aplikacja", rows: [
+      { k: "Wynik", v: "Nie udało się pobrać nagłówków odpowiedzi HTTP." },
+      { k: "Przyczyna", v: failure },
+      { k: "Sprawdzane adresy", v: candidates.join(" · ") },
+      { k: "Źródło", v: "HackerTarget HTTP Headers API (publiczny limit zapytań)" },
+    ] });
     return;
   }
   // Analyze only the final response. Redirect/interim headers belong to other response hops.
@@ -2361,7 +2391,6 @@ async function addHttpHeadersIntel(hostname: string | undefined, ip: string, fac
   if (edge) facts.edgeProvider = mergeSignal(facts.edgeProvider, edge);
   if (waf) facts.waf = mergeSignal(facts.waf, waf);
   const rows: Row[] = [{ k: "Badany adres", v: used }];
-  if (hostname && used.includes(`://${ip}`)) rows.push({ k: "Uwaga", v: "Odczyt po IP może trafić na domyślną witrynę serwera i nie odzwierciedlać konfiguracji podanej domeny." });
   rows.push({ k: "Status końcowy", v: final.status });
   if (blocks.length > 1) rows.push({ k: "Przebieg odpowiedzi", v: blocks.map(block => block.status).join(" → ") });
   if (server) rows.push({ k: "Serwer / banner", v: server });
