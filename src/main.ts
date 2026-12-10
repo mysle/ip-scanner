@@ -1631,6 +1631,7 @@ async function addDomainIntel(hostname: string, facts: Facts, out: Card[]): Prom
   const dnssecInfo = answers.find(r => r)?.AD === true ? "AD: resolver potwierdził podpis DNSSEC" : "AD: resolver nie potwierdził podpisu DNSSEC";
   const meta = answers.find(r => r);
   const rcode = meta ? (statusNames[Number(meta.Status)] || `DNS status ${meta.Status}`) : "brak odpowiedzi";
+  const resolvers = uniq(answers.map(r => r?._resolver).filter(Boolean));
   const dnsTargets: string[] = [];
   for (let i = 0; i < types.length; i++) {
     const type = types[i];
@@ -1667,12 +1668,13 @@ async function addDomainIntel(hostname: string, facts: Facts, out: Card[]): Prom
           detail = `${role} · ${alg[p[2]] || `algorytm ${p[2]}`} · klucz publiczny ${p[3].length} znaków base64`;
         }
       } else if (type === "TXT") detail = data.replace(/^"|"$/g, "").replace(/"\s+"/g, "");
-      return { data, detail: `${detail}${ttl(a)}` };
+      const owner = String(a.name || "").replace(/\.$/, "");
+      const ownerInfo = owner && owner.toLowerCase() !== hostname.toLowerCase() ? ` · właściciel: ${owner}` : "";
+      return { detail: `${detail}${ownerInfo}${ttl(a)}` };
     });
-    if (vals.length) vals.forEach((value: { data: string; detail: string }, index: number) => dnsRows.push({
+    if (vals.length) vals.forEach((value: { detail: string }, index: number) => dnsRows.push({
       k: `${type}${vals.length > 1 ? ` · ${index + 1}/${vals.length}` : ""}`,
       v: value.detail,
-      copyText: value.data.replace(/^"|"$/g, "").replace(/"\s+"/g, ""),
     }));
     else if (!response) unavailable.push(type);
     else if (response.Status === 0) noData.push(type);
@@ -1685,11 +1687,11 @@ async function addDomainIntel(hostname: string, facts: Facts, out: Card[]): Prom
   }
   if (noData.length) dnsRows.push({ k: "Brak rekordu", v: `${noData.join(", ")} · odpowiedź NOERROR (brak danych tego typu)` });
   if (unavailable.length) dnsRows.push({ k: "Brak odpowiedzi", v: `${unavailable.join(", ")} · resolver nie zwrócił odpowiedzi` });
-  const rrtypes: string[] = [];
-  if (meta?.RD) rrtypes.push("RD recursion desired");
-  if (meta?.RA) rrtypes.push("RA recursion available");
+  const resolverFlags: string[] = [];
+  if (meta?.RA) resolverFlags.push("resolver obsługuje rekurencję");
+  if (meta?.AD) resolverFlags.push("odpowiedź DNSSEC zweryfikowana (AD)");
   if (dnsRows.length) {
-    dnsRows.unshift({ k: "Odpowiedź resolvera", v: `${rcode} · ${meta?._resolver || "resolver publiczny"} · ${dnssecInfo}${rrtypes.length ? ` · ${rrtypes.join(" · ")}` : ""}` });
+    dnsRows.unshift({ k: "Odpowiedź resolvera", v: `${rcode} · ${resolvers.join(" + ") || "brak resolvera"}${resolverFlags.length ? ` · ${resolverFlags.join(" · ")}` : ` · ${dnssecInfo}`}` });
     dnsRows.unshift({ k: "Badana nazwa", v: hostname });
     out.push({ title: "🌐 DNS — rekordy domeny", rows: dnsRows });
   }
@@ -1700,7 +1702,7 @@ async function addDomainIntel(hostname: string, facts: Facts, out: Card[]): Prom
       const ips = uniq([...(a?.Answer || []).filter((r: any) => Number(r.type) === 1).map((r: any) => String(r.data)), ...(aaaa?.Answer || []).filter((r: any) => Number(r.type) === 28).map((r: any) => String(r.data))]);
       return { host, ips };
     });
-    const hostRows = resolved.filter(r => r.ips.length).map(r => ({ k: r.host, v: r.ips.join(" · "), copyText: r.ips.join("\n") }));
+    const hostRows = resolved.filter(r => r.ips.length).map(r => ({ k: r.host, v: r.ips.join(" · ") }));
     if (hostRows.length) out.push({ title: "🧭 DNS — adresy hostów MX / NS / CNAME", rows: hostRows });
   }
   const ct = await getJson(`https://crt.sh/?q=${encodeURIComponent("%." + hostname)}&output=json`);
