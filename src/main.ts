@@ -4,7 +4,10 @@ type SubdomainHit = { name: string; ips: string[]; cname?: string; service?: str
 type CveMeta = {
   id: string; cvss?: number; severity?: string; epss?: number; percentile?: number;
   title?: string; description?: string; cwe?: string; published?: string; refs?: string[];
+  kev?: boolean;
 };
+type Tech = { name: string; version?: string; category?: string; source: string };
+type PortSvc = { port: number; service: string; product?: string; version?: string; source?: string };
 type Facts = {
   ip?: string; hostname?: string; ptr?: string;
   country?: string; countryCode?: string; city?: string; region?: string;
@@ -24,27 +27,40 @@ type Facts = {
   certCount?: number; certIssuers?: string[]; certExpired?: number; certWildcard?: number;
   domainAgeDays?: number; domainExpiryDays?: number; dnsProvider?: string;
   takeoverCandidates?: string[]; commonSubdomains?: SubdomainHit[];
-  entryPoints?: string[]; riskyServices?: string[]; webUrls?: string[];
+  entryPoints?: string[]; riskyServices?: string[]; webUrls?: string[]; externalHosts?: string[];
   robotsDisallow?: string[]; sitemaps?: string[]; securityTxt?: string[];
   bgpOrigins?: string[]; bgpMoas?: boolean; cpes?: string[];
-  abuseipdbScore?: number; abuseipdbReports?: number;
   rdapHandle?: string; rdapName?: string; rdapType?: string;
   ipRangeStart?: string; ipRangeEnd?: string;
   timezone?: string; continent?: string;
-  urlhausUrls?: string[]; threatfoxIocs?: { ioc: string; malware: string }[];
   waybackUrls?: string[];
   org?: string; usageType?: string;
+  technologies?: Tech[]; portDetails?: PortSvc[];
+  httpHeaders?: Record<string, string[]>;
+  serverHeader?: string; poweredBy?: string; headerSource?: string;
+  httpTitle?: string; httpFinalUrl?: string; httpMethods?: string[];
+  securityHeadersFound?: string[]; securityHeadersMissing?: string[]; securityScore?: number;
+  cookieIssues?: string[];
+  waf?: string;
+  srvRecords?: Array<{ service: string; target: string; port: number; priority: number; weight: number }>;
+  httpsRecords?: string[]; tlsaRecords?: string[];
+  wellKnown?: Array<{ path: string; status: string; detail?: string }>;
+  zoneTransfer?: string[];
+  emailProviders?: string[]; saasServices?: string[];
+  tlsLatest?: { issuer?: string; commonName?: string; notBefore?: string; notAfter?: string; names?: string[] };
+  cpeCves?: Record<string, string[]>; cpeCveCount?: number;
+  kevCves?: string[];
   _countryVotes?: Record<string, number>;
   _asnVotes?: Record<string, number>;
   _cityVotes?: Record<string, number>;
   _geoSources?: number;
 };
 const CONFIG = {
-  OTX_KEY: "",
-  ABUSEIPDB_KEY: "",
   TIMEOUT_MS: 12000,
-  CVE_LIMIT: 12,
-  CVE_DETAIL_LIMIT: 4,
+  CVE_LIMIT: 15,
+  CVE_DETAIL_LIMIT: 2,
+  CPE_CVE_LIMIT: 2,
+  NVD_DELAY_MS: 6500,
 };
 const $ = <T extends HTMLElement>(sel: string) => document.querySelector(sel) as T;
 function isIP(s: string): boolean {
@@ -183,12 +199,9 @@ async function getJson(url: string, init?: RequestInit): Promise<any | null> {
     try { return JSON.parse(txt); } catch { return null; }
   } catch { return null; }
 }
-async function getJsonWithHeaders(url: string, headers: Record<string, string>): Promise<any | null> {
-  return getJson(url, { headers });
-}
-async function getText(url: string): Promise<string | null> {
+async function getText(url: string, timeoutMs = CONFIG.TIMEOUT_MS): Promise<string | null> {
   try {
-    const res = await fetchWithTimeout(url);
+    const res = await fetchWithTimeout(url, timeoutMs);
     if (!res.ok) return null;
     return await res.text();
   } catch { return null; }
@@ -290,6 +303,141 @@ function addRisk(f: Facts, ...flags: (string | undefined)[]) {
 function setIfEmpty<K extends keyof Facts>(f: Facts, key: K, val: Facts[K]) {
   if (f[key] == null || f[key] === "") f[key] = val;
 }
+function sleep(ms: number): Promise<void> { return new Promise(r => setTimeout(r, ms)); }
+function cleanVersion(v?: string): string | undefined {
+  if (!v) return undefined;
+  const s = String(v).trim().replace(/^v/i, "");
+  if (!s || /^(unknown|none|n\/a|undefined|null|x|\*)$/i.test(s)) return undefined;
+  return s.slice(0, 40);
+}
+function cpeTokens(raw: string): { vendor: string; product: string; version?: string } | null {
+  const s = String(raw || "").trim();
+  let vendor = "", product = "", version = "";
+  if (s.startsWith("cpe:2.3:")) {
+    const a = s.split(":");
+    vendor = a[3] || ""; product = a[4] || ""; version = a[5] || "";
+  } else if (s.startsWith("cpe:/")) {
+    const a = s.slice(5).split(":");
+    vendor = a[1] || ""; product = a[2] || ""; version = a[3] || "";
+  } else return null;
+  if (!product) return null;
+  return { vendor, product, version: cleanVersion(version) };
+}
+function parseCpe(raw: string): { vendor: string; product: string; version?: string } | null {
+  const t = cpeTokens(raw);
+  if (!t) return null;
+  const pretty = (x: string) => x.replace(/_/g, " ").replace(/\b\w/g, c => c.toUpperCase());
+  return { vendor: t.vendor, product: pretty(t.product), version: t.version };
+}
+function cpeToMatchString(raw: string): string | null {
+  const t = cpeTokens(raw);
+  if (!t) return null;
+  return `cpe:2.3:a:${t.vendor}:${t.product}${t.version ? `:${t.version}` : ""}`;
+}
+function matchProductVersion(text: string): Array<{ name: string; version?: string }> {
+  const out: Array<{ name: string; version?: string }> = [];
+  const re = /\b([A-Za-z][A-Za-z0-9.+\-_]{1,30})\/(\d+(?:\.\d+){0,3}[A-Za-z0-9.\-_]*)/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(text))) out.push({ name: m[1], version: cleanVersion(m[2]) });
+  return out;
+}
+function addTech(f: Facts, tech: Tech) {
+  if (!tech?.name) return;
+  const name = tech.name.trim();
+  if (!name || name.length > 60) return;
+  const norm = (s: string) => s.toLowerCase().replace(/\s+/g, " ").trim();
+  const list = f.technologies || (f.technologies = []);
+  const existing = list.find(t => norm(t.name) === norm(name) || (t.name === name && !t.version && !tech.version));
+  if (existing) {
+    if (!existing.version && tech.version) existing.version = tech.version;
+    if (!existing.category && tech.category) existing.category = tech.category;
+    return;
+  }
+  list.push({ name, version: cleanVersion(tech.version), category: tech.category, source: tech.source });
+}
+function providersFromText(text: string, map: Array<[RegExp, string]>): string[] {
+  const t = String(text || "").toLowerCase();
+  return uniq(map.filter(([re]) => re.test(t)).map(([, name]) => name));
+}
+const EMAIL_PROVIDERS: Array<[RegExp, string]> = [
+  [/google\.com|googlemail|_spf\.google|aspmx\.l\.google/, "Google Workspace / Gmail"],
+  [/outlook\.com|office365|protection\.outlook|microsoft/, "Microsoft 365 / Exchange Online"],
+  [/zoho/, "Zoho Mail"], [/protonmail|proton\.ch/, "Proton Mail"],
+  [/yandex/, "Yandex Mail"], [/mail\.ru/, "Mail.ru"],
+  [/qq\.com|tencent/, "Tencent / QQ Mail"], [/163\.com|126\.com|netease/, "NetEase Mail"],
+  [/sendgrid|sendgrid\.net/, "SendGrid"], [/mailgun/, "Mailgun"],
+  [/amazonses|amazonaws.*email|ses\.amazonaws/, "Amazon SES"],
+  [/postmark|mtasv\.net/, "Postmark"], [/sparkpost|sparkpostmail/, "SparkPost"],
+  [/mandrill|mcsv\.net/, "Mailchimp / Mandrill"], [/mailjet/, "Mailjet"],
+  [/brevo|sendinblue/, "Brevo (Sendinblue)"], [/elasticemail/, "Elastic Email"],
+  [/mailchannels/, "MailChannels"], [/proofpoint|pphosted/, "Proofpoint"],
+  [/mimecast/, "Mimecast"], [/barracuda/, "Barracuda"], [/fortimail|fortinet/, "Fortinet FortiMail"],
+  [/sophos/, "Sophos Email"], [/cloudflare/, "Cloudflare Email"],
+  [/hostinger/, "Hostinger"], [/ovh/, "OVH"], [/ionos|1and1|1&1/, "IONOS"],
+  [/seohost|home\.pl|wp\.pl|poczta\./, "Polski hosting e-mail"],
+];
+const SaaS_VERIFY: Array<[RegExp, string]> = [
+  [/google-site-verification/i, "Google Search Console"],
+  [/^MS=ms/i, "Microsoft 365"],
+  [/atlassian-domain-verification/i, "Atlassian"],
+  [/facebook-domain-verification/i, "Meta / Facebook"],
+  [/shopify-verification/i, "Shopify"],
+  [/stripe-verification/i, "Stripe"],
+  [/docusign/i, "DocuSign"],
+  [/zoom-verification/i, "Zoom"],
+  [/adobe-idp-site-verification/i, "Adobe"],
+  [/salesforce|salesforce-verification/i, "Salesforce"],
+  [/slack-domain-verification/i, "Slack"],
+  [/dropbox-domain-verification/i, "Dropbox"],
+  [/apple-domain-verification/i, "Apple"],
+  [/amazonses|amazon-verification/i, "Amazon SES"],
+  [/sendgrid/i, "SendGrid"],
+  [/mailgun/i, "Mailgun"],
+  [/hubspot|hs-domain/i, "HubSpot"],
+  [/onepage|weebly/i, "Weebly"],
+  [/wix|parastorage/i, "Wix"],
+  [/squarespace/i, "Squarespace"],
+  [/cloudflare-verify/i, "Cloudflare"],
+  [/vercel/i, "Vercel"],
+  [/netlify/i, "Netlify"],
+];
+const HEADER_TECH: Array<[string, RegExp, string, string?]> = [
+  ["server", /nginx(?:\/([\d.]+))?/i, "nginx", "Serwer WWW"],
+  ["server", /apache(?:\/([\d.]+))?/i, "Apache HTTP Server", "Serwer WWW"],
+  ["server", /microsoft-iis(?:\/([\d.]+))?/i, "Microsoft IIS", "Serwer WWW"],
+  ["server", /litespeed/i, "LiteSpeed", "Serwer WWW"],
+  ["server", /openresty(?:\/([\d.]+))?/i, "OpenResty", "Serwer WWW"],
+  ["server", /cloudflare/i, "Cloudflare", "CDN / WAF"],
+  ["server", /gunicorn(?:\/([\d.]+))?/i, "Gunicorn", "Aplikacja / WSGI"],
+  ["server", /caddy/i, "Caddy", "Serwer WWW"],
+  ["server", /envoy/i, "Envoy", "Proxy / service mesh"],
+  ["server", /jetty/i, "Jetty", "Aplikacja / Java"],
+  ["x-powered-by", /php\/([\d.]+)/i, "PHP", "Język / runtime"],
+  ["x-powered-by", /express/i, "Express.js", "Framework Node.js"],
+  ["x-powered-by", /asp\.net/i, "ASP.NET", "Framework .NET"],
+  ["x-powered-by", /servlet/i, "Java Servlet", "Aplikacja / Java"],
+  ["x-powered-by", /next\.js/i, "Next.js", "Framework JS"],
+  ["x-powered-by", /nuxt/i, "Nuxt", "Framework JS"],
+  ["x-generator", /drupal(?:\s*([\d.]+))?/i, "Drupal", "CMS"],
+  ["x-generator", /wordpress(?:\s*([\d.]+))?/i, "WordPress", "CMS"],
+  ["x-drupal-cache", /.*/, "Drupal", "CMS"],
+  ["x-aspnet-version", /([\d.]+)/, "ASP.NET", "Framework .NET"],
+  ["x-aspnetmvc-version", /([\d.]+)/, "ASP.NET MVC", "Framework .NET"],
+  ["x-runtime", /.*/, "Ruby on Rails", "Framework Ruby"],
+  ["x-vercel-id", /.*/, "Vercel", "Hosting / CDN"],
+  ["x-nextjs-cache", /.*/, "Next.js", "Framework JS"],
+  ["x-shopify-stage", /.*/, "Shopify", "Platforma e-commerce"],
+  ["x-github-request-id", /.*/, "GitHub", "Hosting / platforma"],
+];
+async function getOwnIp(): Promise<string> {
+  const a = await getJson("https://api.ipify.org?format=json");
+  if (a?.ip) return String(a.ip);
+  const b = await getJson("https://ipwho.is/");
+  if (b?.ip) return String(b.ip);
+  const c = await getJson("https://ipapi.co/json/");
+  if (c?.ip) return String(c.ip);
+  return "";
+}
 async function resolveDomain(domain: string): Promise<string> {
   const a = await doh(domain, "A");
   const recA = a?.Answer?.find((x: any) => Number(x.type) === 1);
@@ -338,6 +486,26 @@ function detectCloudProvider(f: Facts): string | undefined {
   const t = `${f.asnName || ""} ${f.peeringName || ""} ${f.org || ""} ${f.isp || ""}`.toLowerCase();
   for (const [r, n] of CLOUD_PROVIDERS) if (r.test(t)) return n;
 }
+const WAF_FINGERPRINTS: Array<[RegExp, string]> = [
+  [/cloudflare|cf-ray|__cfduid|cf_clearance/i, "Cloudflare"],
+  [/akamai|ak_bmsc|bm_sz|akamaiedge|edgekey/i, "Akamai"],
+  [/sucuri|x-sucuri/i, "Sucuri"],
+  [/imperva|incapsula|incap_ses|visid_incap|x-iinfo/i, "Imperva / Incapsula"],
+  [/f5|big-ip|bigip|tscookie/i, "F5 BIG-IP"],
+  [/barracuda|barra/i, "Barracuda WAF"],
+  [/fortiweb|fortinet|fortigate/i, "Fortinet FortiWeb"],
+  [/aws.?waf|x-amzn-waf|awselb/i, "AWS WAF / ELB"],
+  [/azure.?front.?door|azurefd|x-azure-ref/i, "Azure Front Door"],
+  [/vercel|x-vercel/i, "Vercel"],
+  [/fastly|x-fastly|x-served-by/i, "Fastly"],
+  [/netlify|x-nf/i, "Netlify"],
+  [/mod_security|modsecurity/i, "ModSecurity"],
+  [/wordfence/i, "Wordfence"],
+];
+function detectWafFromText(text: string): string | undefined {
+  const t = String(text || "").toLowerCase();
+  for (const [re, name] of WAF_FINGERPRINTS) if (re.test(t)) return name;
+}
 function detectNetworkType(f: Facts): string {
   const t = `${f.asnName || ""} ${f.peeringName || ""} ${f.org || ""} ${f.usageType || ""}`.toLowerCase();
   if (/university|college|school|academic|education|research|institute|uni-|\.edu\b/.test(t)) return "Edukacja / badania";
@@ -373,19 +541,27 @@ const PORT_SERVICES: Record<number, string> = {
   20: "FTP-data", 21: "FTP", 22: "SSH", 23: "Telnet", 25: "SMTP", 53: "DNS",
   67: "DHCP", 69: "TFTP", 80: "HTTP", 110: "POP3", 111: "rpcbind", 123: "NTP",
   135: "MS RPC", 137: "NetBIOS", 139: "NetBIOS", 143: "IMAP", 161: "SNMP",
-  389: "LDAP", 443: "HTTPS", 445: "SMB", 465: "SMTPS", 512: "rexec", 513: "rlogin",
-  514: "rsh/syslog", 587: "SMTP-sub", 636: "LDAPS", 873: "rsync", 993: "IMAPS",
-  995: "POP3S", 1080: "SOCKS", 1433: "MSSQL", 1521: "Oracle", 2049: "NFS",
-  2375: "Docker", 2376: "Docker TLS", 3000: "HTTP-alt", 3306: "MySQL", 3389: "RDP",
-  5432: "PostgreSQL", 5601: "Kibana", 5900: "VNC", 5984: "CouchDB", 6379: "Redis",
-  8000: "HTTP-alt", 8080: "HTTP-alt", 8443: "HTTPS-alt", 8888: "HTTP-alt",
-  9000: "HTTP-alt", 9200: "Elasticsearch", 9300: "Elasticsearch", 9443: "HTTPS-alt",
-  11211: "Memcached", 27017: "MongoDB",
+  389: "LDAP", 443: "HTTPS", 445: "SMB", 465: "SMTPS", 500: "IKE/IPsec", 512: "rexec",
+  513: "rlogin", 514: "rsh/syslog", 587: "SMTP-sub", 636: "LDAPS", 873: "rsync",
+  993: "IMAPS", 995: "POP3S", 1080: "SOCKS", 1194: "OpenVPN", 1433: "MSSQL",
+  1521: "Oracle", 1701: "L2TP", 1723: "PPTP", 1883: "MQTT", 2049: "NFS",
+  2181: "ZooKeeper", 2375: "Docker", 2376: "Docker TLS", 3000: "Grafana/HTTP-alt",
+  3128: "Squid proxy", 3306: "MySQL", 3389: "RDP", 4500: "IPsec NAT-T",
+  5000: "HTTP-alt", 5060: "SIP", 5061: "SIP TLS", 5432: "PostgreSQL",
+  5601: "Kibana", 5672: "RabbitMQ", 5900: "VNC", 5984: "CouchDB", 6379: "Redis",
+  6443: "Kubernetes API", 8000: "HTTP-alt", 8080: "HTTP-alt", 8081: "HTTP-alt",
+  8086: "InfluxDB", 8088: "HTTP-alt", 8090: "HTTP-alt", 8200: "HashiCorp Vault",
+  8443: "HTTPS-alt", 8500: "Consul", 8501: "HTTP-alt", 8600: "Consul DNS",
+  8883: "MQTT TLS", 8888: "HTTP-alt", 9000: "HTTP-alt", 9090: "Prometheus",
+  9092: "Kafka", 9093: "Alertmanager", 9200: "Elasticsearch", 9300: "Elasticsearch",
+  9418: "Git", 9443: "HTTPS-alt", 10000: "Webmin", 10250: "Kubelet",
+  11211: "Memcached", 15672: "RabbitMQ mgmt", 27017: "MongoDB", 61616: "ActiveMQ",
 };
 async function jinaText(url: string): Promise<string | null> {
   const raw = await getText(`https://r.jina.ai/${url}`);
   if (!raw) return null;
   if (/Warning: Target URL returned error/i.test(raw)) return null;
+  if (/AbuseAlleviationError|Anonymous access to domain|"code"\s*:\s*(?:4\d\d|5\d\d)/i.test(raw.slice(0, 600))) return null;
   const marker = raw.indexOf("Markdown Content:");
   const body = marker >= 0 ? raw.slice(marker + "Markdown Content:".length).trim() : raw.trim();
   return body || null;
@@ -431,12 +607,11 @@ function ingestGeo(f: Facts, g: {
   setIfEmpty(f, "isp", asStr(g.isp));
 }
 const CATEGORY_ORDER: Array<[RegExp, number]> = [
-  [/URLhaus|ThreatFox|AlienVault|AbuseIPDB|Shodan|Tor|DNSBL|StopForumSpam|IPQuery|ipapi\.is|ipqualityscore|ryzyko/i, 1],
-  [/CVE|Porty/i, 2],
+  [/AlienVault|Shodan|Tor|DNSBL|StopForumSpam|IPQuery|ipapi\.is|ryzyko|Aplikacje|technologie|Nagłówki HTTP|WhatWeb|punkty wejścia|CVE|CPE|Porty/i, 1],
   [/BGPView|RIPEstat|Team Cymru|PeeringDB|ip\.guide|RIPE|BGP/i, 3],
   [/RDAP|WHOIS/i, 4],
-  [/Wayback|E-mail|Certyfikaty|robots|Subdomeny|Domena|DNS|security\.txt/i, 5],
-  [/geolokalizacja|ipinfo|ipwho|ip-api|ipdata|ipgeolocation|ipapi\.co|ip2location|freegeoip|seeip|db-ip|freeipapi|ipwhois|iplocate|ip2c|Mapa|myip|Źródła geo/i, 6],
+  [/Wayback|E-mail|Infrastruktura e-mail|Certyfikaty|TLS|robots|Subdomeny|Domena|DNS|SRV|Well-known|AXFR|End-of-Life|EOL|security\.txt/i, 5],
+  [/geolokalizacja|ipinfo|ipwho|ipapi\.co|ipapi\.is|seeip|freeipapi|ipwhois|iplocate|ip2c|Mapa|myip|Źródła geo/i, 6],
 ];
 function categorize(cards: Card[]): Card[] {
   return cards.slice().sort((a, b) => {
@@ -508,36 +683,6 @@ async function probeGeo(ip: string, facts: Facts, out: Card[]) {
       if (d.hostname) setIfEmpty(facts, "ptr", asStr(d.hostname));
     })(),
     (async () => {
-      const d = await getJson(`https://api.ip2location.io/?ip=${enc}&key=demo`);
-      if (!d || d.error) return;
-      ingestGeo(facts, {
-        city: d.city_name, region: d.region_name, countryCode: d.country_code, countryName: d.country_name,
-        lat: d.latitude, lon: d.longitude, timezone: d.time_zone, postal: d.zip_code,
-        asn: d.asn, org: d.as,
-      });
-      sourceRows.push({ title: "ip2location.io", rows: [
-        { k: "IP", v: dash(d.ip) },
-        { k: "Kraj", v: countryLabel(d.country_code, d.country_name) || "—" },
-        { k: "Region", v: dash(d.region_name) }, { k: "Miasto", v: dash(d.city_name) },
-        { k: "Lat/Lon", v: `${dash(d.latitude)}, ${dash(d.longitude)}` },
-        { k: "ASN", v: dash(d.asn) }, { k: "Org", v: dash(d.as) },
-      ]});
-    })(),
-    (async () => {
-      const d = await getJson(`https://freegeoip.app/json/${enc}`);
-      if (!d) return;
-      ingestGeo(facts, {
-        city: d.city, region: d.region_name, countryCode: d.country_code, countryName: d.country_name,
-        lat: d.latitude, lon: d.longitude, timezone: d.time_zone, postal: d.zip_code,
-      });
-      sourceRows.push({ title: "freegeoip.app", rows: [
-        { k: "IP", v: dash(d.ip) },
-        { k: "Kraj", v: countryLabel(d.country_code, d.country_name) || "—" },
-        { k: "Region", v: dash(d.region_name) }, { k: "Miasto", v: dash(d.city) },
-        { k: "Lat/Lon", v: `${dash(d.latitude)}, ${dash(d.longitude)}` },
-      ]});
-    })(),
-    (async () => {
       const d = await getJson(`https://api.seeip.org/geoip/${enc}`);
       if (!d) return;
       ingestGeo(facts, {
@@ -549,20 +694,6 @@ async function probeGeo(ip: string, facts: Facts, out: Card[]) {
         { k: "Kraj", v: countryLabel(d.country_code, d.country) || "—" },
         { k: "Region", v: dash(d.region) }, { k: "Miasto", v: dash(d.city) },
         { k: "Lat/Lon", v: `${dash(d.latitude)}, ${dash(d.longitude)}` },
-      ]});
-    })(),
-    (async () => {
-      const d = await getJson(`https://api.db-ip.com/v2/free/${enc}`);
-      if (!d) return;
-      ingestGeo(facts, {
-        city: d.city, region: d.stateProv, countryCode: d.countryCode, countryName: d.countryName,
-        continent: d.continentName, postal: d.zipCode,
-      });
-      sourceRows.push({ title: "db-ip.com", rows: [
-        { k: "IP", v: dash(d.ipAddress) },
-        { k: "Kraj", v: countryLabel(d.countryCode, d.countryName) || "—" },
-        { k: "Region", v: dash(d.stateProv) }, { k: "Miasto", v: dash(d.city) },
-        { k: "Kontynent", v: dash(d.continentName) },
       ]});
     })(),
     (async () => {
@@ -580,19 +711,6 @@ async function probeGeo(ip: string, facts: Facts, out: Card[]) {
       ]});
     })(),
     (async () => {
-      const d = await getJson(`https://ip-api.io/json/${enc}`);
-      if (!d) return;
-      ingestGeo(facts, {
-        city: d.city, region: d.region, countryCode: d.country_code, countryName: d.country_name,
-        lat: d.latitude, lon: d.longitude, asn: d.asn, org: d.org,
-      });
-      sourceRows.push({ title: "ip-api.io", rows: [
-        { k: "IP", v: dash(d.ip) },
-        { k: "Kraj", v: countryLabel(d.country_code, d.country_name) || "—" },
-        { k: "Miasto", v: dash(d.city) }, { k: "ASN", v: dash(d.asn) }, { k: "Org", v: dash(d.org) },
-      ]});
-    })(),
-    (async () => {
       const d = await getJson(`https://freeipapi.com/api/json/${enc}`);
       if (!d) return;
       ingestGeo(facts, {
@@ -604,27 +722,6 @@ async function probeGeo(ip: string, facts: Facts, out: Card[]) {
         { k: "Kraj", v: countryLabel(d.countryCode, d.countryName) || "—" },
         { k: "Miasto", v: dash(d.cityName) }, { k: "ASN", v: dash(d.asn) },
         { k: "Org", v: dash(d.asnOrganization) },
-      ]});
-    })(),
-    (async () => {
-      const d = await getJson(`https://ip-api.com/json/${enc}?fields=status,message,country,countryCode,region,regionName,city,zip,lat,lon,timezone,isp,org,as,asname,reverse,mobile,proxy,hosting,query`);
-      if (!d || d.status !== "success") return;
-      ingestGeo(facts, {
-        city: d.city, region: d.regionName, countryCode: d.countryCode, countryName: d.country,
-        lat: d.lat, lon: d.lon, timezone: d.timezone, postal: d.zip,
-        asn: d.as, org: d.asname || d.org, isp: d.isp,
-      });
-      if (d.reverse) setIfEmpty(facts, "ptr", asStr(d.reverse));
-      if (d.proxy) addRisk(facts, "Proxy");
-      if (d.hosting) addRisk(facts, "Hosting");
-      if (d.mobile) addRisk(facts, "Mobile");
-      sourceRows.push({ title: "ip-api.com", rows: [
-        { k: "IP", v: dash(d.query) },
-        { k: "Kraj", v: countryLabel(d.countryCode, d.country) || "—" },
-        { k: "Miasto", v: dash(d.city) }, { k: "ISP", v: dash(d.isp) },
-        { k: "Org", v: dash(d.org) }, { k: "ASN", v: dash(d.as) },
-        { k: "Reverse", v: dash(d.reverse) },
-        { k: "Mobile / Proxy / Hosting", v: `${d.mobile} / ${d.proxy} / ${d.hosting}` },
       ]});
     })(),
     (async () => {
@@ -641,62 +738,6 @@ async function probeGeo(ip: string, facts: Facts, out: Card[]) {
         { k: "Miasto", v: dash(d.city) },
         { k: "ASN", v: dash(d.asn?.asn ?? d.asn) },
         { k: "Org", v: dash(d.asn?.name ?? d.organization) },
-      ]});
-    })(),
-    (async () => {
-      const d = await getJson(`https://api.ipgeolocation.io/ipgeo?ip=${enc}`);
-      if (!d || d.message) return;
-      ingestGeo(facts, {
-        city: d.city, region: d.state_prov, countryCode: d.country_code2, countryName: d.country_name,
-        lat: d.latitude, lon: d.longitude, timezone: d.time_zone?.name, postal: d.zipcode,
-        continent: d.continent_name, asn: d.asn, org: d.organization, isp: d.isp,
-      });
-      sourceRows.push({ title: "ipgeolocation.io", rows: [
-        { k: "IP", v: dash(d.ip) },
-        { k: "Kraj", v: countryLabel(d.country_code2, d.country_name) || "—" },
-        { k: "Miasto", v: dash(d.city) }, { k: "ISP", v: dash(d.isp) },
-        { k: "Org", v: dash(d.organization) }, { k: "ASN", v: dash(d.asn) },
-      ]});
-    })(),
-    (async () => {
-      const d = await getJson(`https://api.ipdata.co/${enc}?api-key=test`);
-      if (!d || d.message) return;
-      ingestGeo(facts, {
-        city: d.city, region: d.region, countryCode: d.country_code, countryName: d.country_name,
-        lat: d.latitude, lon: d.longitude, timezone: d.time_zone?.name, postal: d.postal,
-        continent: d.continent_name, asn: d.asn?.asn, org: d.asn?.name, isp: d.asn?.domain,
-      });
-      if (d.threat?.is_tor) addRisk(facts, "Tor");
-      if (d.threat?.is_proxy) addRisk(facts, "Proxy");
-      if (d.threat?.is_known_attacker) addRisk(facts, "Znany atakujący");
-      if (d.threat?.is_known_abuser) addRisk(facts, "Znany abuzer");
-      sourceRows.push({ title: "ipdata.co", rows: [
-        { k: "IP", v: dash(d.ip) },
-        { k: "Kraj", v: countryLabel(d.country_code, d.country_name) || "—" },
-        { k: "Miasto", v: dash(d.city) },
-        { k: "ASN", v: dash(d.asn?.asn) }, { k: "Org", v: dash(d.asn?.name) },
-        { k: "Tor / Proxy / Anonim", v: `${d.threat?.is_tor} / ${d.threat?.is_proxy} / ${d.threat?.is_anonymous}` },
-        { k: "Znany atakujący / abuzer", v: `${d.threat?.is_known_attacker} / ${d.threat?.is_known_abuser}` },
-      ]});
-    })(),
-    (async () => {
-      const d = await getJson(`https://ipqualityscore.com/api/json/ip/test/${enc}`);
-      if (!d || d.success === false) return;
-      ingestGeo(facts, {
-        city: d.city, region: d.region, countryCode: d.country_code, countryName: d.country_code,
-        asn: d.ASN, org: d.organization, isp: d.ISP,
-      });
-      if (d.proxy) addRisk(facts, "Proxy");
-      if (d.vpn) addRisk(facts, "VPN");
-      if (d.tor) addRisk(facts, "Tor");
-      if (d.bot_status) addRisk(facts, "Bot");
-      if (typeof d.fraud_score === "number") facts.riskScore = Math.max(facts.riskScore || 0, d.fraud_score);
-      sourceRows.push({ title: "ipqualityscore", rows: [
-        { k: "IP", v: dash(d.ip) }, { k: "Kraj", v: dash(d.country_code) },
-        { k: "ISP", v: dash(d.ISP) }, { k: "Org", v: dash(d.organization) },
-        { k: "ASN", v: dash(d.ASN) },
-        { k: "Proxy / VPN / Tor / Bot", v: `${d.proxy} / ${d.vpn} / ${d.tor} / ${d.bot_status}` },
-        { k: "Wynik oszustwa", v: String(d.fraud_score ?? "—") },
       ]});
     })(),
   ];
@@ -794,7 +835,11 @@ async function probeShodan(ip: string, facts: Facts, out: Card[]) {
       { k: "CVE", v: vulns.join(", ") || "—" },
       { k: "CPE", v: cpes.join(", ") || "—" },
     ]});
-    if (ports.length) facts.openPorts = uniq([...(facts.openPorts || []), ...ports]).sort((a, b) => a - b);
+    if (ports.length) {
+      facts.openPorts = uniq([...(facts.openPorts || []), ...ports]).sort((a, b) => a - b);
+      const details: PortSvc[] = ports.map((p: number) => ({ port: p, service: PORT_SERVICES[p] || "nieznana", source: "IP" }));
+      facts.portDetails = [...(facts.portDetails || []), ...details.filter(d => !(facts.portDetails || []).some(x => x.port === d.port))];
+    }
     if (vulns.length) {
       facts.cves = uniq([...(facts.cves ?? []), ...vulns]);
       addRisk(facts, `CVE×${facts.cves.length}`);
@@ -803,8 +848,89 @@ async function probeShodan(ip: string, facts: Facts, out: Card[]) {
       facts.hostnames = uniq([...(facts.hostnames || []), ...hosts]);
       setIfEmpty(facts, "ptr", hosts[0]);
     }
-    if (cpes.length) facts.cpes = uniq([...(facts.cpes || []), ...cpes]);
+    if (cpes.length) {
+      facts.cpes = uniq([...(facts.cpes || []), ...cpes]);
+      for (const cpe of cpes) {
+        const parsed = parseCpe(cpe);
+        if (parsed) addTech(facts, { name: parsed.product, version: parsed.version, category: "Wykryte CPE (Shodan)", source: "InternetDB" });
+      }
+    }
   } catch {}
+}
+const WHATWEB_TECH: Array<[RegExp, string, string]> = [
+  [/wordpress/i, "WordPress", "CMS"], [/drupal/i, "Drupal", "CMS"], [/joomla/i, "Joomla", "CMS"],
+  [/magento/i, "Magento", "Platforma e-commerce"], [/shopify/i, "Shopify", "Platforma e-commerce"],
+  [/prestashop/i, "PrestaShop", "Platforma e-commerce"], [/woocommerce/i, "WooCommerce", "Platforma e-commerce"],
+  [/laravel/i, "Laravel", "Framework PHP"], [/symfony/i, "Symfony", "Framework PHP"],
+  [/codeigniter/i, "CodeIgniter", "Framework PHP"], [/django/i, "Django", "Framework Python"],
+  [/flask/i, "Flask", "Framework Python"], [/rails/i, "Ruby on Rails", "Framework Ruby"],
+  [/express/i, "Express.js", "Framework Node.js"], [/next\.js|nextjs/i, "Next.js", "Framework JS"],
+  [/nuxt/i, "Nuxt", "Framework JS"], [/react/i, "React", "Framework JS"],
+  [/vue(?:\.js)?/i, "Vue.js", "Framework JS"], [/angular/i, "Angular", "Framework JS"],
+  [/jquery/i, "jQuery", "Biblioteka JS"], [/bootstrap/i, "Bootstrap", "Biblioteka CSS"],
+  [/cloudflare/i, "Cloudflare", "CDN / WAF"], [/akamai/i, "Akamai", "CDN / WAF"],
+  [/sucuri/i, "Sucuri", "CDN / WAF"], [/imperva|incapsula/i, "Imperva", "CDN / WAF"],
+  [/fastly/i, "Fastly", "CDN"], [/nginx/i, "nginx", "Serwer WWW"],
+  [/apache/i, "Apache HTTP Server", "Serwer WWW"], [/microsoft-iis/i, "Microsoft IIS", "Serwer WWW"],
+  [/litespeed/i, "LiteSpeed", "Serwer WWW"], [/openresty/i, "OpenResty", "Serwer WWW"],
+  [/caddy/i, "Caddy", "Serwer WWW"], [/php/i, "PHP", "Język / runtime"],
+  [/asp\.net/i, "ASP.NET", "Framework .NET"], [/tomcat/i, "Apache Tomcat", "Aplikacja / Java"],
+  [/jenkins/i, "Jenkins", "DevOps / CI"], [/grafana/i, "Grafana", "Monitoring"],
+  [/kibana/i, "Kibana", "Monitoring"], [/gitlab/i, "GitLab", "DevOps / CI"],
+];
+async function addWhatWebIntel(hostname: string | undefined, ip: string, facts: Facts, out: Card[]): Promise<void> {
+  const target = hostname ? `https://${hostname}` : `http://${ip}`;
+  const txt = await getText(`https://api.hackertarget.com/whatweb/?q=${encodeURIComponent(target)}`, 20000);
+  if (!txt) return;
+  const raw = txt.trim();
+  if (!raw || /^(error|api count exceeded|valid key required|too many|invalid)/i.test(raw)) return;
+  const finalUrl = /final URL is\s+(\S+)/i.exec(raw)?.[1];
+  const redirect = /Redirected from\s+(\S+)\s+to\s+(\S+)/i.exec(raw);
+  const title = /Title\[([^\]]*)\]/i.exec(raw)?.[1];
+  const server = /HTTPServer\[([^\]]*)\]/i.exec(raw)?.[1];
+  const powered = /X-Powered-By\[([^\]]*)\]/i.exec(raw)?.[1];
+  const metaGen = /MetaGenerator\[([^\]]*)\]/i.exec(raw)?.[1];
+  const allow = /Allow\[([^\]]*)\]/i.exec(raw)?.[1];
+  const status = /\[(\d{3})\s+([^\]]+)\]/.exec(raw);
+  const country = /Country\[([^\]]*)\](?:\[([^\]]*)\])?/i.exec(raw);
+  const ipMatch = /IP\[([^\]]*)\]/i.exec(raw)?.[1];
+  const cookies = /Cookies\[([^\]]*)\]/i.exec(raw)?.[1];
+  const uncommon = /UncommonHeaders\[([^\]]*)\]/i.exec(raw)?.[1];
+  if (finalUrl) facts.httpFinalUrl = finalUrl;
+  if (title) facts.httpTitle = title;
+  if (allow) facts.httpMethods = allow.split(/[,\s]+/).map(x => x.trim().toUpperCase()).filter(Boolean);
+  if (server) {
+    const m = /^([^\[\/]+)(?:[\/\[]([^\]]+))?/.exec(server);
+    if (m) addTech(facts, { name: m[1].trim(), version: cleanVersion(m[2]), category: "Serwer WWW", source: "WhatWeb" });
+    setIfEmpty(facts, "serverHeader", server);
+  }
+  if (powered) for (const pv of matchProductVersion(powered)) addTech(facts, { name: pv.name, version: pv.version, category: "Nagłówek HTTP", source: "WhatWeb" });
+  if (metaGen) {
+    const m = /^([^\d]+?)\s*v?([\d.]+)?/i.exec(metaGen);
+    if (m) addTech(facts, { name: m[1].trim(), version: cleanVersion(m[2]), category: "CMS / generator", source: "WhatWeb" });
+  }
+  const lower = raw.toLowerCase();
+  for (const [re, name, category] of WHATWEB_TECH) if (re.test(lower)) addTech(facts, { name, category, source: "WhatWeb" });
+  const waf = detectWafFromText(raw);
+  if (waf) facts.waf = waf;
+  if (facts.httpMethods?.some(m => ["PUT", "DELETE", "TRACE", "CONNECT"].includes(m))) {
+    addRisk(facts, `HTTP ${facts.httpMethods.filter(m => ["PUT", "DELETE", "TRACE", "CONNECT"].includes(m)).join("/")}`);
+  }
+  const rows: Row[] = [];
+  if (finalUrl) rows.push({ k: "Final URL", v: finalUrl });
+  if (redirect) rows.push({ k: "Redirect", v: `${redirect[1]} → ${redirect[2]}` });
+  if (status) rows.push({ k: "Status HTTP", v: `${status[1]} ${status[2]}` });
+  if (title) rows.push({ k: "Title", v: title });
+  if (server) rows.push({ k: "Serwer / banner", v: server });
+  if (powered) rows.push({ k: "X-Powered-By", v: powered });
+  if (metaGen) rows.push({ k: "Meta generator", v: metaGen });
+  if (allow) rows.push({ k: "Dozwolone metody", v: allow });
+  if (ipMatch || country) rows.push({ k: "IP / kraj", v: [ipMatch, country?.[1], country?.[2] ? `(${country[2]})` : ""].filter(Boolean).join(" ") });
+  if (cookies) rows.push({ k: "Cookies", v: cookies });
+  if (uncommon) rows.push({ k: "Nietypowe nagłówki", v: uncommon });
+  if (waf) rows.push({ k: "WAF / CDN", v: waf });
+  rows.push({ k: "Raw (skrót)", v: raw.slice(0, 700) });
+  out.push({ title: "🔬 WhatWeb — fingerprint aplikacji", rows });
 }
 async function probeTorExit(ip: string, facts: Facts, out: Card[]) {
   const txt = await getText("https://check.torproject.org/torbulkexitlist");
@@ -1094,11 +1220,10 @@ async function addIpQueryIntel(ip: string, facts: Facts, out: Card[]): Promise<v
   ]});
 }
 async function addOtxIntel(ip: string, facts: Facts, out: Card[]): Promise<void> {
-  if (!CONFIG.OTX_KEY) return;
-  const headers = { "X-OTX-API-KEY": CONFIG.OTX_KEY, "Accept": "application/json" };
   const kind = ip.includes(":") ? "IPv6" : "IPv4";
   const base = `https://otx.alienvault.com/api/v1/indicators/${kind}/${encodeURIComponent(ip)}`;
-  const d = await getJsonWithHeaders(`${base}/general`, headers);
+  // Endpoint publiczny bez klucza API (OTX general/malware). Endpointy passive_dns/url_list wymagają auth — pomijamy.
+  const d = await getJson(`${base}/general`);
   if (!d) return;
   const pi = d.pulse_info || {};
   const pulses: any[] = Array.isArray(pi.pulses) ? pi.pulses : [];
@@ -1123,15 +1248,7 @@ async function addOtxIntel(ip: string, facts: Facts, out: Card[]): Promise<void>
     { k: "Tagi", v: Array.from(tags).slice(0, 20).join(", ") || "—" },
     { k: "Ostatnie pulsy", v: names.join(" · ").slice(0, 500) || "—" },
   ];
-  const [passive, malware, urlList] = await Promise.all([
-    getJsonWithHeaders(`${base}/passive_dns`, headers),
-    getJsonWithHeaders(`${base}/malware`, headers),
-    getJsonWithHeaders(`${base}/url_list`, headers),
-  ]);
-  if (passive && Array.isArray(passive.passive_dns) && passive.passive_dns.length) {
-    const p = passive.passive_dns.slice(0, 20).map((r: any) => `${r.hostname || "?"} → ${r.address || "?"}${r.first ? ` (${String(r.first).slice(0, 10)})` : ""}`);
-    rows.push({ k: "Passive DNS", v: p.join(" · ") });
-  }
+  const malware = await getJson(`${base}/malware`);
   if (malware && Array.isArray(malware.data) && malware.data.length) {
     const m = malware.data.slice(0, 10).map((r: any) => {
       const hash = String(r.hash || "").slice(0, 16);
@@ -1140,15 +1257,10 @@ async function addOtxIntel(ip: string, facts: Facts, out: Card[]): Promise<void>
     });
     rows.push({ k: "Malware samples", v: m.join(" · ") });
   }
-  if (urlList && Array.isArray(urlList.url_list) && urlList.url_list.length) {
-    rows.push({ k: "URL-e (próbka)", v: urlList.url_list.slice(0, 10).map((r: any) => String(r.url || "")).join(" · ") });
-  }
   out.push({ title: "🛡️ AlienVault OTX — reputacja IP", rows });
 }
 async function addOtxDomainIntel(hostname: string, facts: Facts, out: Card[]): Promise<void> {
-  if (!CONFIG.OTX_KEY) return;
-  const headers = { "X-OTX-API-KEY": CONFIG.OTX_KEY, "Accept": "application/json" };
-  const d = await getJsonWithHeaders(`https://otx.alienvault.com/api/v1/indicators/domain/${encodeURIComponent(hostname)}/general`, headers);
+  const d = await getJson(`https://otx.alienvault.com/api/v1/indicators/domain/${encodeURIComponent(hostname)}/general`);
   if (!d) return;
   const pi = d.pulse_info || {};
   const pulses: any[] = Array.isArray(pi.pulses) ? pi.pulses : [];
@@ -1163,53 +1275,6 @@ async function addOtxDomainIntel(hostname: string, facts: Facts, out: Card[]): P
     { k: "Tagi", v: Array.from(tags).slice(0, 15).join(", ") || "—" },
     { k: "Ostatnie pulsy", v: names.join(" · ") || "—" },
   ]});
-}
-async function addAbuseIpdbIntel(ip: string, facts: Facts, out: Card[]): Promise<void> {
-  if (!CONFIG.ABUSEIPDB_KEY) return;
-  const d = await getJsonWithHeaders(
-    `https://api.abuseipdb.com/api/v2/check?ipAddress=${encodeURIComponent(ip)}&maxAgeInDays=90&verbose=true`,
-    { "Key": CONFIG.ABUSEIPDB_KEY, "Accept": "application/json" }
-  );
-  if (!d?.data) return;
-  const x = d.data;
-  const score = Number(x.abuseConfidenceScore ?? 0);
-  const reports = Number(x.totalReports ?? 0);
-  facts.abuseipdbScore = score;
-  facts.abuseipdbReports = reports;
-  if (x.usageType) facts.usageType = String(x.usageType);
-  if (score >= 25) addRisk(facts, `AbuseIPDB ${score}%`);
-  if (reports > 0) addRisk(facts, `Abuse×${reports}`);
-  voteAsn(facts, x.asn);
-  voteCountry(facts, x.countryCode);
-  if (Array.isArray(x.hostnames) && x.hostnames.length) {
-    facts.hostnames = uniq([...(facts.hostnames || []), ...x.hostnames.map(String)]);
-    setIfEmpty(facts, "ptr", String(x.hostnames[0]));
-  }
-  const rows: Row[] = [
-    { k: "IP", v: x.ipAddress || "—" },
-    { k: "Publiczne", v: String(x.isPublic) },
-    { k: "Wersja IP", v: x.ipVersion !== undefined ? `IPv${x.ipVersion}` : "—" },
-    { k: "Kraj", v: countryLabel(x.countryCode) || "—" },
-    { k: "ISP", v: x.isp || "—" }, { k: "Domena", v: x.domain || "—" },
-    { k: "Typ użytkowania", v: x.usageType || "—" },
-    { k: "ASN", v: x.asn || "—" },
-    { k: "Hostnames", v: (x.hostnames || []).join(", ") || "—" },
-    { k: "Whitelist", v: String(x.isWhitelisted) },
-    { k: "Abuse confidence", v: score >= 50 ? `🔴 ${score}%` : score >= 25 ? `🟠 ${score}%` : `🟢 ${score}%` },
-    { k: "Łącznie raportów", v: String(reports) },
-    { k: "Różni użytkownicy", v: String(x.numDistinctUsers ?? 0) },
-    { k: "Ostatni raport", v: x.lastReportedAt || "—" },
-  ];
-  if (Array.isArray(x.reports) && x.reports.length) {
-    const rep = x.reports.slice(0, 10).map((r: any) => {
-      const cat = (r.categories || []).join("/");
-      const when = String(r.reportedAt || "").slice(0, 10);
-      const comment = r.comment ? ` — ${String(r.comment).slice(0, 80)}` : "";
-      return `${when} [${cat}]${comment}`;
-    });
-    rows.push({ k: "Raporty (10)", v: rep.join(" · ") });
-  }
-  out.push({ title: "🛡️ AbuseIPDB — raporty nadużyć", rows });
 }
 async function addIpapiIsIntel(ip: string, facts: Facts, out: Card[]): Promise<void> {
   const d = await getJson(`https://api.ipapi.is/?q=${encodeURIComponent(ip)}`);
@@ -1240,63 +1305,6 @@ async function addReverseIpIntel(ip: string, facts: Facts, out: Card[]): Promise
     { k: "Domeny na IP", v: String(domains.length) },
     { k: "Lista", v: shown.join(", ") + (domains.length > shown.length ? ` … (+${domains.length - shown.length})` : "") },
   ]});
-}
-async function addUrlhausIntel(ip: string, hostname: string | undefined, facts: Facts, out: Card[]): Promise<void> {
-  const target = hostname || ip;
-  try {
-    const res = await fetchWithTimeout("https://urlhaus-api.abuse.ch/v1/host/", CONFIG.TIMEOUT_MS, {
-      method: "POST",
-      body: new URLSearchParams({ host: target }),
-    });
-    if (!res.ok) return;
-    const d = await res.json();
-    if (!d || d.query_status === "no_results" || !Array.isArray(d.urls) || !d.urls.length) {
-      out.push({ title: "🦠 URLhaus (abuse.ch)", rows: [{ k: "Status", v: "✅ brak zgłoszeń URL" }] });
-      return;
-    }
-    const urls = d.urls.slice(0, 15).map((u: any) => {
-      const tags = (u.tags || []).slice(0, 3).join(",");
-      return `[${u.threat || "?"}] ${u.url}${u.date_added ? ` (${String(u.date_added).slice(0, 10)})` : ""}${tags ? ` [${tags}]` : ""}`;
-    });
-    const blacks = d.blacklists ? Object.keys(d.blacklists) : [];
-    out.push({ title: "🦠 URLhaus (abuse.ch)", rows: [
-      { k: "Status", v: `🔴 ${d.urls.length} złośliwych URL` },
-      { k: "URL-e (top)", v: urls.join(" · ") },
-      { k: "Czarne listy URLhaus", v: blacks.join(", ") || "—" },
-    ]});
-    addRisk(facts, `URLhaus×${d.urls.length}`);
-    facts.urlhausUrls = uniq([...(facts.urlhausUrls || []), ...d.urls.slice(0, 20).map((u: any) => String(u.url || "")).filter(Boolean)]);
-  } catch {}
-}
-async function addThreatFoxIntel(ip: string, hostname: string | undefined, facts: Facts, out: Card[]): Promise<void> {
-  const target = hostname || ip;
-  try {
-    const res = await fetchWithTimeout("https://threatfox-api.abuse.ch/api/v1/", CONFIG.TIMEOUT_MS, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ query: "search_ioc", search_term: target, exact_match: true }),
-    });
-    if (!res.ok) return;
-    const d = await res.json();
-    if (!d || d.query_status === "no_results" || !Array.isArray(d.data) || !d.data.length) {
-      out.push({ title: "🔬 ThreatFox (abuse.ch)", rows: [{ k: "Status", v: "✅ brak IOC" }] });
-      return;
-    }
-    const iocs = d.data.slice(0, 12).map((i: any) => {
-      const malware = i.malware_printable || i.malware || "?";
-      const type = i.ioc_type || "?";
-      const date = String(i.first_seen_utc || "").slice(0, 10);
-      return `[${malware}] ${type} (${date})`;
-    });
-    out.push({ title: "🔬 ThreatFox (abuse.ch)", rows: [
-      { k: "Status", v: `🔴 ${d.data.length} IOC` },
-      { k: "IOC (top 12)", v: iocs.join(" · ") },
-    ]});
-    addRisk(facts, `ThreatFox×${d.data.length}`);
-    facts.threatfoxIocs = [...(facts.threatfoxIocs || []), ...d.data.slice(0, 20).map((i: any) => ({
-      ioc: String(i.ioc || ""), malware: String(i.malware_printable || i.malware || "?"),
-    }))];
-  } catch {}
 }
 const DNSBL_IP_ZONES: Array<{ zone: string; name: string }> = [
   { zone: "zen.spamhaus.org", name: "Spamhaus ZEN" },
@@ -1411,14 +1419,19 @@ function addPortIntel(facts: Facts, out: Card[]): void {
   facts.riskyServices = risky.map(label);
   facts.webUrls = urls;
   const webHtml = urls.map(url => `<a class="ext" href="${esc(url)}" target="_blank" rel="noopener noreferrer">${esc(url)}</a>`).join(" · ");
-  out.push({ title: "🚪 Otwarte porty — interpretacja", rows: [
+  const versions = (facts.technologies || []).filter(t => t.version).map(t => `${t.name} ${t.version}`);
+  const rows: Row[] = [
     { k: "Porty", v: ports.map(label).join(", ") },
+    { k: "Liczba portów", v: String(ports.length) },
     { k: "Web", v: urls.length ? webHtml : "brak typowych portów HTTP", html: urls.length > 0 },
     { k: "Zdalny dostęp", v: remote.map(label).join(", ") || "—" },
     { k: "Bazy / cache", v: databases.map(label).join(", ") || "—" },
     { k: "Ryzykowne", v: risky.length ? `🔴 ${risky.map(label).join(", ")}` : "✅ brak" },
-    { k: "Wniosek", v: risky.length ? "Sprawdź ekspozycję wymienionych usług i ich wersje" : "Brak typowo ryzykownych portów" },
-  ]});
+  ];
+  if (versions.length) rows.push({ k: "Wersje aplikacji", v: versions.slice(0, 20).join(", ") });
+  if (facts.cves?.length) rows.push({ k: "CVE (łącznie)", v: `${facts.cves.length}${facts.cpeCveCount ? ` · z CPE: ${facts.cpeCveCount}` : ""}` });
+  rows.push({ k: "Wniosek", v: risky.length ? "Sprawdź ekspozycję wymienionych usług i ich wersje" : "Brak typowo ryzykownych portów" });
+  out.push({ title: "🚪 Otwarte porty — interpretacja", rows });
 }
 function parseNvdCvss(metrics: any): { score?: number; severity?: string } {
   for (const key of ["cvssMetricV40", "cvssMetricV31", "cvssMetricV30", "cvssMetricV2"]) {
@@ -1439,6 +1452,28 @@ function parseCnaCvss(metrics: any[]): { score?: number; severity?: string } {
   }
   return {};
 }
+/** Wykrywa CISA KEV na podstawie rekordu CVE z CIRCL (ADP „kev” / dopisek „added to CISA KEV”). */
+function detectKev(record: any): boolean {
+  if (!record) return false;
+  try {
+    const s = JSON.stringify(record).toLowerCase();
+    return /"type"\s*:\s*"kev"/.test(s) || s.includes("added to cisa kev");
+  } catch { return false; }
+}
+function parseCveOrgRecord(id: string, rec: any): CveMeta | null {
+  const cna = rec?.containers?.cna;
+  if (!cna) return null;
+  const metrics = [...(cna.metrics || []), ...(Array.isArray(rec?.containers?.adp) ? rec.containers.adp.flatMap((a: any) => a.metrics || []) : [])];
+  const cvss = parseCnaCvss(metrics);
+  const description = (cna.descriptions || []).find((x: any) => x.lang === "en")?.value || (cna.descriptions || [])[0]?.value || "";
+  const cwe = (cna.problemTypes || []).flatMap((p: any) => p.descriptions || []).map((x: any) => x.cweId || x.description).find(Boolean);
+  return {
+    id, cvss: cvss.score, severity: cvss.severity, title: cna.title || description.slice(0, 220),
+    description, cwe, published: rec?.cveMetadata?.datePublished,
+    refs: (cna.references || []).map((r: any) => r.url).filter(Boolean),
+    kev: detectKev(rec),
+  };
+}
 async function addCveEnrichment(facts: Facts, out: Card[]): Promise<void> {
   const cves = uniq((facts.cves || []).filter(c => /^CVE-\d{4}-\d+$/i.test(c)).map(c => c.toUpperCase())).slice(0, CONFIG.CVE_LIMIT);
   if (!cves.length) return;
@@ -1446,45 +1481,54 @@ async function addCveEnrichment(facts: Facts, out: Card[]): Promise<void> {
   const epssMap = new Map<string, any>();
   for (const item of epssResp?.data || []) epssMap.set(String(item.cve).toUpperCase(), item);
   const sorted = cves.slice().sort((a, b) => Number(epssMap.get(b)?.epss || 0) - Number(epssMap.get(a)?.epss || 0));
+  // CIRCL: rekord CVE dla każdego ID — daje KEV, CVSS, opis i referencje bez klucza i z CORS.
+  const circlMap = new Map<string, CveMeta>();
+  await mapLimit(cves, 4, async (id) => {
+    const rec = await getJson(`https://cve.circl.lu/api/vulnerability/${encodeURIComponent(id)}`);
+    const parsed = parseCveOrgRecord(id, rec);
+    if (parsed) circlMap.set(id, parsed);
+    return null;
+  });
   const detailedIds = sorted.slice(0, CONFIG.CVE_DETAIL_LIMIT);
   const details = await mapLimit(detailedIds, 2, async (id) => {
     const nvd = await getJson(`https://services.nvd.nist.gov/rest/json/cves/2.0?cveId=${encodeURIComponent(id)}`);
+    const kev = circlMap.get(id)?.kev || false;
     const vuln = nvd?.vulnerabilities?.[0]?.cve;
     if (vuln) {
       const cvss = parseNvdCvss(vuln.metrics);
       const description = (vuln.descriptions || []).find((x: any) => x.lang === "en")?.value || "";
       const cwe = (vuln.weaknesses || []).flatMap((w: any) => w.description || []).map((x: any) => x.value).find(Boolean);
-      return { id, cvss: cvss.score, severity: cvss.severity, title: description.slice(0, 220), description, cwe, published: vuln.published, refs: (vuln.references || []).map((r: any) => r.url).filter(Boolean) } as CveMeta;
+      return { id, cvss: cvss.score, severity: cvss.severity, title: description.slice(0, 220), description, cwe, published: vuln.published, refs: (vuln.references || []).map((r: any) => r.url).filter(Boolean), kev } as CveMeta;
     }
-    const circl = await getJson(`https://cve.circl.lu/api/cve/${encodeURIComponent(id)}`);
-    const cna = circl?.containers?.cna || {};
-    const adp = Array.isArray(circl?.containers?.adp) ? circl.containers.adp : [];
-    const metrics = [...(cna.metrics || []), ...adp.flatMap((a: any) => a.metrics || [])];
-    const cvss = parseCnaCvss(metrics);
-    const description = (cna.descriptions || []).find((x: any) => x.lang === "en")?.value || (cna.descriptions || [])[0]?.value || "";
-    const cwe = (cna.problemTypes || []).flatMap((p: any) => p.descriptions || []).map((x: any) => x.cweId || x.description).find(Boolean);
-    return { id, cvss: cvss.score, severity: cvss.severity, title: cna.title || description.slice(0, 220), description, cwe, published: circl?.cveMetadata?.datePublished, refs: (cna.references || []).map((r: any) => r.url).filter(Boolean) } as CveMeta;
+    const parsedCircl = circlMap.get(id);
+    if (parsedCircl) return parsedCircl;
+    // Ostatnia deska ratunku: CVE.org (MITRE CVE Services) — publiczne, bez klucza.
+    const cveorg = await getJson(`https://cveawg.mitre.org/api/cve/${encodeURIComponent(id)}`);
+    return parseCveOrgRecord(id, cveorg) || ({ id, kev } as CveMeta);
   });
   const detailMap = new Map(details.filter(Boolean).map(item => [item.id.toUpperCase(), item]));
   const all: CveMeta[] = cves.map(id => {
     const epss = epssMap.get(id);
-    return { ...(detailMap.get(id) || { id }), id, epss: epss ? Number(epss.epss) : undefined, percentile: epss ? Number(epss.percentile) : undefined };
+    return { ...(detailMap.get(id) || circlMap.get(id) || { id }), id, epss: epss ? Number(epss.epss) : undefined, percentile: epss ? Number(epss.percentile) : undefined };
   });
-  all.sort((a, b) => (b.epss || 0) - (a.epss || 0));
+  all.sort((a, b) => (b.kev ? 1 : 0) - (a.kev ? 1 : 0) || (b.epss || 0) - (a.epss || 0) || (b.cvss || 0) - (a.cvss || 0));
   facts.cveDetails = all;
+  facts.kevCves = all.filter(c => c.kev).map(c => c.id);
   const best = all.find(c => c.epss !== undefined);
   if (best?.epss !== undefined) { facts.epssMax = best.epss; facts.epssCve = best.id; }
   const rows: Row[] = [];
+  if (facts.kevCves.length) rows.push({ k: "🔥 CISA KEV", v: `${facts.kevCves.length} aktywnie wykorzystywanych: ${facts.kevCves.join(", ")}` });
   if (best?.epss !== undefined) rows.push({ k: "Najwyższy EPSS", v: `${best.id} — ${(best.epss * 100).toFixed(2)}%` });
   for (const cve of all) {
     const bits: string[] = [];
+    if (cve.kev) bits.push("🔥 KEV");
     if (cve.cvss !== undefined) bits.push(`CVSS ${cve.cvss}${cve.severity ? ` ${cve.severity}` : ""}`);
     if (cve.epss !== undefined) bits.push(`EPSS ${(cve.epss * 100).toFixed(2)}%${cve.percentile !== undefined ? ` (p${(cve.percentile * 100).toFixed(1)})` : ""}`);
     if (cve.cwe) bits.push(String(cve.cwe).slice(0, 60));
     const suffix = cve.title ? ` — ${cve.title}` : "";
     rows.push({ k: cve.id, v: `${bits.join(" · ")}${suffix}`.slice(0, 600) || "—" });
   }
-  out.push({ title: "🎯 CVE — priorytetyzacja (CVSS / EPSS)", rows });
+  out.push({ title: "🎯 CVE — priorytetyzacja (CVSS / EPSS / KEV)", rows });
 }
 async function addPeeringDb(asn: string, facts: Facts, out: Card[]): Promise<void> {
   const asnNum = asnNumber(asn);
@@ -1816,6 +1860,520 @@ async function addRobotsSecurityTxt(hostname: string, facts: Facts, out: Card[])
   }
   if (rows.length) out.push({ title: "🤖 robots.txt / security.txt", rows });
 }
+const SECURITY_HEADER_NAMES = [
+  "content-security-policy", "strict-transport-security", "x-frame-options",
+  "x-content-type-options", "referrer-policy", "permissions-policy",
+  "cross-origin-opener-policy", "cross-origin-resource-policy",
+];
+async function addHttpHeadersIntel(hostname: string | undefined, ip: string, facts: Facts, out: Card[]): Promise<void> {
+  const candidates: string[] = [];
+  if (hostname) candidates.push(`https://${hostname}`, `http://${hostname}`);
+  candidates.push(`https://${ip}`);
+  let raw: string | null = null;
+  let used = "";
+  for (const c of candidates.slice(0, 3)) {
+    const t = await getText(`https://api.hackertarget.com/httpheaders/?q=${encodeURIComponent(c)}`, 8000);
+    if (t && /HTTP\//i.test(t) && !/^error/i.test(t.trim())) { raw = t; used = c; break; }
+  }
+  if (!raw) {
+    out.push({ title: "🧩 Nagłówki HTTP / aplikacja", rows: [{ k: "Status", v: "❌ nie udało się pobrać nagłówków (brak odpowiedzi HTTP lub blokada)" }] });
+    return;
+  }
+  const headers: Record<string, string[]> = {};
+  const statusLines: string[] = [];
+  const setCookies: string[] = [];
+  let lastKey = "";
+  for (const line of raw.split(/\r?\n/)) {
+    if (/^HTTP\//i.test(line)) { statusLines.push(line.trim()); lastKey = ""; continue; }
+    if (!line.trim()) { lastKey = ""; continue; }
+    if (/^\s/.test(line) && lastKey) { headers[lastKey][headers[lastKey].length - 1] += " " + line.trim(); continue; }
+    const i = line.indexOf(":");
+    if (i <= 0) continue;
+    const key = line.slice(0, i).trim().toLowerCase();
+    const val = line.slice(i + 1).trim();
+    (headers[key] ||= []).push(val);
+    lastKey = key;
+    if (key === "set-cookie") setCookies.push(val);
+  }
+  facts.httpHeaders = headers;
+  facts.headerSource = used;
+  const firstVal = (k: string) => headers[k]?.[0];
+  const server = firstVal("server");
+  const powered = firstVal("x-powered-by");
+  if (server) facts.serverHeader = server;
+  if (powered) facts.poweredBy = powered;
+  for (const [hdr, re, name, category] of HEADER_TECH) {
+    for (const v of headers[hdr] || []) {
+      const m = re.exec(v);
+      if (m) { addTech(facts, { name, version: cleanVersion(m[1]), category: category || "Technologia", source: `Nagłówek ${hdr}` }); break; }
+    }
+  }
+  for (const val of [server, powered, ...(headers["via"] || [])]) {
+    if (val) for (const pv of matchProductVersion(val)) addTech(facts, { name: pv.name, version: pv.version, category: "Nagłówek HTTP", source: "Banner" });
+  }
+  const cookieMap: Array<[RegExp, string, string]> = [
+    [/^php(?:sess|ssid)/, "PHP", "Język / runtime"],
+    [/^jsessionid/, "Java (Servlet)", "Aplikacja / Java"],
+    [/^asp\.net_sessionid|^aspnet/, "ASP.NET", "Framework .NET"],
+    [/^laravel_session/, "Laravel", "Framework PHP"],
+    [/^ci_session/, "CodeIgniter", "Framework PHP"],
+    [/^wp-|wordpress/, "WordPress", "CMS"],
+    [/^csrftoken|^django/, "Django", "Framework Python"],
+    [/^_rails|_session_id/, "Ruby on Rails", "Framework Ruby"],
+    [/^connect\.sid/, "Express.js", "Framework Node.js"],
+    [/^_shopify|^shopify/, "Shopify", "Platforma e-commerce"],
+    [/^_ga$|^_gid$|^_ga_/, "Google Analytics", "Analityka"],
+    [/^__cf|^cf_clearance/, "Cloudflare", "CDN / WAF"],
+    [/^ak_bmsc|^bm_sz/, "Akamai", "CDN / WAF"],
+    [/^incap_ses|^visid_incap/, "Imperva Incapsula", "CDN / WAF"],
+  ];
+  for (const c of setCookies) {
+    const cn = c.split("=")[0].trim().toLowerCase();
+    for (const [re, name, cat] of cookieMap) if (re.test(cn)) addTech(facts, { name, category: cat, source: "Cookie" });
+  }
+  const cookieIssues: string[] = [];
+  for (const c of setCookies) {
+    const name = c.split("=")[0].trim();
+    const lower = c.toLowerCase();
+    const flags: string[] = [];
+    if (!/;\s*secure\b/i.test(lower)) flags.push("brak Secure");
+    if (!/;\s*httponly\b/i.test(lower)) flags.push("brak HttpOnly");
+    if (!/;\s*samesite\b/i.test(lower)) flags.push("brak SameSite");
+    if (flags.length) cookieIssues.push(`${name || "(cookie)"}: ${flags.join(", ")}`);
+  }
+  if (cookieIssues.length) facts.cookieIssues = cookieIssues.slice(0, 20);
+  const waf = detectWafFromText(raw);
+  if (waf) facts.waf = waf;
+  const found: string[] = [];
+  const missing: string[] = [];
+  for (const h of SECURITY_HEADER_NAMES) (headers[h]?.length ? found : missing).push(h);
+  facts.securityHeadersFound = found;
+  facts.securityHeadersMissing = missing;
+  facts.securityScore = Math.round((found.length / SECURITY_HEADER_NAMES.length) * 100);
+  const rows: Row[] = [{ k: "Źródło", v: used }];
+  if (statusLines.length) rows.push({ k: "Status HTTP", v: statusLines.join(" → ").slice(0, 300) });
+  if (server) rows.push({ k: "Server", v: server });
+  if (powered) rows.push({ k: "X-Powered-By", v: powered });
+  for (const k of ["x-aspnet-version", "x-aspnetmvc-version", "x-generator", "via", "x-cache", "cf-ray", "x-vercel-id", "x-nextjs-cache", "x-drupal-cache", "x-runtime", "x-shopify-stage", "x-served-by", "x-timer", "x-powered-by"]) {
+    if (headers[k] && !(k === "x-powered-by" && powered)) rows.push({ k, v: headers[k].join(" · ").slice(0, 300) });
+  }
+  const cookiesShown = setCookies.map(c => c.split(";")[0]).slice(0, 10);
+  if (cookiesShown.length) rows.push({ k: "Set-Cookie", v: cookiesShown.join(" · ").slice(0, 400) });
+  if (facts.cookieIssues?.length) rows.push({ k: "⚠️ Flagi cookie", v: facts.cookieIssues.join(" · ").slice(0, 400) });
+  if (facts.waf) rows.push({ k: "WAF / CDN", v: facts.waf });
+  rows.push({ k: "Wszystkie nagłówki", v: Object.keys(headers).sort().join(", ").slice(0, 600) });
+  rows.push({ k: "Security headers", v: `${found.length}/${SECURITY_HEADER_NAMES.length} (${facts.securityScore}%)${missing.length ? ` · brak: ${missing.join(", ")}` : " · komplet"}` });
+  out.push({ title: "🧩 Nagłówki HTTP / aplikacja", rows });
+}
+const TECH_TO_CPE: Record<string, string> = {
+  "nginx": "nginx:nginx", "apache": "apache:http_server", "apache http server": "apache:http_server",
+  "microsoft iis": "microsoft:internet_information_services", "php": "php:php", "openssh": "openbsd:openssh",
+  "openssl": "openssl:openssl", "wordpress": "wordpress:wordpress", "drupal": "drupal:drupal",
+  "jquery": "jquery:jquery", "tomcat": "apache:tomcat", "jetty": "eclipse:jetty",
+  "express.js": "expressjs:express", "next.js": "vercel:next.js", "laravel": "laravel:laravel",
+  "django": "djangoproject:django", "ruby on rails": "rubyonrails:rails", "codeigniter": "codeigniter:codeigniter",
+  "openresty": "openresty:openresty", "litespeed": "litespeedtech:litespeed_web_server", "caddy": "caddyserver:caddy",
+};
+const CPE_CANON: Record<string, string> = {};
+for (const pair of Object.values(TECH_TO_CPE)) {
+  const [vendor, product] = pair.split(":");
+  if (product) CPE_CANON[product] = pair;
+  if (vendor) CPE_CANON[vendor] ??= pair;
+}
+function fullCpe(match: string): string {
+  const parts = match.split(":");
+  if (parts.length >= 13) return match;
+  return match + ":*".repeat(13 - parts.length);
+}
+async function nvdByCpe(match: string): Promise<{ ids: string[]; total: number; error?: boolean }> {
+  const base = "https://services.nvd.nist.gov/rest/json/cves/2.0";
+  const query = `cpeName=${encodeURIComponent(fullCpe(match))}&isVulnerable`;
+  const first = await getJson(`${base}?${query}&resultsPerPage=1`);
+  if (!first) return { ids: [], total: 0, error: true };
+  const total = Number(first.totalResults ?? 0);
+  if (!total) return { ids: [], total: 0 };
+  const pageSize = 30;
+  const page = total <= pageSize
+    ? first
+    : await getJson(`${base}?${query}&resultsPerPage=${pageSize}&startIndex=${Math.max(0, total - pageSize)}`);
+  const src = page || first;
+  const ids: string[] = uniq<string>(((src?.vulnerabilities || []) as any[]).map((v: any) => v?.cve?.id).filter(Boolean).map((x: any) => String(x).toUpperCase()));
+  // newest first (CVE year/id correlates with recency)
+  ids.sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
+  return { ids, total };
+}
+async function circlByProduct(vendor: string, product: string): Promise<string[]> {
+  const d = await getJson(`https://cve.circl.lu/api/search/${encodeURIComponent(vendor)}/${encodeURIComponent(product)}`);
+  const results = d?.results;
+  if (!results || typeof results !== "object") return [];
+  const ids: string[] = [];
+  for (const bucket of Object.values(results)) {
+    if (!Array.isArray(bucket)) continue;
+    for (const item of bucket as any[]) {
+      const obj = Array.isArray(item) ? item[1] : item;
+      const id = obj?.id || obj?.cveMetadata?.cveId;
+      if (id && /^CVE-\d{4}-\d+$/i.test(String(id))) ids.push(String(id).toUpperCase());
+    }
+  }
+  return uniq(ids).sort((a, b) => b.localeCompare(a, undefined, { numeric: true })).slice(0, 40);
+}
+async function addCpeCveIntel(facts: Facts, out: Card[]): Promise<void> {
+  const targets: Array<{ label: string; match: string }> = [];
+  const labels = new Set<string>();
+  const pushTarget = (label: string, match: string) => {
+    const key = label.toLowerCase().replace(/\s+/g, " ").trim();
+    if (labels.has(key) || targets.some(t => t.match === match)) return;
+    labels.add(key);
+    targets.push({ label, match });
+  };
+  for (const cpe of facts.cpes || []) {
+    const parsed = parseCpe(cpe);
+    const tokens = cpeTokens(cpe);
+    if (!parsed?.version || !tokens) continue;
+    const canon = CPE_CANON[tokens.product];
+    const [vendor, product] = canon ? canon.split(":") : [tokens.vendor, tokens.product];
+    const match = `cpe:2.3:a:${vendor}:${product}:${tokens.version}`;
+    pushTarget(`${parsed.product} ${parsed.version}`, match);
+    if (targets.length >= CONFIG.CPE_CVE_LIMIT) break;
+  }
+  if (targets.length < CONFIG.CPE_CVE_LIMIT) {
+    for (const t of facts.technologies || []) {
+      if (!t.version) continue;
+      const key = t.name.toLowerCase();
+      const cpePair = TECH_TO_CPE[key];
+      if (!cpePair) continue;
+      const [vendor, product] = cpePair.split(":");
+      const match = `cpe:2.3:a:${vendor}:${product}:${t.version}`;
+      pushTarget(`${t.name} ${t.version}`, match);
+      if (targets.length >= CONFIG.CPE_CVE_LIMIT) break;
+    }
+  }
+  if (!targets.length) return;
+  const rows: Row[] = [];
+  const map: Record<string, string[]> = {};
+  let total = 0;
+  for (let i = 0; i < targets.length; i++) {
+    if (i > 0) await sleep(CONFIG.NVD_DELAY_MS);
+    const t = targets[i];
+    const res = await nvdByCpe(t.match);
+    let ids = res.ids;
+    let fromCircl = false;
+    if (!ids.length && res.error) {
+      const parts = t.match.split(":");
+      const vendor = parts[3] || "";
+      const product = (parts[4] || "").replace(/\\./g, "");
+      if (vendor && product) {
+        ids = await circlByProduct(vendor, product);
+        fromCircl = ids.length > 0;
+      }
+    }
+    if (ids.length) {
+      map[t.match] = ids;
+      facts.cves = uniq([...(facts.cves || []), ...ids]);
+      total += ids.length;
+      const src = fromCircl ? "CIRCL — produkt, bez filtra wersji" : `NVD, filtr wersji, ${res.total} trafień`;
+      rows.push({ k: t.label, v: `${ids.length} (${src}) CVE: ${ids.slice(0, 10).join(", ")}${ids.length > 10 ? " …" : ""}` });
+    } else if (res.error) {
+      rows.push({ k: t.label, v: "⚠️ NVD nie odpowiedziało (limit zapytań), CIRCL też bez wyników — spróbuj ponownie później" });
+    } else {
+      rows.push({ k: t.label, v: "✅ brak CVE dla tej wersji (NVD, filtr wersji)" });
+    }
+  }
+  facts.cpeCves = map;
+  facts.cpeCveCount = total;
+  if (total) addRisk(facts, `CPE→CVE×${total}`);
+  if (rows.length) out.push({ title: "🎯 CVE dopasowane do aplikacji (CPE→NVD/CIRCL)", rows });
+}
+async function addEmailInfraIntel(hostname: string, facts: Facts, out: Card[]): Promise<void> {
+  const [mx, txt] = await Promise.all([doh(hostname, "MX"), doh(hostname, "TXT")]);
+  const mxVals = (mx?.Answer || []).map((a: any) => String(a.data || "")).filter(Boolean);
+  const txtVals = txtValues(txt);
+  const spf = txtVals.find(v => /^v=spf1/i.test(v)) || "";
+  const providers = uniq([...providersFromText(mxVals.join(" "), EMAIL_PROVIDERS), ...providersFromText(spf, EMAIL_PROVIDERS)]);
+  const saas: string[] = [];
+  for (const v of txtVals) for (const [re, name] of SaaS_VERIFY) if (re.test(v)) saas.push(name);
+  const spfIncludes = (spf.match(/include:([^\s]+)/gi) || []).map(s => s.replace(/^include:/i, ""));
+  facts.emailProviders = providers;
+  facts.saasServices = uniq(saas);
+  for (const p of providers) addTech(facts, { name: p, category: "E-mail", source: "MX / SPF" });
+  for (const s of facts.saasServices) addTech(facts, { name: s, category: "SaaS / weryfikacja", source: "TXT" });
+  const rows: Row[] = [];
+  if (mxVals.length) rows.push({ k: "MX", v: mxVals.join(", ").slice(0, 400) });
+  if (providers.length) rows.push({ k: "Dostawca e-mail", v: providers.join(", ") });
+  if (spfIncludes.length) rows.push({ k: "SPF include", v: spfIncludes.join(", ").slice(0, 400) });
+  if (facts.saasServices.length) rows.push({ k: "Weryfikacje SaaS (TXT)", v: facts.saasServices.join(", ") });
+  const verif = txtVals.filter(v => /^(google-site-verification|ms=|atlassian-domain-verification|facebook-domain-verification|shopify-verification|stripe-verification|docusign|zoom-verification|adobe-idp|slack-domain|dropbox-domain|apple-domain|cloudflare-verify)/i.test(v));
+  if (verif.length) rows.push({ k: "Rekordy TXT (weryfikacja)", v: verif.map(v => v.slice(0, 120)).join(" · ").slice(0, 500) });
+  if (rows.length) out.push({ title: "📧 Infrastruktura e-mail / SaaS", rows });
+}
+const SRV_QUERIES: Array<{ service: string; name: string }> = [
+  { service: "SIP/TCP", name: "_sip._tcp" }, { service: "SIP/UDP", name: "_sip._udp" },
+  { service: "SIPS/TCP", name: "_sips._tcp" }, { service: "XMPP client", name: "_xmpp-client._tcp" },
+  { service: "XMPP server", name: "_xmpp-server._tcp" }, { service: "IMAP", name: "_imap._tcp" },
+  { service: "IMAPS", name: "_imaps._tcp" }, { service: "POP3", name: "_pop3._tcp" },
+  { service: "POP3S", name: "_pop3s._tcp" }, { service: "SMTP submission", name: "_submission._tcp" },
+  { service: "Autodiscover", name: "_autodiscover._tcp" }, { service: "CalDAV", name: "_caldavs._tcp" },
+  { service: "CardDAV", name: "_carddavs._tcp" }, { service: "LDAP", name: "_ldap._tcp" },
+  { service: "Kerberos", name: "_kerberos._tcp" }, { service: "KPASSWD", name: "_kpasswd._tcp" },
+  { service: "Global Catalog", name: "_gc._tcp" }, { service: "KMS/VLMC", name: "_vlmcs._tcp" },
+  { service: "SIP federation TLS", name: "_sipfederationtls._tcp" }, { service: "Minecraft", name: "_minecraft._tcp" },
+];
+async function addDnsServiceIntel(hostname: string, facts: Facts, out: Card[]): Promise<void> {
+  const results = await mapLimit(SRV_QUERIES, 6, async (q) => ({ q, d: await doh(`${q.name}.${hostname}`, "SRV") }));
+  const records: NonNullable<Facts["srvRecords"]> = [];
+  for (const { q, d } of results) {
+    for (const a of d?.Answer || []) {
+      if (Number(a.type) !== 33 || !a.data) continue;
+      const [priority, weight, port, target] = String(a.data).trim().split(/\s+/);
+      if (!target) continue;
+      records.push({
+        service: q.service, target: String(target).replace(/\.$/, ""),
+        port: Number(port) || 0, priority: Number(priority) || 0, weight: Number(weight) || 0,
+      });
+    }
+  }
+  if (records.length) {
+    facts.srvRecords = records;
+    out.push({ title: "📡 DNS SRV — odkryte usługi", rows: records.map(r => ({
+      k: r.service, v: `${r.target}:${r.port} · prio ${r.priority} · waga ${r.weight}`,
+    })) });
+  }
+  const [httpsResp, tlsaResp] = await Promise.all([
+    doh(hostname, "HTTPS"),
+    doh(`_443._tcp.${hostname}`, "TLSA"),
+  ]);
+  const https: string[] = (httpsResp?.Answer || []).filter((a: any) => Number(a.type) === 65).map((a: any) => String(a.data || "")).filter(Boolean);
+  const tlsa: string[] = (tlsaResp?.Answer || []).filter((a: any) => Number(a.type) === 52).map((a: any) => String(a.data || "")).filter(Boolean);
+  if (https.length) {
+    facts.httpsRecords = https;
+    if (https.some(h => /(^|\s|,)alpn=[^ ]*h3/i.test(h))) addTech(facts, { name: "HTTP/3 (QUIC)", category: "Protokół", source: "DNS HTTPS" });
+    if (https.some(h => /alpn=[^ ]*h2/i.test(h))) addTech(facts, { name: "HTTP/2", category: "Protokół", source: "DNS HTTPS" });
+  }
+  if (tlsa.length) facts.tlsaRecords = tlsa;
+  if (https.length || tlsa.length) {
+    const rows: Row[] = [];
+    if (https.length) rows.push({ k: "HTTPS / SVCB", v: https.slice(0, 6).join(" · ") });
+    if (tlsa.length) rows.push({ k: "TLSA (443)", v: tlsa.slice(0, 6).join(" · ") });
+    out.push({ title: "📡 DNS HTTPS / TLSA", rows });
+  }
+}
+const WELL_KNOWN_PATHS: Array<{ path: string; kind: "json" | "text" | "xml" }> = [
+  { path: "/.well-known/openid-configuration", kind: "json" },
+  { path: "/.well-known/oauth-authorization-server", kind: "json" },
+  { path: "/.well-known/change-password", kind: "text" },
+  { path: "/.well-known/assetlinks.json", kind: "json" },
+  { path: "/.well-known/apple-app-site-association", kind: "json" },
+  { path: "/sitemap.xml", kind: "xml" },
+];
+function tryParseJson(body: string): any | null {
+  const trimmed = body.trim();
+  const start = trimmed.indexOf("{");
+  const arrStart = trimmed.indexOf("[");
+  const idx = start < 0 ? arrStart : (arrStart < 0 ? start : Math.min(start, arrStart));
+  if (idx < 0) return null;
+  const slice = trimmed.slice(idx);
+  try { return JSON.parse(slice); } catch {}
+  const lastObj = Math.max(slice.lastIndexOf("}"), slice.lastIndexOf("]"));
+  if (lastObj > 0) { try { return JSON.parse(slice.slice(0, lastObj + 1)); } catch {} }
+  return null;
+}
+async function addWellKnownIntel(hostname: string, facts: Facts, out: Card[]): Promise<void> {
+  const results = await mapLimit(WELL_KNOWN_PATHS, 4, async (item) => ({ item, body: await jinaText(`https://${hostname}${item.path}`) }));
+  const found: NonNullable<Facts["wellKnown"]> = [];
+  const rows: Row[] = [];
+  for (const { item, body } of results) {
+    if (!body) continue;
+    const text = body.trim();
+    if (!text || /not found|does not exist|404/i.test(text.slice(0, 120))) continue;
+    if (item.kind === "json") {
+      const json = tryParseJson(text);
+      if (json) {
+        const detailBits: string[] = [];
+        if (json.issuer) detailBits.push(`issuer: ${json.issuer}`);
+        if (json.authorization_endpoint) detailBits.push(`authorize: ${json.authorization_endpoint}`);
+        if (json.token_endpoint) detailBits.push(`token: ${json.token_endpoint}`);
+        if (json.jwks_uri) detailBits.push(`jwks: ${json.jwks_uri}`);
+        if (Array.isArray(json.grant_types_supported)) detailBits.push(`grant: ${json.grant_types_supported.join("/")}`);
+        if (Array.isArray(json.scopes_supported)) detailBits.push(`scopes: ${json.scopes_supported.slice(0, 12).join(" ")}`);
+        if (Array.isArray(json)) {
+          for (const entry of json.slice(0, 6)) {
+            if (entry?.target?.package_name || entry?.target?.sha256_cert_fingerprints) {
+              detailBits.push(`${entry.target.package_name || "?"} [${(entry.target.sha256_cert_fingerprints || []).map((s: string) => String(s).slice(0, 16)).join(",")}]`);
+            } else if (entry?.applinks?.details) {
+              for (const d of entry.applinks.details.slice(0, 6)) detailBits.push(`${d.appID || "?"} → ${(d.paths || d.components?.map((c: any) => c["/"] ) || []).slice(0, 8).join(" ")}`);
+            }
+          }
+        }
+        found.push({ path: item.path, status: "200 JSON", detail: detailBits.join(" · ").slice(0, 600) });
+        rows.push({ k: item.path, v: detailBits.length ? detailBits.join(" · ").slice(0, 700) : "✅ JSON (bez rozpoznanych pól)" });
+        if (/openid-configuration/i.test(item.path)) addTech(facts, { name: "OpenID Connect", category: "Uwierzytelnianie", source: "well-known" });
+        if (/oauth-authorization-server/i.test(item.path)) addTech(facts, { name: "OAuth 2.0 Authorization Server", category: "Uwierzytelnianie", source: "well-known" });
+        if (/assetlinks\.json/i.test(item.path)) addTech(facts, { name: "Android App Links", category: "Aplikacja mobilna", source: "well-known" });
+        if (/apple-app-site-association/i.test(item.path)) addTech(facts, { name: "Apple Universal Links", category: "Aplikacja mobilna", source: "well-known" });
+      } else if (text.length > 2) {
+        found.push({ path: item.path, status: "200 (nie-JSON)", detail: text.slice(0, 200) });
+        rows.push({ k: item.path, v: text.slice(0, 400) });
+      }
+    } else if (item.kind === "xml") {
+      const locs = Array.from(text.matchAll(/<loc>\s*([^<\s]+)\s*<\/loc>/gi)).map(m => m[1]);
+      if (locs.length) {
+        found.push({ path: item.path, status: `200 XML (${locs.length} URL)`, detail: locs.slice(0, 10).join(", ") });
+        rows.push({ k: "sitemap.xml", v: `${locs.length} URL: ${locs.slice(0, 15).join(", ")}` });
+        facts.sitemaps = uniq([...(facts.sitemaps || []), ...locs]);
+      }
+    } else {
+      if (text.length > 2) {
+        found.push({ path: item.path, status: "200", detail: text.slice(0, 200) });
+        rows.push({ k: item.path, v: text.slice(0, 300) });
+        if (/change-password/i.test(item.path)) addTech(facts, { name: "Zmiana hasła (well-known)", category: "Bezpieczeństwo", source: "well-known" });
+      }
+    }
+  }
+  if (found.length) {
+    facts.wellKnown = found;
+    out.push({ title: "📚 Well-known — konfiguracje i assety", rows });
+  }
+}
+async function addPageLinksIntel(hostname: string | undefined, ip: string, facts: Facts, out: Card[]): Promise<void> {
+  const target = hostname ? `https://${hostname}` : `http://${ip}`;
+  const txt = await getText(`https://api.hackertarget.com/pagelinks/?q=${encodeURIComponent(target)}`, 20000);
+  if (!txt) return;
+  const raw = txt.trim();
+  if (!raw || /API count exceeded|no links found|valid key required|page not found/i.test(raw.slice(0, 140))) return;
+  const links = uniq(raw.split(/\r?\n/).map(s => s.trim()).filter(s => /^https?:\/\//i.test(s)));
+  if (!links.length) return;
+  const host = (hostname || "").toLowerCase();
+  const isInternal = (l: string) => { try { const h = new URL(l).hostname.toLowerCase(); return !!host && (h === host || h.endsWith(`.${host}`)); } catch { return false; } };
+  const internal = links.filter(isInternal);
+  const externalHosts = uniq(links.filter(l => !isInternal(l)).map(l => { try { return new URL(l).hostname; } catch { return ""; } }).filter(Boolean));
+  facts.entryPoints = uniq([...(facts.entryPoints || []), ...internal.slice(0, 60)]);
+  if (externalHosts.length) facts.externalHosts = uniq([...(facts.externalHosts || []), ...externalHosts.slice(0, 40)]);
+  const rows: Row[] = [
+    { k: "Linki na stronie", v: String(links.length) },
+    { k: "Wewnętrzne", v: internal.slice(0, 30).join(" · ") || "—" },
+    { k: "Zewnętrzne hosty", v: externalHosts.slice(0, 30).join(", ") || "—" },
+  ];
+  out.push({ title: "🕸️ HackerTarget — linki / punkty wejścia", rows });
+}
+const EOL_SLUGS: Record<string, string> = {
+  "nginx": "nginx", "apache http server": "apache-http-server", "apache": "apache-http-server",
+  "php": "php", "wordpress": "wordpress", "drupal": "drupal", "joomla": "joomla",
+  "laravel": "laravel", "symfony": "symfony", "django": "django", "ruby on rails": "rails",
+  "node.js": "nodejs", "nodejs": "nodejs", "express.js": "express", "next.js": "nextjs",
+  "react": "react", "angular": "angular", "vue.js": "vue", "jquery": "jquery",
+  "mysql": "mysql", "mariadb": "mariadb", "postgresql": "postgresql", "redis": "redis",
+  "mongodb": "mongodb", "elasticsearch": "elasticsearch", "kubernetes": "kubernetes",
+  "docker": "docker-engine", "openssl": "openssl", "apache tomcat": "tomcat", "tomcat": "tomcat",
+  "caddy": "caddy", "apache kafka": "apache-kafka", "apache cassandra": "apache-cassandra",
+  "apache activemq": "apache-activemq", "apache subversion": "apache-subversion",
+  "python": "python", "ruby": "ruby", "magento": "magento", "phpmyadmin": "phpmyadmin",
+};
+function versionParts(v?: string): number[] {
+  return String(v || "").split(/[^\d]+/).filter(Boolean).slice(0, 4).map(n => Number(n) || 0);
+}
+function cmpVersion(a: string, b: string): number {
+  const pa = versionParts(a), pb = versionParts(b);
+  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+    const d = (pa[i] || 0) - (pb[i] || 0);
+    if (d) return d;
+  }
+  return 0;
+}
+async function addEolIntel(facts: Facts, out: Card[]): Promise<void> {
+  const picked = new Map<string, { slug: string; label: string; version: string }>();
+  for (const t of facts.technologies || []) {
+    if (!t.version) continue;
+    const slug = EOL_SLUGS[t.name.toLowerCase().trim()];
+    if (!slug || picked.has(slug)) continue;
+    picked.set(slug, { slug, label: t.name, version: t.version });
+  }
+  const items = Array.from(picked.values()).slice(0, 8);
+  if (!items.length) return;
+  const results = await mapLimit(items, 4, async (item) => ({ item, data: await getJson(`https://endoflife.date/api/${item.slug}.json`) }));
+  const rows: Row[] = [];
+  let eolCount = 0;
+  for (const { item, data } of results) {
+    if (!Array.isArray(data) || !data.length) continue;
+    const vp = versionParts(item.version);
+    if (!vp.length) continue;
+    const cycle = data.find((c: any) => {
+      const cp = versionParts(String(c.cycle));
+      return cp.length && vp.length && cp[0] === vp[0] && (cp[1] ?? vp[1]) === (vp[1] ?? cp[1]);
+    }) || data.find((c: any) => String(c.cycle).startsWith(String(vp[0])));
+    if (!cycle) continue;
+    const bits: string[] = [];
+    const eol = cycle.eol;
+    const eolDays = typeof eol === "string" ? daysUntil(eol) : undefined;
+    if (eol === true) { bits.push(`cykl ${cycle.cycle}: 🔴 EOL`); eolCount++; }
+    else if (typeof eol === "string") {
+      if (eolDays !== undefined && eolDays < 0) { bits.push(`cykl ${cycle.cycle}: 🔴 EOL od ${eol}`); eolCount++; }
+      else bits.push(`cykl ${cycle.cycle}: EOL ${eol}${eolDays !== undefined ? ` (za ${eolDays} dni)` : ""}`);
+    } else bits.push(`cykl ${cycle.cycle}: ✅ wspierana`);
+    if (cycle.latest && cmpVersion(cycle.latest, item.version) > 0) bits.push(`nowsza łatka: ${cycle.latest}`);
+    rows.push({ k: `${item.label} ${item.version}`, v: bits.join(" · ") });
+  }
+  if (rows.length) {
+    if (eolCount) addRisk(facts, `EOL×${eolCount}`);
+    out.push({ title: "🗓️ End-of-Life / aktualność wersji (endoflife.date)", rows });
+  }
+}
+async function addZoneTransferIntel(hostname: string, facts: Facts, out: Card[]): Promise<void> {
+  const txt = await getText(`https://api.hackertarget.com/zonetransfer/?q=${encodeURIComponent(hostname)}`, 30000);
+  if (!txt) return;
+  if (/API count exceeded|valid key required|quota/i.test(txt.slice(0, 160))) return;
+  const lines = txt.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+  const records = lines.filter(l => !l.startsWith(";") && /^(?:\S+\s+){3,}/.test(l));
+  if (!records.length) {
+    if (/Transfer failed/i.test(txt)) out.push({ title: "🔐 AXFR — transfer strefy DNS", rows: [{ k: "Wynik", v: "✅ transfer strefy odrzucony (poprawnie)" }] });
+    return;
+  }
+  facts.zoneTransfer = records.slice(0, 250);
+  addRisk(facts, "AXFR otwarty");
+  out.push({ title: "🔐 AXFR — transfer strefy DNS", rows: [
+    { k: "Wynik", v: `🔴 Otwarty transfer strefy — ${records.length} rekordów` },
+    { k: "Rekordy (próbka)", v: records.slice(0, 40).join(" · ").slice(0, 900) },
+  ]});
+}
+async function addTlsIntel(hostname: string | undefined, ip: string, facts: Facts, out: Card[]): Promise<void> {
+  const target = hostname || ip;
+  const d = await getJson(`https://crt.sh/?q=${encodeURIComponent(target)}&output=json`);
+  if (!Array.isArray(d) || !d.length) return;
+  const certs = d.filter((x: any) => x.not_after).sort((a: any, b: any) => Date.parse(b.not_after) - Date.parse(a.not_after));
+  const latest = certs[0];
+  if (!latest) return;
+  const names = uniq(String(latest.name_value || "").split(/\r?\n/).map((s: string) => s.trim()).filter(Boolean));
+  facts.tlsLatest = { issuer: latest.issuer_name, commonName: latest.common_name, notBefore: latest.not_before, notAfter: latest.not_after, names };
+  const days = daysUntil(latest.not_after);
+  if (days !== undefined && days < 0) addRisk(facts, "Certyfikat wygasł");
+  else if (days !== undefined && days < 21) addRisk(facts, "Certyfikat wkrótce wygasa");
+  if (latest.issuer_name && !/Not Found/i.test(String(latest.issuer_name))) {
+    const issuer = String(latest.issuer_name).replace(/^.*?CN=/, "").replace(/,.*$/, "");
+    addTech(facts, { name: `TLS: ${issuer}`, category: "Certyfikat", source: "crt.sh" });
+  }
+  out.push({ title: "📜 TLS — certyfikat (crt.sh)", rows: [
+    { k: "CN", v: latest.common_name || "—" },
+    { k: "Wystawca", v: latest.issuer_name || "—" },
+    { k: "Ważny od", v: latest.not_before || "—" },
+    { k: "Ważny do", v: `${latest.not_after || "—"}${days !== undefined ? ` (za ${days} dni)` : ""}` },
+    { k: "SAN", v: names.slice(0, 30).join(", ") || "—" },
+  ]});
+}
+function addTechnologiesCard(facts: Facts, out: Card[]): void {
+  const techs = (facts.technologies || []).filter(t => t.name);
+  if (!techs.length) return;
+  const byCat = new Map<string, Tech[]>();
+  for (const t of techs) {
+    const c = t.category || "Inne";
+    if (!byCat.has(c)) byCat.set(c, []);
+    byCat.get(c)!.push(t);
+  }
+  const fmt = (t: Tech) => `${t.name}${t.version ? ` ${t.version}` : ""}`;
+  const rows: Row[] = [{ k: "Wykryte technologie", v: String(techs.length) }];
+  for (const [cat, list] of Array.from(byCat.entries()).sort((a, b) => a[0].localeCompare(b[0]))) {
+    rows.push({ k: cat, v: uniq(list.map(fmt)).sort().join(", ").slice(0, 500) });
+  }
+  out.push({ title: "🧩 Aplikacje / technologie i wersje", rows });
+}
 function buildSummary(f: Facts): Card | null {
   const rows: Row[] = [];
   const add = (k: string, v: unknown) => { if (v === undefined || v === null || v === "") return; rows.push({ k, v: String(v) }); };
@@ -1855,13 +2413,29 @@ function buildSummary(f: Facts): Card | null {
     riskBits.push(`${f.riskScore}/100 ${"█".repeat(n)}${"░".repeat(10 - n)}`);
   }
   add("Ryzyko", riskBits.join(" · "));
-  add("AbuseIPDB", f.abuseipdbScore !== undefined ? `${f.abuseipdbScore}% · ${f.abuseipdbReports ?? 0} raportów` : undefined);
   add("Blacklisty", f.dnsblListed?.length ? `🔴 ${f.dnsblListed.length} (${f.dnsblListed.slice(0, 3).join(", ")}${f.dnsblListed.length > 3 ? "…" : ""})` : "✅ brak");
-  add("Malware URL (URLhaus)", f.urlhausUrls?.length ? `🔴 ${f.urlhausUrls.length}` : undefined);
-  add("IOC (ThreatFox)", f.threatfoxIocs?.length ? `🔴 ${f.threatfoxIocs.length}` : undefined);
-  add("Otwarte porty", (f.openPorts || []).join(", "));
-  add("CVE", (f.cves || []).slice(0, 20).join(", "));
-  add("CPE", (f.cpes || []).slice(0, 5).join(", "));
+  const techs = f.technologies || [];
+  if (techs.length) {
+    const withVer = techs.filter(t => t.version);
+    const top = techs.slice(0, 12).map(t => `${t.name}${t.version ? ` ${t.version}` : ""}`);
+    add("Technologie", `${techs.length} (${withVer.length} z wersją): ${top.join(", ")}${techs.length > top.length ? " …" : ""}`);
+  }
+  if (f.serverHeader || f.poweredBy) add("Banner HTTP", [f.serverHeader, f.poweredBy].filter(Boolean).join(" · "));
+  add("Tytuł strony", f.httpTitle);
+  add("Final URL", f.httpFinalUrl);
+  add("Metody HTTP", f.httpMethods?.join(", "));
+  add("WAF / CDN", f.waf);
+  add("Security headers", f.securityScore !== undefined ? `${f.securityScore}% (${(f.securityHeadersFound || []).length}/8)${f.securityHeadersMissing?.length ? ` · brak: ${f.securityHeadersMissing.slice(0, 4).join(", ")}` : ""}` : undefined);
+  add("Flagi cookie", f.cookieIssues?.length ? `⚠️ ${f.cookieIssues.slice(0, 4).join(" · ")}` : undefined);
+  add("SRV", f.srvRecords?.length ? f.srvRecords.map(r => `${r.service}→${r.target}:${r.port}`).join(", ") : undefined);
+  add("Well-known", f.wellKnown?.length ? f.wellKnown.map(w => w.path).join(", ") : undefined);
+  add("AXFR", f.zoneTransfer?.length ? `🔴 otwarty transfer strefy (${f.zoneTransfer.length} rekordów)` : undefined);
+  add("Otwarte porty", (f.openPorts || []).length ? `${f.openPorts!.length}: ${f.openPorts!.join(", ")}` : undefined);
+  add("Usługi portów", (f.portDetails || []).slice(0, 16).map(p => `${p.port} ${p.service}`).join(", ") || undefined);
+  add("CVE", (f.cves || []).length ? `${f.cves!.length}: ${f.cves!.slice(0, 20).join(", ")}${f.cves!.length > 20 ? " …" : ""}` : undefined);
+  add("🔥 CISA KEV", f.kevCves?.length ? `${f.kevCves.length}: ${f.kevCves.join(", ")}` : undefined);
+  add("CVE z CPE", f.cpeCveCount ? `${f.cpeCveCount} (dopasowane do aplikacji)` : undefined);
+  add("CPE", (f.cpes || []).length ? `${f.cpes!.length}: ${f.cpes!.slice(0, 5).join(", ")}` : undefined);
   add("Domeny na IP", f.reverseIpCount);
   add("Pulsy OTX", f.otxPulses);
   add("PeeringDB IX / facility", f.peeringIx !== undefined || f.peeringFac !== undefined ? `${f.peeringIx ?? "—"} / ${f.peeringFac ?? "—"}` : undefined);
@@ -1872,7 +2446,12 @@ function buildSummary(f: Facts): Card | null {
   add("DNS provider", f.dnsProvider);
   add("Nameservery", (f.nameservers || []).join(", "));
   add("E-mail security", f.emailSecurity);
+  add("Dostawca e-mail", f.emailProviders?.length ? f.emailProviders.join(", ") : undefined);
+  add("SaaS / weryfikacje", f.saasServices?.length ? f.saasServices.join(", ") : undefined);
+  add("Zewnętrzne hosty (linki)", f.externalHosts?.length ? f.externalHosts.slice(0, 20).join(", ") : undefined);
   add("Certyfikaty CT", f.certCount);
+  add("TLS wystawca", f.tlsLatest?.issuer);
+  add("TLS ważny do", f.tlsLatest?.notAfter);
   add("Wayback URL-e", f.waybackUrls?.length);
   add("Źródła geo", f._geoSources);
   return rows.length ? { title: "🎯 Podsumowanie celu", rows } : null;
@@ -1880,13 +2459,15 @@ function buildSummary(f: Facts): Card | null {
 function buildPriorities(f: Facts): Card | null {
   const rows: Row[] = [];
   const add = (k: string, v: string) => rows.push({ k, v });
-  if (f.urlhausUrls?.length) add("🔴 Malware hosting (URLhaus)", `${f.urlhausUrls.length} złośliwych URL — ${f.urlhausUrls.slice(0, 3).join(", ")}`);
-  if (f.threatfoxIocs?.length) add("🔴 IOC malware (ThreatFox)", `${f.threatfoxIocs.length} IOC: ${f.threatfoxIocs.slice(0, 3).map(i => i.malware).join(", ")}`);
   if (f.takeoverCandidates?.length) add("🔴 Subdomain takeover", `Kandydaci: ${f.takeoverCandidates.join(", ")}`);
+  if (f.zoneTransfer?.length) add("🔴 AXFR", `Otwarty transfer strefy DNS — ${f.zoneTransfer.length} rekordów`);
+  if (f.kevCves?.length) add("🔴 CISA KEV", `${f.kevCves.length} aktywnie wykorzystywanych CVE: ${f.kevCves.join(", ")}`);
   if (f.cves?.length) add("🔴 Podatności", `${f.cves.length} CVE${f.epssMax !== undefined ? `, max EPSS ${(f.epssMax * 100).toFixed(2)}%${f.epssCve ? ` (${f.epssCve})` : ""}` : ""}`);
+  if (f.cpeCveCount) add("🔴 CVE per aplikacja", `${f.cpeCveCount} CVE dopasowanych po CPE/wersji — sprawdź kartę CPE→NVD/CIRCL`);
+  if (f.cookieIssues?.length) add("🟠 Cookies", `${f.cookieIssues.length} problemów z flagami: ${f.cookieIssues.slice(0, 4).join(" · ")}`);
+  if (f.httpMethods?.some(m => ["PUT", "DELETE", "TRACE", "CONNECT"].includes(m))) add("🟠 Metody HTTP", `Włączone ryzykowne metody: ${f.httpMethods.filter(m => ["PUT", "DELETE", "TRACE", "CONNECT"].includes(m)).join(", ")}`);
   if (f.riskyServices?.length) add("🔴 Ekspozycja usług", `Sprawdź: ${f.riskyServices.join(", ")}`);
   if (f.dnsblListed?.length) add("🔴 Blacklisty", f.dnsblListed.join(", "));
-  if (f.abuseipdbScore !== undefined && f.abuseipdbScore >= 25) add("🔴 AbuseIPDB", `${f.abuseipdbScore}% — ${f.abuseipdbReports ?? 0} raportów`);
   if (f.spamAppears && f.spamAppears > 0) add("🟠 StopForumSpam", `${f.spamAppears}× zgłoszeń spam`);
   if (f.dmarcPolicy && /^(none|brak)/i.test(f.dmarcPolicy)) add("🟠 E-mail", `DMARC: ${f.dmarcPolicy}`);
   if (f.spfPolicy && /^\+/.test(f.spfPolicy)) add("🟠 E-mail", "SPF +all — polityka permisywna");
@@ -1896,10 +2477,78 @@ function buildPriorities(f: Facts): Card | null {
   if (f.bgpMoas) add("🟡 BGP", `MOAS — ${(f.bgpOrigins || []).join(", ")}`);
   if (f.torRelay) add("🟡 Tor", `Relay/exit: ${f.torRelay}`);
   if (f.certExpired && f.certExpired > 0) add("🟡 Certyfikaty", `${f.certExpired} wygasłych w CT`);
+  if (f.securityScore !== undefined && f.securityScore < 50) add("🟡 Nagłówki bezpieczeństwa", `${f.securityScore}% — brak: ${(f.securityHeadersMissing || []).join(", ")}`);
+  const techsWithVer = (f.technologies || []).filter(t => t.version);
+  if (techsWithVer.length) add("🟡 Wersje aplikacji", techsWithVer.map(t => `${t.name} ${t.version}`).slice(0, 12).join(", "));
+  if (f.emailProviders?.length) add("ℹ️ E-mail", f.emailProviders.join(", "));
   if (f.risk?.length) add("Charakterystyka", f.risk.join(", "));
   if (f.commonSubdomains?.length) add("Rekonesans", `${f.commonSubdomains.length} common subdomen`);
   if (f.waybackUrls?.length) add("Rekonesans", `${f.waybackUrls.length} historycznych URL w Wayback`);
+  if (f.srvRecords?.length) add("Rekonesans", `${f.srvRecords.length} rekordów SRV: ${f.srvRecords.slice(0, 8).map(r => `${r.service}→${r.target}:${r.port}`).join(", ")}`);
+  if (f.wellKnown?.length) add("Rekonesans", `Well-known: ${f.wellKnown.map(w => w.path).join(", ")}`);
   return rows.length ? { title: "🧭 Priorytety (dane pasywne)", rows } : null;
+}
+function buildAttackSurface(f: Facts): Card | null {
+  const rows: Row[] = [];
+  const add = (k: string, v: unknown) => { if (v === undefined || v === null || v === "") return; rows.push({ k, v: String(v) }); };
+  add("Cel", [f.hostname, f.ip].filter(Boolean).join(" / "));
+  if (f.openPorts?.length) {
+    const svc = f.openPorts.map(p => {
+      const detail = f.portDetails?.find(d => d.port === p);
+      return `${p}${PORT_SERVICES[p] ? `/${PORT_SERVICES[p]}` : ""}${detail?.product ? ` (${detail.product}${detail.version ? ` ${detail.version}` : ""})` : ""}`;
+    });
+    add("Porty / usługi", svc.join(", "));
+  }
+  add("Final URL", f.httpFinalUrl);
+  add("Tytuł strony", f.httpTitle);
+  add("Metody HTTP", f.httpMethods?.join(", "));
+  add("Serwer WWW", f.serverHeader);
+  add("X-Powered-By", f.poweredBy);
+  add("WAF / CDN", f.waf);
+  const versions = (f.technologies || []).filter(t => t.version).map(t => `${t.name} ${t.version}`);
+  add("Wersje aplikacji", versions.slice(0, 24).join(", "));
+  if (f.cookieIssues?.length) add("⚠️ Słabe flagi cookie", f.cookieIssues.join(" · "));
+  if (f.securityHeadersMissing?.length) add("Brakujące nagłówki", f.securityHeadersMissing.join(", "));
+  if (f.srvRecords?.length) add("SRV (usługi)", f.srvRecords.map(r => `${r.service} → ${r.target}:${r.port}`).join(" · "));
+  if (f.httpsRecords?.length) add("HTTPS / SVCB", f.httpsRecords.slice(0, 4).join(" · "));
+  if (f.tlsaRecords?.length) add("TLSA", f.tlsaRecords.slice(0, 4).join(" · "));
+  if (f.wellKnown?.length) add("Well-known", f.wellKnown.map(w => `${w.path}${w.detail ? `: ${w.detail}` : ""}`).join(" · ").slice(0, 700));
+  if (f.zoneTransfer?.length) add("🔴 AXFR", `Otwarty transfer strefy DNS (${f.zoneTransfer.length} rekordów)`);
+  if (f.entryPoints?.length) add("Punkty wejścia", f.entryPoints.slice(0, 30).join(", "));
+  if (f.externalHosts?.length) add("Zewnętrzne hosty", f.externalHosts.slice(0, 30).join(", "));
+  if (f.commonSubdomains?.length) add("Subdomeny (common)", f.commonSubdomains.slice(0, 30).map(s => `${s.name}${s.ips?.length ? ` (${s.ips.join("/")})` : ""}${s.dangling ? " ⚠️ dangling" : ""}`).join(", "));
+  if (f.cpes?.length) add("CPE", f.cpes.slice(0, 12).join(", "));
+  if (f.cveDetails?.length) {
+    const top = [...f.cveDetails].sort((a, b) => (b.kev ? 1 : 0) - (a.kev ? 1 : 0) || (b.cvss || 0) - (a.cvss || 0) || (b.epss || 0) - (a.epss || 0));
+    add("CVE (top)", top.slice(0, 12).map(c => `${c.id}${c.kev ? " 🔥KEV" : ""}${c.cvss ? ` CVSS ${c.cvss}` : ""}${c.epss !== undefined ? ` EPSS ${(c.epss * 100).toFixed(1)}%` : ""}`).join(" · "));
+  }
+  return rows.length > 1 ? { title: "🗺️ Attack surface — dla pentestera", rows } : null;
+}
+function buildCveLinks(f: Facts): Card | null {
+  const ids = uniq([...(f.cveDetails || []).map(c => c.id), ...(f.cves || [])]).slice(0, 25);
+  if (!ids.length) return null;
+  const links: string[] = [];
+  const add = (label: string, url: string) => links.push(`<a class="ext" href="${esc(url)}" target="_blank" rel="noopener noreferrer">${esc(label)}</a>`);
+  for (const id of ids.slice(0, 12)) {
+    const meta = f.cveDetails?.find(c => c.id === id);
+    const isKev = meta?.kev;
+    add(`${id}${isKev ? " 🔥" : ""} (NVD)`, `https://nvd.nist.gov/vuln/detail/${id}`);
+    add(`${id} (CVE.org)`, `https://www.cve.org/CVERecord?id=${id}`);
+    add(`${id} (Exploit-DB)`, `https://www.exploit-db.com/search?cve=${encodeURIComponent(id)}`);
+    add(`${id} (GitHub PoC)`, `https://github.com/search?q=${encodeURIComponent(id + " PoC exploit")}&type=repositories`);
+  }
+  if (f.cveDetails?.some(c => c.refs?.length)) {
+    const interesting = f.cveDetails
+      .flatMap(c => (c.refs || []).filter(r => /github|exploit-db|packetstorm|vulncheck|rapid7|tenable|zerodayinitiative|securityfocus|advisories|poc|exploit/i.test(r)).map(r => ({ cve: c.id, url: r })))
+      .slice(0, 10);
+    for (const ref of interesting) {
+      let host = ref.url;
+      try { host = new URL(ref.url).hostname; } catch {}
+      add(`${ref.cve} (${host})`, ref.url);
+    }
+  }
+  if (f.kevCves?.length) add("CISA KEV — szukaj", "https://www.cisa.gov/known-exploited-vulnerabilities-catalog");
+  return { title: "🔗 CVE — źródła i PoC", rows: [{ k: "Otwórz", v: links.join(" · "), html: true }] };
 }
 function buildLinks(f: Facts): Card {
   const links: string[] = [];
@@ -1945,8 +2594,7 @@ async function scan(raw: string) {
   let target = raw.trim();
   try { if (/^https?:\/\//i.test(target)) target = new URL(target).hostname; } catch {}
   if (!target) {
-    const d = await getJson("https://ipapi.co/json/");
-    target = d?.ip || "";
+    target = await getOwnIp();
   }
   let hostname = "";
   if (target && !isIP(target)) {
@@ -1976,21 +2624,23 @@ async function scan(raw: string) {
     addBgpViewIntel(ip, facts, cards),
     addIpQueryIntel(ip, facts, cards),
     addOtxIntel(ip, facts, cards),
-    addAbuseIpdbIntel(ip, facts, cards),
     addIpapiIsIntel(ip, facts, cards),
     addReverseIpIntel(ip, facts, cards),
-    addUrlhausIntel(ip, hostname || undefined, facts, cards),
-    addThreatFoxIntel(ip, hostname || undefined, facts, cards),
     addDnsblIntel(ip, hostname || undefined, facts, cards),
     addStopForumSpamIntel(ip, facts, cards),
     addTorRelayIntel(ip, facts, cards),
+    addHttpHeadersIntel(hostname || undefined, ip, facts, cards),
+    addWhatWebIntel(hostname || undefined, ip, facts, cards),
+    addPageLinksIntel(hostname || undefined, ip, facts, cards),
     probeShodan(ip, facts, cards),
     probeTorExit(ip, facts, cards),
   ]);
   step(60, "Analiza portów i podatności…");
   if (facts.openPorts?.length) addPortIntel(facts, cards);
+  step(64, "Dopasowanie CVE do wykrytych aplikacji (CPE→NVD)…");
+  await addCpeCveIntel(facts, cards).catch(() => {});
   if (facts.cves?.length) {
-    step(70, "Wzbogacanie CVE (CVSS / EPSS)…");
+    step(72, "Wzbogacanie CVE (CVSS / EPSS)…");
     await addCveEnrichment(facts, cards).catch(() => {});
   }
   if (hostname) {
@@ -1998,9 +2648,14 @@ async function scan(raw: string) {
     await Promise.allSettled([
       addDomainIntel(hostname, facts, cards),
       addEmailSecurityIntel(hostname, facts, cards),
+      addEmailInfraIntel(hostname, facts, cards),
       addCertificateTransparency(hostname, facts, cards),
+      addTlsIntel(hostname, ip, facts, cards),
       addCommonSubdomains(hostname, facts, cards),
       addRobotsSecurityTxt(hostname, facts, cards),
+      addDnsServiceIntel(hostname, facts, cards),
+      addWellKnownIntel(hostname, facts, cards),
+      addZoneTransferIntel(hostname, facts, cards),
       addOtxDomainIntel(hostname, facts, cards),
       addWaybackIntel(hostname, facts, cards),
     ]);
@@ -2010,13 +2665,21 @@ async function scan(raw: string) {
     step(92, "PeeringDB…");
     await addPeeringDb(facts.asn, facts, cards).catch(() => {});
   }
+  step(94, "Weryfikacja EOL / aktualności wersji…");
+  await addEolIntel(facts, cards).catch(() => {});
+  step(95, "Porządkowanie technologii…");
+  addTechnologiesCard(facts, cards);
   step(96, "Podsumowanie…");
   const summary = buildSummary(facts);
+  const attackSurface = buildAttackSurface(facts);
   const priorities = buildPriorities(facts);
+  const cveLinks = buildCveLinks(facts);
   const sorted = categorize(cards);
   const finalCards: Card[] = [];
   if (summary) finalCards.push(summary);
+  if (attackSurface) finalCards.push(attackSurface);
   if (priorities) finalCards.push(priorities);
+  if (cveLinks) finalCards.push(cveLinks);
   finalCards.push(...sorted);
   finalCards.push(buildLinks(facts));
   renderCards(finalCards);
