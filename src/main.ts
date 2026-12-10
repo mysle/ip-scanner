@@ -2386,9 +2386,9 @@ async function addHttpHeadersIntel(hostname: string | undefined, ip: string, fac
       const [pair = "", ...attrs] = cookie.split(";");
       const name = pair.split("=", 1)[0].trim();
       return `${name}=${attrs.map(attr => attr.trim()).join("; ")}`;
-    }).map(line => `  ${line}`).join("\n`)
-    : values(key).map(value => `  ${value}`).join("\n`)
-  ).join("\n`);
+    }).map(line => `  ${line}`).join("\n")
+    : values(key).map(value => `  ${value}`).join("\n")
+  ).join("\n");
   rows.push({ k: "Pełna odpowiedź — nagłówki (wartości cookies ukryte)", v: displayHeaders.slice(0, 12_000) + (displayHeaders.length > 12_000 ? "\n… obcięto długi wynik" : "") });
   out.push({ title: "🧩 Nagłówki HTTP / aplikacja", rows });
 }
