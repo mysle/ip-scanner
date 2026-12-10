@@ -46,6 +46,10 @@
     .val a.ext:hover { color:#fff; border-bottom-color:#fff; }
     .copy-btn { margin-left:8px; padding:3px 8px; border:1px solid #28613a; border-radius:6px; background:#0b160e; color:#9af7a6; font:12px system-ui,sans-serif; cursor:pointer; }
     .copy-btn:hover { background:#17321d; color:#fff; }
+    .dns-card .row { display:grid; grid-template-columns:minmax(150px, 0.32fr) minmax(0, 1fr); align-items:start; gap:14px; }
+    .dns-card .val { text-align:left; line-height:1.55; }
+    .dns-card .key { white-space:normal; }
+    @media (max-width: 600px) { .dns-card .row { grid-template-columns:1fr; gap:2px; } }
   </style>
 </head>
 <body>

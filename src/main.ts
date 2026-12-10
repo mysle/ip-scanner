@@ -221,7 +221,11 @@ async function mapLimit<T, R>(items: T[], limit: number, fn: (item: T, index: nu
   return results;
 }
 async function doh(name: string, type: string): Promise<any | null> {
-  return getJson(`https://dns.google/resolve?name=${encodeURIComponent(name)}&type=${encodeURIComponent(type)}`);
+  const query = `name=${encodeURIComponent(name)}&type=${encodeURIComponent(type)}`;
+  const google = await getJson(`https://dns.google/resolve?${query}`);
+  if (google) return { ...google, _resolver: "Google Public DNS" };
+  const cloudflare = await getJson(`https://cloudflare-dns.com/dns-query?${query}`, { headers: { accept: "application/dns-json" } });
+  return cloudflare ? { ...cloudflare, _resolver: "Cloudflare DNS (awaryjnie)" } : null;
 }
 function txtValues(response: any): string[] {
   return (response?.Answer || [])
@@ -572,6 +576,7 @@ function renderCards(cards: Card[]) {
   for (const c of cards) {
     const card = document.createElement("div");
     card.className = "card";
+    if (c.title === "🌐 DNS — rekordy domeny") card.classList.add("dns-card");
     if (c.title === "Mapa") {
       card.innerHTML = `<h3>${esc(c.title)}</h3>` + c.rows.map(r => `<div class="map">${r.v}</div>`).join("");
     } else {
@@ -1617,41 +1622,86 @@ async function addDomainIntel(hostname: string, facts: Facts, out: Card[]): Prom
   const unavailable: string[] = [];
   const typeCodes: Record<string, number> = { A: 1, AAAA: 28, CNAME: 5, MX: 15, TXT: 16, NS: 2, CAA: 257, SOA: 6, DS: 43, DNSKEY: 48 };
   const statusNames: Record<number, string> = { 0: "NOERROR", 1: "FORMERR", 2: "SERVFAIL", 3: "NXDOMAIN", 4: "NOTIMP", 5: "REFUSED" };
-  const ttl = (a: any) => Number.isFinite(Number(a.TTL)) ? ` · TTL ${a.TTL}s` : "";
+  const ttl = (a: any) => {
+    const seconds = Number(a.TTL);
+    if (!Number.isFinite(seconds)) return "";
+    const human = seconds >= 86400 ? `${(seconds / 86400).toFixed(seconds % 86400 ? 1 : 0)} d` : seconds >= 3600 ? `${(seconds / 3600).toFixed(seconds % 3600 ? 1 : 0)} h` : seconds >= 60 ? `${(seconds / 60).toFixed(seconds % 60 ? 1 : 0)} min` : `${seconds} s`;
+    return ` · cache ${human} (${seconds} s)`;
+  };
+  const dnssecInfo = answers.find(r => r)?.AD === true ? "AD: resolver potwierdził podpis DNSSEC" : "AD: resolver nie potwierdził podpisu DNSSEC";
+  const meta = answers.find(r => r);
+  const rcode = meta ? (statusNames[Number(meta.Status)] || `DNS status ${meta.Status}`) : "brak odpowiedzi";
+  const dnsTargets: string[] = [];
   for (let i = 0; i < types.length; i++) {
     const type = types[i];
     const response = answers[i];
-    const vals = (response?.Answer || []).filter((a: any) => Number(a.type) === typeCodes[type] && Boolean(a.data)).map((a: any) => {
+    const records = (response?.Answer || []).filter((a: any) => Number(a.type) === typeCodes[type] && Boolean(a.data));
+    const vals = records.map((a: any) => {
       const data = String(a.data).trim();
       let detail = data;
       if (type === "MX") {
         const m = /^(\d+)\s+(.+)$/.exec(data);
-        if (m) detail = `priorytet ${m[1]} · ${m[2].replace(/\.$/, "")}`;
-      } else if (type === "NS" || type === "CNAME") detail = data.replace(/\.$/, "");
+        if (m) {
+          const target = m[2].replace(/\.$/, "");
+          detail = `priorytet ${m[1]} · host ${target}`;
+          dnsTargets.push(target);
+        }
+      } else if (type === "NS" || type === "CNAME") {
+        detail = data.replace(/\.$/, "");
+        dnsTargets.push(detail);
+      }
       else if (type === "CAA") {
         const m = /^(\d+)\s+(\S+)\s+"?([^\"]+)"?$/.exec(data);
-        if (m) detail = `flaga ${m[1]} · ${m[2]} · ${m[3]}`;
+        if (m) detail = `${m[2]} · ${m[3]} · flaga ${m[1]}${Number(m[1]) & 128 ? " · bit krytyczny" : ""}`;
       } else if (type === "SOA") {
         const p = data.split(/\s+/);
-        if (p.length >= 7) detail = `primary ${p[0]} · kontakt ${p[1]} · serial ${p[2]} · refresh ${p[3]}s · retry ${p[4]}s · expire ${p[5]}s · minimum ${p[6]}s`;
+        if (p.length >= 7) detail = `primary ${p[0].replace(/\.$/, "")} · kontakt ${p[1].replace(/\.$/, "")} · serial ${p[2]} · refresh ${p[3]} s · retry ${p[4]} s · expire ${p[5]} s · minimum ${p[6]} s`;
+      } else if (type === "DS") {
+        const p = data.split(/\s+/);
+        if (p.length >= 4) detail = `key tag ${p[0]} · alg ${p[1]} · digest typ ${p[2]} · ${p[3]}`;
+      } else if (type === "DNSKEY") {
+        const p = data.split(/\s+/);
+        if (p.length >= 4) {
+          const alg: Record<string, string> = { "8": "RSA/SHA-256", "10": "RSA/SHA-512", "13": "ECDSA P-256/SHA-256", "14": "ECDSA P-384/SHA-384", "15": "Ed25519", "16": "Ed448" };
+          const role = Number(p[0]) & 1 ? "KSK / Zone Key" : "ZSK / Zone Key";
+          detail = `${role} · ${alg[p[2]] || `algorytm ${p[2]}`} · klucz publiczny ${p[3].length} znaków base64`;
+        }
       } else if (type === "TXT") detail = data.replace(/^"|"$/g, "").replace(/"\s+"/g, "");
-      return `${detail}${ttl(a)}`;
+      return { data, detail: `${detail}${ttl(a)}` };
     });
-    if (vals.length) dnsRows.push({ k: `${type} · ${vals.length}`, v: vals.join(" | ").slice(0, 900) });
+    if (vals.length) vals.forEach((value: { data: string; detail: string }, index: number) => dnsRows.push({
+      k: `${type}${vals.length > 1 ? ` · ${index + 1}/${vals.length}` : ""}`,
+      v: value.detail,
+      copyText: value.data.replace(/^"|"$/g, "").replace(/"\s+"/g, ""),
+    }));
     else if (!response) unavailable.push(type);
     else if (response.Status === 0) noData.push(type);
     else dnsRows.push({ k: type, v: `${statusNames[Number(response.Status)] || `DNS status ${response.Status}`}${response.Comment ? ` · ${String(response.Comment).slice(0, 180)}` : ""}` });
-    if (type === "NS" && vals.length && !facts.nameservers?.length) {
-      const ns = (response?.Answer || []).map((a: any) => String(a.data || "").replace(/\.$/, "")).filter(Boolean);
+    if (type === "NS" && records.length && !facts.nameservers?.length) {
+      const ns = records.map((a: any) => String(a.data || "").replace(/\.$/, "")).filter(Boolean);
       facts.nameservers = ns;
       facts.dnsProvider = detectDnsProvider(ns);
     }
   }
   if (noData.length) dnsRows.push({ k: "Brak rekordu", v: `${noData.join(", ")} · odpowiedź NOERROR (brak danych tego typu)` });
   if (unavailable.length) dnsRows.push({ k: "Brak odpowiedzi", v: `${unavailable.join(", ")} · resolver nie zwrócił odpowiedzi` });
+  const rrtypes: string[] = [];
+  if (meta?.RD) rrtypes.push("RD recursion desired");
+  if (meta?.RA) rrtypes.push("RA recursion available");
   if (dnsRows.length) {
-    dnsRows.unshift({ k: "Zapytanie", v: `${hostname} · resolver Google DNS · TTL pokazuje czas cache odpowiedzi` });
+    dnsRows.unshift({ k: "Odpowiedź resolvera", v: `${rcode} · ${meta?._resolver || "resolver publiczny"} · ${dnssecInfo}${rrtypes.length ? ` · ${rrtypes.join(" · ")}` : ""}` });
+    dnsRows.unshift({ k: "Badana nazwa", v: hostname });
     out.push({ title: "🌐 DNS — rekordy domeny", rows: dnsRows });
+  }
+  const mailAndNsHosts = uniq(dnsTargets.map(h => h.replace(/\.$/, "").toLowerCase())).filter(h => h && h !== hostname).slice(0, 10);
+  if (mailAndNsHosts.length) {
+    const resolved = await mapLimit(mailAndNsHosts, 5, async host => {
+      const [a, aaaa] = await Promise.all([doh(host, "A"), doh(host, "AAAA")]);
+      const ips = uniq([...(a?.Answer || []).filter((r: any) => Number(r.type) === 1).map((r: any) => String(r.data)), ...(aaaa?.Answer || []).filter((r: any) => Number(r.type) === 28).map((r: any) => String(r.data))]);
+      return { host, ips };
+    });
+    const hostRows = resolved.filter(r => r.ips.length).map(r => ({ k: r.host, v: r.ips.join(" · "), copyText: r.ips.join("\n") }));
+    if (hostRows.length) out.push({ title: "🧭 DNS — adresy hostów MX / NS / CNAME", rows: hostRows });
   }
   const ct = await getJson(`https://crt.sh/?q=${encodeURIComponent("%." + hostname)}&output=json`);
   if (Array.isArray(ct)) {
