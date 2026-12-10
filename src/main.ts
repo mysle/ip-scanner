@@ -262,9 +262,11 @@ async function mapLimit<T, R>(items: T[], limit: number, fn: (item: T, index: nu
 async function doh(name: string, type: string): Promise<any | null> {
   const query = `name=${encodeURIComponent(name)}&type=${encodeURIComponent(type)}`;
   const google = await getJson(`https://dns.google/resolve?${query}`);
-  if (google) return { ...google, _resolver: "Google Public DNS" };
+  if (google && [0, 3].includes(Number(google.Status))) return { ...google, _resolver: "Google Public DNS" };
   const cloudflare = await getJson(`https://cloudflare-dns.com/dns-query?${query}`, { headers: { accept: "application/dns-json" } });
-  return cloudflare ? { ...cloudflare, _resolver: "Cloudflare DNS (awaryjnie)" } : null;
+  if (cloudflare && [0, 3].includes(Number(cloudflare.Status))) return { ...cloudflare, _resolver: "Cloudflare DNS (awaryjnie)" };
+  if (cloudflare) return { ...cloudflare, _resolver: "Cloudflare DNS (awaryjnie)" };
+  return google ? { ...google, _resolver: "Google Public DNS" } : null;
 }
 function txtValues(response: any): string[] {
   return (response?.Answer || [])
@@ -671,6 +673,7 @@ function renderCards(cards: Card[]) {
     const card = document.createElement("div");
     card.className = "card";
     if (c.title === "🌐 DNS — rekordy domeny") card.classList.add("dns-card");
+    if (c.title === "🛡️ DNSBL — blacklisty IP / domeny") card.classList.add("dnsbl-card");
     if (c.title === "🤖 robots.txt / security.txt") card.classList.add("robots-card");
     if (c.title === "🧩 Aplikacje / technologie i wersje") card.classList.add("tech-card");
     if (c.title === "🧩 Nagłówki HTTP / aplikacja") card.classList.add("http-header-card");
@@ -1449,7 +1452,6 @@ const DNSBL_IP_ZONES: Array<{ zone: string; name: string }> = [
   { zone: "zen.spamhaus.org", name: "Spamhaus ZEN" },
   { zone: "bl.spamcop.net", name: "SpamCop" },
   { zone: "b.barracudacentral.org", name: "Barracuda" },
-  { zone: "dnsbl.sorbs.net", name: "SORBS" },
   { zone: "dnsbl-1.uceprotect.net", name: "UCEPROTECT L1" },
   { zone: "psbl.surriel.com", name: "PSBL" },
   { zone: "all.s5h.net", name: "S5H" },
@@ -1460,44 +1462,126 @@ const DNSBL_DOMAIN_ZONES: Array<{ zone: string; name: string }> = [
   { zone: "dbl.spamhaus.org", name: "Spamhaus DBL" },
   { zone: "multi.surbl.org", name: "SURBL" },
   { zone: "black.uribl.com", name: "URIBL" },
-  { zone: "rhsbl.sorbs.net", name: "SORBS RHSBL" },
 ];
-async function checkDnsbl(qname: string): Promise<{ listed: boolean; code?: string; blocked?: boolean }> {
+type DnsblResult = { state: "listed" | "clear" | "unavailable"; codes: string[]; details: string[]; resolver?: string; ttl?: number; response?: string; reason?: string };
+function dnsblCodeMeaning(zone: string, code: string): string {
+  if (zone === "zen.spamhaus.org") {
+    const meanings: Record<string, string> = {
+      "127.0.0.2": "SBL — źródło spamu / operacja spamowa", "127.0.0.3": "CSS — automatycznie wykryte źródło spamu",
+      "127.0.0.4": "XBL — adres powiązany z nadużyciem lub przejętym hostem", "127.0.0.9": "DROP — adres w zakresie oznaczonym przez Spamhaus",
+      "127.0.0.10": "PBL — zakres, z którego nie powinno się wysyłać poczty bezpośrednio", "127.0.0.11": "PBL — zakres, z którego nie powinno się wysyłać poczty bezpośrednio",
+      "127.0.0.30": "BCL — lista reputacyjna botnetów", "127.255.255.252": "błędna nazwa strefy DNSBL",
+      "127.255.255.254": "zapytanie przez publiczny resolver DNS jest blokowane", "127.255.255.255": "przekroczony limit zapytań DNSBL",
+    };
+    return meanings[code] || (/^127\.255\.255\./.test(code) ? "kod błędu Spamhaus — to nie jest wpis reputacyjny" : "wpis Spamhaus; kod nie ma opisu w skanerze");
+  }
+  if (zone === "dbl.spamhaus.org") {
+    const meanings: Record<string, string> = {
+      "127.0.1.2": "domena związana ze spamem", "127.0.1.4": "domena związana z phishingiem", "127.0.1.5": "domena związana z malware", "127.0.1.6": "domena botnetu / serwera C&C",
+      "127.0.1.102": "nadużyta legalna domena — spam", "127.0.1.103": "nadużyta domena przekierowująca", "127.0.1.104": "nadużyta legalna domena — phishing",
+      "127.0.1.105": "nadużyta legalna domena — malware", "127.0.1.106": "nadużyta legalna domena — botnet / C&C", "127.0.1.255": "zapytanie IP jest niedozwolone w DBL",
+      "127.255.255.252": "błędna nazwa strefy DNSBL", "127.255.255.254": "zapytanie przez publiczny resolver DNS jest blokowane", "127.255.255.255": "przekroczony limit zapytań DNSBL",
+    };
+    return meanings[code] || (/^127\.255\.255\./.test(code) ? "kod błędu Spamhaus — to nie jest wpis reputacyjny" : "wpis Spamhaus DBL; sprawdź dokładny kod");
+  }
+  if (zone === "multi.surbl.org") {
+    if (code === "127.0.0.1") return "zapytanie zablokowane przez SURBL — to nie jest wpis domeny";
+    const bits = Number(code.split(".")[3]);
+    const categories: Array<[number, string]> = [[4, "domena jednorazowej poczty"], [8, "phishing"], [16, "malware"], [32, "śledzenie kliknięć"], [64, "spam / nadużycia"], [128, "zhackowana strona"]];
+    const names = categories.filter(([bit]) => (bits & bit) !== 0).map(([, label]) => label);
+    return names.length ? names.join(" + ") : "wpis SURBL; nieznany lub zarezerwowany kod bitmaski";
+  }
+  if (zone === "black.uribl.com") {
+    if (code === "127.0.0.1") return "zapytanie URIBL zablokowane lub odrzucone — to nie jest wpis";
+    if (code === "127.0.0.2") return "domena na czarnej liście URIBL";
+  }
+  if (zone === "dnsbl-1.uceprotect.net" && code === "127.0.0.2") return "UCEPROTECT Level 1 — wpis dotyczy tego adresu IP";
+  if (zone === "b.barracudacentral.org" && code === "127.0.0.2") return "adres na Barracuda Reputation Block List";
+  if (zone === "dnsbl.dronebl.org") {
+    const meanings: Record<string, string> = {
+      "127.0.0.3": "IRC drone", "127.0.0.5": "bottler", "127.0.0.6": "nieznany spambot", "127.0.0.7": "DDoS drone",
+      "127.0.0.8": "otwarty proxy SOCKS", "127.0.0.9": "otwarty proxy HTTP", "127.0.0.10": "łańcuch proxy", "127.0.0.11": "proxy WWW",
+      "127.0.0.13": "brute force", "127.0.0.14": "otwarty proxy Wingate", "127.0.0.15": "przejęty router", "127.0.0.16": "robak autorootujący",
+      "127.0.0.17": "botnet", "127.0.0.18": "otwarty resolver DNS",
+    };
+    return meanings[code] || "wpis DroneBL; kod nie ma opisu w skanerze";
+  }
+  if (code === "127.0.0.2") return "adres znajduje się na tej liście";
+  if (/^127\.255\.255\./.test(code)) return "specjalny kod błędu DNSBL — nie interpretuj go jako wpisu";
+  return "odpowiedź DNSBL; szczegółowe znaczenie kodu nie jest znane";
+}
+function dnsblClearLabel(zone: string, response?: string): string {
+  const reason = response || "brak rekordu";
+  if (zone.endsWith("spamhaus.org")) return `✅ Brak rekordu (${reason}) · publiczny resolver może nie ujawnić pełnego wyniku Spamhaus`;
+  if (zone === "multi.surbl.org" || zone === "black.uribl.com") return `✅ Brak rekordu (${reason}) · publiczne resolvery mogą być ograniczane przez tę listę`;
+  return `✅ Brak wpisu w odpowiedzi (${reason})`;
+}
+async function checkDnsbl(qname: string, zone: string): Promise<DnsblResult> {
   const d = await doh(qname, "A");
-  if (!d) return { listed: false };
-  const answers = (d.Answer || []).filter((a: any) => Number(a.type) === 1).map((a: any) => String(a.data || ""));
-  if (!answers.length) return { listed: false };
-  const code = answers[0];
-  if (/^127\.255\.255\./.test(code)) return { listed: false, code, blocked: true };
-  if (/^127\.0\.0\./.test(code)) return { listed: true, code };
-  return { listed: true, code };
+  if (!d) return { state: "unavailable", codes: [], details: [], reason: "brak odpowiedzi od resolverów DoH" };
+  const answers = (Array.isArray(d.Answer) ? d.Answer : []).filter((a: any) => Number(a.type) === 1);
+  const codes = uniq(answers.map((a: any) => String(a.data || "").trim()).filter(Boolean));
+  const resolver = d._resolver;
+  const ttls = answers.map((a: any) => Number(a.TTL)).filter((n: number) => Number.isFinite(n) && n >= 0);
+  const ttl = ttls.length ? Math.min(...ttls) : undefined;
+  const response = d.Status === 3 ? "NXDOMAIN" : d.Status === 0 ? (codes.length ? "A record" : "NODATA") : `DNS status ${d.Status ?? "unknown"}`;
+  const errorCodes = codes.filter(code => /^127\.255\.255\./.test(code) || (zone === "dbl.spamhaus.org" && code === "127.0.1.255") || ((zone === "multi.surbl.org" || zone === "black.uribl.com") && code === "127.0.0.1"));
+  if (errorCodes.length) return { state: "unavailable", codes, details: txtValues(await doh(qname, "TXT")), resolver, ttl, response, reason: uniq(errorCodes.map(code => dnsblCodeMeaning(zone, code))).join("; ") };
+  if (codes.length) {
+    if (codes.some(code => !/^127\./.test(code))) return { state: "unavailable", codes, details: [], resolver, ttl, response, reason: "odpowiedź zawiera adres poza 127.0.0.0/8; wynik odrzucono jako nieoczekiwany" };
+    return { state: "listed", codes, details: txtValues(await doh(qname, "TXT")), resolver, ttl, response };
+  }
+  if (d.Status === 0 || d.Status === 3) return { state: "clear", codes: [], details: [], resolver, ttl, response };
+  return { state: "unavailable", codes: [], details: [], resolver, ttl, response, reason: "resolver DNS nie zwrócił poprawnego wyniku" };
 }
 async function addDnsblIntel(ip: string, hostname: string | undefined, facts: Facts, out: Card[]): Promise<void> {
   const rows: Row[] = [];
   const listed: string[] = [];
+  const checked: DnsblResult[] = [];
+  rows.push({ k: "Sprawdzany cel", v: `${ip}${hostname ? ` · ${hostname}` : ""}` });
   if (!ip.includes(":")) {
+    const octets = ip.split(".").map(Number);
+    const valid = octets.length === 4 && octets.every(n => Number.isInteger(n) && n >= 0 && n <= 255);
+    const special = valid && (octets[0] === 0 || octets[0] === 10 || octets[0] === 127 || octets[0] >= 224 || (octets[0] === 169 && octets[1] === 254) || (octets[0] === 172 && octets[1] >= 16 && octets[1] <= 31) || (octets[0] === 192 && octets[1] === 168) || (octets[0] === 100 && octets[1] >= 64 && octets[1] <= 127) || (octets[0] === 192 && octets[1] === 0 && octets[2] === 2) || (octets[0] === 198 && (octets[1] === 18 || octets[1] === 19 || (octets[1] === 51 && octets[2] === 100))) || (octets[0] === 203 && octets[1] === 0 && octets[2] === 113));
+    if (!valid) rows.push({ k: "IP", v: "⚠️ Nieprawidłowy IPv4 — listy IP nie były sprawdzane." });
+    else if (special) rows.push({ k: "IP", v: "ℹ️ Adres prywatny, specjalny lub testowy — reputacja publicznych DNSBL nie ma tu miarodajnego zastosowania." });
+    else {
     const reversed = ip.split(".").reverse().join(".");
-    const results = await mapLimit(DNSBL_IP_ZONES, 6, async (z) => ({ z, r: await checkDnsbl(`${reversed}.${z.zone}`) }));
+    const results = await mapLimit(DNSBL_IP_ZONES, 6, async z => ({ z, r: await checkDnsbl(`${reversed}.${z.zone}`, z.zone) }));
     for (const { z, r } of results) {
-      if (!r) continue;
-      if (r.listed) { listed.push(z.name); rows.push({ k: z.name, v: `🔴 LISTED (${r.code || "?"})` }); }
-      else if (r.blocked) rows.push({ k: z.name, v: "⚠️ niedostępne — resolver blokowany" });
-      else rows.push({ k: z.name, v: "✅ czyste" });
+      checked.push(r);
+      if (r.state === "listed") listed.push(z.name);
+      const value = r.state === "listed"
+        ? `🔴 Wpis: ${r.codes.map(code => `${code} — ${dnsblCodeMeaning(z.zone, code)}`).join("\n")}${r.details.length ? `\nOpis listy: ${r.details.join(" · ")}` : ""}`
+        : r.state === "unavailable" ? `⚠️ Nie można potwierdzić: ${r.reason || "brak poprawnej odpowiedzi"}${r.codes.length ? `\nKody: ${r.codes.join(", ")}` : ""}${r.details.length ? `\nInformacja resolvera: ${r.details.join(" · ")}` : ""}`
+        : dnsblClearLabel(z.zone, r.response);
+      rows.push({ k: `IP · ${z.name}`, v: `${value}${r.ttl !== undefined ? ` · TTL odpowiedzi DNS: ${r.ttl}s` : ""}` });
+    }
     }
   } else {
-    rows.push({ k: "IPv6", v: "pominięto — DNSBL zwykle nie obsługuje IPv6" });
+    rows.push({ k: "IP · IPv6", v: "⚪ Nie sprawdzono — skaner wykonuje obecnie zapytania IP tylko dla IPv4. Brak wyniku nie oznacza, że adres IPv6 jest czysty." });
   }
   if (hostname) {
-    const results = await mapLimit(DNSBL_DOMAIN_ZONES, 4, async (z) => ({ z, r: await checkDnsbl(`${hostname}.${z.zone}`) }));
+    const domain = hostname.toLowerCase().replace(/\.$/, "");
+    const results = await mapLimit(DNSBL_DOMAIN_ZONES, 4, async z => ({ z, r: await checkDnsbl(`${domain}.${z.zone}`, z.zone) }));
     for (const { z, r } of results) {
-      if (!r) continue;
-      if (r.listed) { listed.push(`domena: ${z.name}`); rows.push({ k: `Domena — ${z.name}`, v: `🔴 LISTED (${r.code || "?"})` }); }
-      else if (r.blocked) rows.push({ k: `Domena — ${z.name}`, v: "⚠️ niedostępne" });
-      else rows.push({ k: `Domena — ${z.name}`, v: "✅ czysta" });
+      checked.push(r);
+      if (r.state === "listed") listed.push(`domena: ${z.name}`);
+      const value = r.state === "listed"
+        ? `🔴 Wpis: ${r.codes.map(code => `${code} — ${dnsblCodeMeaning(z.zone, code)}`).join("\n")}${r.details.length ? `\nOpis listy: ${r.details.join(" · ")}` : ""}`
+        : r.state === "unavailable" ? `⚠️ Nie można potwierdzić: ${r.reason || "brak poprawnej odpowiedzi"}${r.codes.length ? `\nKody: ${r.codes.join(", ")}` : ""}${r.details.length ? `\nInformacja resolvera: ${r.details.join(" · ")}` : ""}`
+        : dnsblClearLabel(z.zone, r.response);
+      rows.push({ k: `Domena · ${z.name}`, v: `${value}${r.ttl !== undefined ? ` · TTL odpowiedzi DNS: ${r.ttl}s` : ""}` });
     }
-  }
+  } else rows.push({ k: "Domena", v: "Nie podano domeny — sprawdzono tylko adres IP." });
   facts.dnsblListed = listed;
   if (listed.length) addRisk(facts, `Blacklist×${listed.length}`);
+  const unavailable = checked.filter(result => result.state === "unavailable").length;
+  rows.unshift({ k: "Podsumowanie", v: `${listed.length} wpisów · ${checked.length - unavailable - listed.length} odpowiedzi bez wpisu · ${unavailable} list niedostępnych lub nierozstrzygniętych` });
+  rows.splice(1, 0, { k: "Sprawdzono", v: `${checked.length} list · ${new Intl.DateTimeFormat("pl-PL", { dateStyle: "medium", timeStyle: "short" }).format(new Date())}` });
+  rows.push({ k: "Resolver", v: uniq(checked.map(result => result.resolver).filter(Boolean) as string[]).join(" · ") || "Google Public DNS / Cloudflare DNS przez DNS-over-HTTPS" });
+  rows.push({ k: "Jak czytać wynik", v: "DNSBL to listy reputacyjne używane głównie przy filtrowaniu poczty. Wpis IP nie oznacza automatycznie, że strona WWW jest złośliwa. „Brak wpisu” opisuje odpowiedź resolvera, a nie gwarancję czystości; część list blokuje wspólne publiczne resolvery. Kody błędu i odmowy są oznaczane jako nierozstrzygnięte." });
+  rows.push({ k: "Lista pominięta", v: "SORBS nie jest liczone jako czyste — operator wyłączył usługę w czerwcu 2024 r." });
   out.push({ title: "🛡️ DNSBL — blacklisty IP / domeny", rows });
 }
 async function addStopForumSpamIntel(ip: string, facts: Facts, out: Card[]): Promise<void> {

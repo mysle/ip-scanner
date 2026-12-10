@@ -25,7 +25,9 @@ Wszystko działa po stronie przeglądarki, wyłącznie na **darmowych źródłac
 
 ### Źródła (wszystkie bez klucza API)
 
-Shodan InternetDB, RIPEstat, Team Cymru (DNS), ip.guide, BGPView, PeeringDB, IPQuery, AlienVault OTX (publiczny endpoint), DNSBL (Spamhaus, SpamCop, Barracuda, SORBS, UCEPROTECT, PSBL, S5H, DroneBL, EFnet), StopForumSpam, Tor (exit list + Onionoo), HackerTarget (reverse IP, subdomeny, nagłówki HTTP, WhatWeb, pagelinks, AXFR), crt.sh, certspotter, RDAP.org, Google DoH (A/AAAA/MX/TXT/NS/CAA/SOA/SRV/HTTPS/TLSA), NVD, CIRCL CVE Search, CVE.org (MITRE CVE Services), endoflife.date, FIRST.org EPSS, Wayback Machine, ipapi.co, ipwho.is, ipinfo.io, seeip.org, ipwhois.app, freeipapi.com, iplocate.io, ipapi.is, ip2c.org.
+Shodan InternetDB, RIPEstat, Team Cymru (DNS), ip.guide, BGPView, PeeringDB, IPQuery, AlienVault OTX (publiczny endpoint), DNSBL (Spamhaus ZEN/DBL, SpamCop, Barracuda, UCEPROTECT, PSBL, S5H, DroneBL, EFnet, SURBL, URIBL), StopForumSpam, Tor (exit list + Onionoo), HackerTarget (reverse IP, subdomeny, nagłówki HTTP, WhatWeb, pagelinks, AXFR), crt.sh, certspotter, RDAP.org, Google DoH (A/AAAA/MX/TXT/NS/CAA/SOA/SRV/HTTPS/TLSA), NVD, CIRCL CVE Search, CVE.org (MITRE CVE Services), endoflife.date, FIRST.org EPSS, Wayback Machine, ipapi.co, ipwho.is, ipinfo.io, seeip.org, ipwhois.app, freeipapi.com, iplocate.io, ipapi.is, ip2c.org.
+
+DNSBL wyników nie traktujemy jako „czysty / zły” bezwarunkowo: karta rozróżnia brak wpisu, wpis i brak wiarygodnej odpowiedzi resolvera. SORBS pomijamy, ponieważ usługa została wyłączona w 2024 r.
 
 > Zasada projektu: **nie używamy żadnych płatnych API ani kluczy** (także „demo"/„test"). Każde źródło działa bez rejestracji; jeśli któreś chwilowo nie odpowiada, skaner pokazuje to w karcie i korzysta z pozostałych.
 
