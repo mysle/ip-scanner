@@ -537,32 +537,6 @@ function mergeSignal(existing: string | undefined, added: string | undefined): s
   const values = uniq([...(existing || "").split(/\s*;\s*/), ...(added || "").split(/\s*;\s*/)].map(s => s.trim()).filter(Boolean));
   return values.length ? values.join("; ") : undefined;
 }
-function parseHttpHeaderBlocks(raw: string): Array<{ status: string; headers: Record<string, string[]> }> {
-  const blocks: Array<{ status: string; headers: Record<string, string[]> }> = [];
-  let current: { status: string; headers: Record<string, string[]> } | undefined;
-  let lastKey = "";
-  for (const line of raw.split(/\r?\n/)) {
-    if (/^HTTP\/\S+\s+\d{3}(?:\s|$)/i.test(line.trim())) {
-      current = { status: line.trim(), headers: {} };
-      blocks.push(current);
-      lastKey = "";
-      continue;
-    }
-    if (!line.trim()) { lastKey = ""; continue; }
-    if (!current) continue;
-    if (/^\s/.test(line) && lastKey) {
-      current.headers[lastKey][current.headers[lastKey].length - 1] += ` ${line.trim()}`;
-      continue;
-    }
-    const i = line.indexOf(":");
-    if (i <= 0) continue;
-    const key = line.slice(0, i).trim().toLowerCase();
-    if (!/^[!#$%&'*+.^_`|~0-9a-z-]+$/.test(key)) continue;
-    (current.headers[key] ||= []).push(line.slice(i + 1).trim());
-    lastKey = key;
-  }
-  return blocks;
-}
 function detectNetworkType(f: Facts): string {
   const t = `${f.asnName || ""} ${f.peeringName || ""} ${f.org || ""} ${f.usageType || ""}`.toLowerCase();
   if (/university|college|school|academic|education|research|institute|uni-|\.edu\b/.test(t)) return "Edukacja / badania";
@@ -2236,59 +2210,79 @@ async function addRobotsSecurityTxt(hostname: string, facts: Facts, out: Card[])
   if (rows.length) out.push({ title: "🤖 robots.txt / security.txt", rows });
 }
 async function addHttpHeadersIntel(hostname: string | undefined, ip: string, facts: Facts, out: Card[]): Promise<void> {
-  // HackerTarget follows redirects itself. Probe the named host first and avoid
-  // probing its IP as a fallback: that can return a different virtual host and
-  // quickly exhaust the API's small daily query allowance.
+  // Use HEAD through a CORS proxy so the browser can read the target's response
+  // headers without downloading the page body or relying on a daily-quota API.
   const authority = hostname || (ip.includes(":") ? `[${ip}]` : ip);
   const candidates = [`https://${authority}`, `http://${authority}`];
-  let raw: string | null = null, used = "", failure = "Brak odpowiedzi ze źródła HTTP Headers.";
-  let blocks: ReturnType<typeof parseHttpHeaderBlocks> = [];
+  let used = "", failure = "Nie uzyskano odpowiedzi ze źródła proxy.";
+  let finalStatus = "", headers: Record<string, string[]> = {};
   for (const candidate of candidates) {
-    let response: Response;
+    let response: Response | undefined;
     try {
-      response = await fetchWithTimeout(`https://api.hackertarget.com/httpheaders/?q=${encodeURIComponent(candidate)}`, 9000);
+      response = await fetchWithTimeout(`https://proxy.cors.dev/${candidate}`, 30_000, { method: "HEAD", credentials: "omit" });
     } catch (error) {
       const err = error as Error;
       failure = err.name === "AbortError"
         ? `Przekroczono limit czasu podczas pobierania nagłówków dla ${candidate}.`
-        : "Przeglądarka nie mogła połączyć się ze źródłem (błąd sieci lub CORS).";
-      // Both scheme attempts use the same API host, so a CORS/network failure
-      // would make another request fail for the same reason.
-      if (err.name !== "AbortError") break;
+        : "Nie udało się połączyć z proxy CORS (błąd sieci lub CORS).";
       continue;
     }
-    const body = await response.text().catch(() => "");
-    const apiError = /(?:api count exceeded|daily (?:query )?limit|quota|too many requests|valid key required|invalid (?:domain|host|input)|^error\b)/i.test(body.trim());
-    if (!response.ok || apiError) {
-      failure = response.status === 429 || /api count exceeded|daily (?:query )?limit|quota|too many requests/i.test(body)
-        ? "Dzienny limit zapytań źródła HTTP Headers został wyczerpany. Spróbuj ponownie później."
-        : `Źródło HTTP Headers zwróciło błąd${response.status ? ` HTTP ${response.status}` : ""}${body.trim() ? `: ${body.trim().slice(0, 180)}` : "."}`;
-      if (response.status === 429 || apiError) break;
+    const source = response.headers.get("x-cors-source")?.toLowerCase();
+    const proxyError = response.headers.get("x-cors-error");
+    if (source === "gateway" || (!response.ok && source !== "upstream" && response.status !== 405 && response.status !== 501)) {
+      failure = response.status === 429
+        ? "Proxy ograniczyło częstotliwość zapytań (HTTP 429). Odczekaj chwilę i spróbuj ponownie."
+        : `Proxy nie pobrało odpowiedzi${proxyError ? ` (${proxyError})` : ` · HTTP ${response.status}`}.`;
       continue;
     }
-    const parsed = parseHttpHeaderBlocks(body);
-    if (parsed.length) { raw = body; blocks = parsed; used = candidate; break; }
-    failure = body.trim()
-      ? `Źródło odpowiedziało, ale nie zwróciło rozpoznawalnych nagłówków: ${body.trim().slice(0, 180)}`
-      : `Źródło zwróciło pustą odpowiedź dla ${candidate}.`;
+    if ((response.status === 405 || response.status === 501) && source !== "gateway") {
+      // Some servers reject HEAD even though GET works. Retry once with GET;
+      // only response headers are consumed and the body is immediately canceled.
+      try {
+        const headResponse = response;
+        const getResponse = await fetchWithTimeout(`https://proxy.cors.dev/${candidate}`, 30_000, { method: "GET", credentials: "omit" });
+        await headResponse.body?.cancel().catch(() => {});
+        await getResponse.body?.cancel().catch(() => {});
+        response = getResponse;
+      } catch (error) {
+        const err = error as Error;
+        failure = err.name === "AbortError" ? `Przekroczono limit czasu dla ${candidate}.` : "Nie udało się ponowić zapytania metodą GET.";
+        continue;
+      }
+    }
+    const getSource = response.headers.get("x-cors-source")?.toLowerCase();
+    const getProxyError = response.headers.get("x-cors-error");
+    if (getSource === "gateway" || (!response.ok && getSource !== "upstream")) {
+      failure = response.status === 429
+        ? "Proxy ograniczyło częstotliwość zapytań (HTTP 429). Odczekaj chwilę i spróbuj ponownie."
+        : `Proxy nie pobrało odpowiedzi${getProxyError ? ` (${getProxyError})` : ` · HTTP ${response.status}`}.`;
+      continue;
+    }
+    finalStatus = `HTTP ${response.status}${response.statusText ? ` ${response.statusText}` : ""}`;
+    used = candidate;
+    response.headers.forEach((value, key) => {
+      const name = key.toLowerCase();
+      // Do not mistake metadata added by the proxy for target response headers.
+      if (name.startsWith("x-cors-") || name.startsWith("access-control-")) return;
+      (headers[name] ||= []).push(value);
+    });
+    break;
   }
-  if (!raw || !blocks.length) {
+  if (!used || !finalStatus) {
     out.push({ title: "🧩 Nagłówki HTTP / aplikacja", rows: [
       { k: "Wynik", v: "Nie udało się pobrać nagłówków odpowiedzi HTTP." },
       { k: "Przyczyna", v: failure },
       { k: "Sprawdzane adresy", v: candidates.join(" · ") },
-      { k: "Źródło", v: "HackerTarget HTTP Headers API (publiczny limit zapytań)" },
+      { k: "Źródło", v: "cors.dev — publiczne proxy CORS" },
     ] });
     return;
   }
-  // Analyze only the final response. Redirect/interim headers belong to other response hops.
-  const final = blocks[blocks.length - 1];
-  const headers = final.headers;
   const values = (key: string) => headers[key.toLowerCase()] || [];
   const first = (key: string) => values(key)[0];
   const cookies = values("set-cookie");
   facts.httpHeaders = headers;
   facts.headerSource = used;
+  const raw = [finalStatus, ...Object.entries(headers).flatMap(([key, vals]) => vals.map(value => `${key}: ${value}`))].join("\n");
   const server = values("server").join(" · ");
   const powered = values("x-powered-by").join(" · ");
   if (server) facts.serverHeader = mergeSignal(facts.serverHeader, server);
@@ -2336,7 +2330,7 @@ async function addHttpHeadersIntel(hostname: string | undefined, ip: string, fac
     if (problems.length) cookieIssues.push(`${name}: ${uniq(problems).join(", ")}`);
     for (const [pattern, tech, category] of cookieFingerprints) if (pattern.test(name.toLowerCase())) addTech(facts, { name: tech, category, source: `Nazwa cookie: ${name}` });
   }
-  facts.cookieIssues = cookieIssues.slice(0, 20);
+  facts.cookieIssues = cookies.length ? cookieIssues.slice(0, 20) : undefined;
 
   const secureProbe = used.startsWith("https://");
   const valid: string[] = [], missing: string[] = [], headerIssues: string[] = [];
@@ -2391,8 +2385,8 @@ async function addHttpHeadersIntel(hostname: string | undefined, ip: string, fac
   if (edge) facts.edgeProvider = mergeSignal(facts.edgeProvider, edge);
   if (waf) facts.waf = mergeSignal(facts.waf, waf);
   const rows: Row[] = [{ k: "Badany adres", v: used }];
-  rows.push({ k: "Status końcowy", v: final.status });
-  if (blocks.length > 1) rows.push({ k: "Przebieg odpowiedzi", v: blocks.map(block => block.status).join(" → ") });
+  rows.push({ k: "Status końcowy", v: finalStatus });
+  rows.push({ k: "Źródło pobrania", v: "cors.dev · publiczne proxy CORS · żądanie HEAD, przekierowania obsługiwane przez proxy" });
   if (server) rows.push({ k: "Serwer / banner", v: server });
   if (powered) rows.push({ k: "X-Powered-By", v: powered });
   if (facts.httpTitle) rows.push({ k: "Tytuł strony", v: facts.httpTitle });
@@ -2402,13 +2396,15 @@ async function addHttpHeadersIntel(hostname: string | undefined, ip: string, fac
   if (headerTech.length) rows.push({ k: "Technologie i dowody", v: uniq(headerTech.map(tech => `${tech.name}${tech.version ? ` ${tech.version}` : ""} · ${tech.source}`)).slice(0, 20).join("\n") });
   if (facts.edgeProvider) rows.push({ k: "CDN / reverse proxy (sygnał)", v: facts.edgeProvider });
   if (facts.waf) rows.push({ k: "WAF (sygnał)", v: `${facts.waf} · wskaźnik odpowiedzi, nie potwierdzenie konfiguracji` });
-  rows.push({ k: "Nagłówki ochronne", v: `${valid.length}/${facts.securityHeaderCount} skutecznych · ${facts.securityScore}%${!secureProbe ? " · HSTS pominięto, sprawdzono HTTP" : ""}${missing.length ? ` · do sprawdzenia: ${missing.join(", ")}` : ""}` });
+  rows.push({ k: "Nagłówki ochronne (ocena orientacyjna)", v: `${valid.length}/${facts.securityHeaderCount} widocznych · ${facts.securityScore}%${!secureProbe ? " · HSTS pominięto, sprawdzono HTTP" : ""}${missing.length ? ` · do sprawdzenia: ${missing.join(", ")}` : ""}` });
+  rows.push({ k: "Ograniczenia odczytu", v: "cors.dev otrzymuje badany publiczny adres; nie przekazujemy cookies ani danych logowania. Proxy ukrywa Set-Cookie i może zmieniać część nagłówków CORS / bezpieczeństwa, więc ta ocena jest orientacyjna." });
   if (headerIssues.length) rows.push({ k: "Uwagi do polityk", v: headerIssues.join(" · ") });
   if (csp) rows.push({ k: "CSP (egzekwowana)", v: csp.slice(0, 1500) });
   if (cspReport) rows.push({ k: "CSP Report-Only", v: cspReport.slice(0, 1000) });
   const hsts = first("strict-transport-security");
   if (hsts) rows.push({ k: "HSTS", v: `${hsts}${!secureProbe ? " · odebrano po HTTP, ta odpowiedź nie ustanawia HSTS" : ""}` });
   if (cookies.length) rows.push({ k: "Cookies (wartości ukryte)", v: cookieSummaries.slice(0, 20).join("\n") });
+  else rows.push({ k: "Cookies", v: "cors.dev nie udostępnia nagłówka Set-Cookie, więc flag Secure / HttpOnly / SameSite nie można ocenić z tego źródła." });
   if (cookieIssues.length) rows.push({ k: "Problemy cookie", v: cookieIssues.slice(0, 20).join("\n") });
   const displayHeaders = Object.keys(headers).sort().map(key => key === "set-cookie"
     ? cookies.map(cookie => {
@@ -2418,7 +2414,7 @@ async function addHttpHeadersIntel(hostname: string | undefined, ip: string, fac
     }).map(line => `  ${line}`).join("\n")
     : values(key).map(value => `  ${value}`).join("\n")
   ).join("\n");
-  rows.push({ k: "Pełna odpowiedź — nagłówki (wartości cookies ukryte)", v: displayHeaders.slice(0, 12_000) + (displayHeaders.length > 12_000 ? "\n… obcięto długi wynik" : "") });
+  rows.push({ k: "Nagłówki odpowiedzi celu", v: displayHeaders.slice(0, 12_000) + (displayHeaders.length > 12_000 ? "\n… obcięto długi wynik" : "") || "Serwer nie zwrócił dodatkowych nagłówków." });
   out.push({ title: "🧩 Nagłówki HTTP / aplikacja", rows });
 }
 const TECH_TO_CPE: Record<string, string> = {
