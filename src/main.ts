@@ -310,18 +310,18 @@ function cleanVersion(v?: string): string | undefined {
   if (!s || /^(unknown|none|n\/a|undefined|null|x|\*)$/i.test(s)) return undefined;
   return s.slice(0, 40);
 }
-function cpeTokens(raw: string): { vendor: string; product: string; version?: string } | null {
+function cpeTokens(raw: string): { part: string; vendor: string; product: string; version?: string } | null {
   const s = String(raw || "").trim();
-  let vendor = "", product = "", version = "";
+  let part = "", vendor = "", product = "", version = "";
   if (s.startsWith("cpe:2.3:")) {
     const a = s.split(":");
-    vendor = a[3] || ""; product = a[4] || ""; version = a[5] || "";
+    part = a[2] || ""; vendor = a[3] || ""; product = a[4] || ""; version = a[5] || "";
   } else if (s.startsWith("cpe:/")) {
     const a = s.slice(5).split(":");
-    vendor = a[1] || ""; product = a[2] || ""; version = a[3] || "";
+    part = a[0] || ""; vendor = a[1] || ""; product = a[2] || ""; version = a[3] || "";
   } else return null;
   if (!product) return null;
-  return { vendor, product, version: cleanVersion(version) };
+  return { part, vendor, product, version: cleanVersion(version) };
 }
 function parseCpe(raw: string): { vendor: string; product: string; version?: string } | null {
   const t = cpeTokens(raw);
@@ -1974,12 +1974,6 @@ const TECH_TO_CPE: Record<string, string> = {
   "django": "djangoproject:django", "ruby on rails": "rubyonrails:rails", "codeigniter": "codeigniter:codeigniter",
   "openresty": "openresty:openresty", "litespeed": "litespeedtech:litespeed_web_server", "caddy": "caddyserver:caddy",
 };
-const CPE_CANON: Record<string, string> = {};
-for (const pair of Object.values(TECH_TO_CPE)) {
-  const [vendor, product] = pair.split(":");
-  if (product) CPE_CANON[product] = pair;
-  if (vendor) CPE_CANON[vendor] ??= pair;
-}
 function fullCpe(match: string): string {
   const parts = match.split(":");
   if (parts.length >= 13) return match;
@@ -1988,18 +1982,13 @@ function fullCpe(match: string): string {
 async function nvdByCpe(match: string): Promise<{ ids: string[]; total: number; error?: boolean }> {
   const base = "https://services.nvd.nist.gov/rest/json/cves/2.0";
   const query = `cpeName=${encodeURIComponent(fullCpe(match))}&isVulnerable`;
-  const first = await getJson(`${base}?${query}&resultsPerPage=1`);
-  if (!first) return { ids: [], total: 0, error: true };
-  const total = Number(first.totalResults ?? 0);
+  // NVD returns results ordered by publication date. Fetch the first page so
+  // the examples are current; jumping to total-pageSize selected the oldest page.
+  const src = await getJson(`${base}?${query}&resultsPerPage=30`);
+  if (!src) return { ids: [], total: 0, error: true };
+  const total = Number(src.totalResults ?? 0);
   if (!total) return { ids: [], total: 0 };
-  const pageSize = 30;
-  const page = total <= pageSize
-    ? first
-    : await getJson(`${base}?${query}&resultsPerPage=${pageSize}&startIndex=${Math.max(0, total - pageSize)}`);
-  const src = page || first;
   const ids: string[] = uniq<string>(((src?.vulnerabilities || []) as any[]).map((v: any) => v?.cve?.id).filter(Boolean).map((x: any) => String(x).toUpperCase()));
-  // newest first (CVE year/id correlates with recency)
-  ids.sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
   return { ids, total };
 }
 async function circlByProduct(vendor: string, product: string): Promise<string[]> {
@@ -2029,11 +2018,11 @@ async function addCpeCveIntel(facts: Facts, out: Card[]): Promise<void> {
   for (const cpe of facts.cpes || []) {
     const parsed = parseCpe(cpe);
     const tokens = cpeTokens(cpe);
-    if (!parsed?.version || !tokens) continue;
-    const canon = CPE_CANON[tokens.product];
-    const [vendor, product] = canon ? canon.split(":") : [tokens.vendor, tokens.product];
-    const match = `cpe:2.3:a:${vendor}:${product}:${tokens.version}`;
-    pushTarget(`${parsed.product} ${parsed.version}`, match);
+    // Shodan CPEs describe applications (a), operating systems (o), or hardware (h).
+    // Do not silently turn an OS/device CPE into an application CPE or replace its vendor.
+    if (!parsed?.version || !tokens || tokens.part !== "a" || !tokens.vendor || !tokens.product) continue;
+    const match = `cpe:2.3:a:${tokens.vendor}:${tokens.product}:${tokens.version}`;
+    pushTarget(`${parsed.product} ${parsed.version} (CPE: ${tokens.vendor}:${tokens.product})`, match);
     if (targets.length >= CONFIG.CPE_CVE_LIMIT) break;
   }
   if (targets.length < CONFIG.CPE_CVE_LIMIT) {
@@ -2051,7 +2040,6 @@ async function addCpeCveIntel(facts: Facts, out: Card[]): Promise<void> {
   if (!targets.length) return;
   const rows: Row[] = [];
   const map: Record<string, string[]> = {};
-  let total = 0;
   for (let i = 0; i < targets.length; i++) {
     if (i > 0) await sleep(CONFIG.NVD_DELAY_MS);
     const t = targets[i];
@@ -2070,18 +2058,17 @@ async function addCpeCveIntel(facts: Facts, out: Card[]): Promise<void> {
     if (ids.length) {
       map[t.match] = ids;
       facts.cves = uniq([...(facts.cves || []), ...ids]);
-      total += ids.length;
-      const src = fromCircl ? "CIRCL — produkt, bez filtra wersji" : `NVD, filtr wersji, ${res.total} trafień`;
-      rows.push({ k: t.label, v: `${ids.length} (${src}) CVE: ${ids.slice(0, 10).join(", ")}${ids.length > 10 ? " …" : ""}` });
+      const src = fromCircl ? "CIRCL — dopasowanie produktu, bez potwierdzenia wersji" : `NVD — wersja pasuje do konfiguracji podatności; ${res.total} wyników`;
+      rows.push({ k: t.label, v: `${src}. Przykładowe CVE: ${ids.slice(0, 8).join(", ")}${ids.length > 8 ? " …" : ""}` });
     } else if (res.error) {
       rows.push({ k: t.label, v: "⚠️ NVD nie odpowiedziało (limit zapytań), CIRCL też bez wyników — spróbuj ponownie później" });
     } else {
-      rows.push({ k: t.label, v: "✅ brak CVE dla tej wersji (NVD, filtr wersji)" });
+      rows.push({ k: t.label, v: "Brak dopasowań w NVD dla podanej wersji. To nie potwierdza, że produkt jest wolny od podatności." });
     }
   }
   facts.cpeCves = map;
-  facts.cpeCveCount = total;
-  if (total) addRisk(facts, `CPE→CVE×${total}`);
+  facts.cpeCveCount = uniq(Object.values(map).flat()).length;
+  if (facts.cpeCveCount) addRisk(facts, `CPE→CVE×${facts.cpeCveCount}`);
   if (rows.length) out.push({ title: "🎯 CVE dopasowane do aplikacji (CPE→NVD/CIRCL)", rows });
 }
 async function addEmailInfraIntel(hostname: string, facts: Facts, out: Card[]): Promise<void> {
