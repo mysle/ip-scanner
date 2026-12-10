@@ -1519,16 +1519,16 @@ function dnsblClearLabel(zone: string, response?: string): string {
 async function checkDnsbl(qname: string, zone: string): Promise<DnsblResult> {
   const d = await doh(qname, "A");
   if (!d) return { state: "unavailable", codes: [], details: [], reason: "brak odpowiedzi od resolverów DoH" };
-  const answers = (Array.isArray(d.Answer) ? d.Answer : []).filter((a: any) => Number(a.type) === 1);
-  const codes = uniq(answers.map((a: any) => String(a.data || "").trim()).filter(Boolean));
+  const answers: any[] = (Array.isArray(d.Answer) ? d.Answer : []).filter((a: any) => Number(a.type) === 1);
+  const codes: string[] = uniq<string>(answers.map((a: any) => String(a.data || "").trim()).filter((code: string) => Boolean(code)));
   const resolver = d._resolver;
   const ttls = answers.map((a: any) => Number(a.TTL)).filter((n: number) => Number.isFinite(n) && n >= 0);
   const ttl = ttls.length ? Math.min(...ttls) : undefined;
   const response = d.Status === 3 ? "NXDOMAIN" : d.Status === 0 ? (codes.length ? "A record" : "NODATA") : `DNS status ${d.Status ?? "unknown"}`;
-  const errorCodes = codes.filter(code => /^127\.255\.255\./.test(code) || (zone === "dbl.spamhaus.org" && code === "127.0.1.255") || ((zone === "multi.surbl.org" || zone === "black.uribl.com") && code === "127.0.0.1"));
+  const errorCodes: string[] = codes.filter((code: string) => /^127\.255\.255\./.test(code) || (zone === "dbl.spamhaus.org" && code === "127.0.1.255") || ((zone === "multi.surbl.org" || zone === "black.uribl.com") && code === "127.0.0.1"));
   if (errorCodes.length) return { state: "unavailable", codes, details: txtValues(await doh(qname, "TXT")), resolver, ttl, response, reason: uniq(errorCodes.map(code => dnsblCodeMeaning(zone, code))).join("; ") };
   if (codes.length) {
-    if (codes.some(code => !/^127\./.test(code))) return { state: "unavailable", codes, details: [], resolver, ttl, response, reason: "odpowiedź zawiera adres poza 127.0.0.0/8; wynik odrzucono jako nieoczekiwany" };
+    if (codes.some((code: string) => !/^127\./.test(code))) return { state: "unavailable", codes, details: [], resolver, ttl, response, reason: "odpowiedź zawiera adres poza 127.0.0.0/8; wynik odrzucono jako nieoczekiwany" };
     return { state: "listed", codes, details: txtValues(await doh(qname, "TXT")), resolver, ttl, response };
   }
   if (d.Status === 0 || d.Status === 3) return { state: "clear", codes: [], details: [], resolver, ttl, response };
