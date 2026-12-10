@@ -1,4 +1,4 @@
-type Row = { k: string; v: string; html?: boolean };
+type Row = { k: string; v: string; html?: boolean; copyText?: string };
 type Card = { title: string; rows: Row[] };
 type SubdomainHit = { name: string; ips: string[]; cname?: string; service?: string; dangling?: boolean };
 type CveMeta = {
@@ -576,11 +576,21 @@ function renderCards(cards: Card[]) {
       card.innerHTML = `<h3>${esc(c.title)}</h3>` + c.rows.map(r => `<div class="map">${r.v}</div>`).join("");
     } else {
       card.innerHTML = `<h3>${esc(c.title)}</h3>` + c.rows.map(r =>
-        `<div class="row"><span class="key">${esc(r.k)}</span><span class="val">${r.html ? r.v : esc(r.v)}</span></div>`
+        `<div class="row"><span class="key">${esc(r.k)}</span><span class="val">${r.html ? r.v : esc(r.v)}${r.copyText ? ` <button class="copy-btn" type="button" data-copy="${esc(r.copyText)}">Kopiuj</button>` : ""}</span></div>`
       ).join("");
     }
     root.appendChild(card);
   }
+  root.onclick = async (event) => {
+    const target = event.target as HTMLElement;
+    const button = target.closest<HTMLButtonElement>(".copy-btn");
+    if (!button) return;
+    try {
+      await navigator.clipboard.writeText(button.dataset.copy || "");
+      button.textContent = "Skopiowano";
+      setTimeout(() => { if (button.isConnected) button.textContent = "Kopiuj"; }, 1400);
+    } catch { button.textContent = "Kopiowanie niedostępne"; }
+  };
 }
 function asnNumber(asn?: string): string { return (asn || "").replace(/^AS/i, "").trim(); }
 function dash(v: unknown): string {
@@ -1600,19 +1610,49 @@ async function addDomainIntel(hostname: string, facts: Facts, out: Card[]): Prom
       { k: "DNSSEC", v: rdap.secureDNS ? String(!!rdap.secureDNS.delegationSigned) : "—" },
     ]});
   }
-  const types = ["A", "AAAA", "MX", "TXT", "NS", "CAA", "SOA"];
+  const types = ["A", "AAAA", "CNAME", "MX", "TXT", "NS", "CAA", "SOA", "DS", "DNSKEY"];
   const answers = await Promise.all(types.map(t => doh(hostname, t)));
   const dnsRows: Row[] = [];
+  const noData: string[] = [];
+  const unavailable: string[] = [];
+  const typeCodes: Record<string, number> = { A: 1, AAAA: 28, CNAME: 5, MX: 15, TXT: 16, NS: 2, CAA: 257, SOA: 6, DS: 43, DNSKEY: 48 };
+  const statusNames: Record<number, string> = { 0: "NOERROR", 1: "FORMERR", 2: "SERVFAIL", 3: "NXDOMAIN", 4: "NOTIMP", 5: "REFUSED" };
+  const ttl = (a: any) => Number.isFinite(Number(a.TTL)) ? ` · TTL ${a.TTL}s` : "";
   for (let i = 0; i < types.length; i++) {
-    const vals = (answers[i]?.Answer || []).map((a: any) => a.data).filter(Boolean);
-    if (vals.length) dnsRows.push({ k: types[i], v: vals.join(" | ") });
-    if (types[i] === "NS" && vals.length && !facts.nameservers?.length) {
-      const ns = vals.map((v: string) => String(v).replace(/\.$/, ""));
+    const type = types[i];
+    const response = answers[i];
+    const vals = (response?.Answer || []).filter((a: any) => Number(a.type) === typeCodes[type] && Boolean(a.data)).map((a: any) => {
+      const data = String(a.data).trim();
+      let detail = data;
+      if (type === "MX") {
+        const m = /^(\d+)\s+(.+)$/.exec(data);
+        if (m) detail = `priorytet ${m[1]} · ${m[2].replace(/\.$/, "")}`;
+      } else if (type === "NS" || type === "CNAME") detail = data.replace(/\.$/, "");
+      else if (type === "CAA") {
+        const m = /^(\d+)\s+(\S+)\s+"?([^\"]+)"?$/.exec(data);
+        if (m) detail = `flaga ${m[1]} · ${m[2]} · ${m[3]}`;
+      } else if (type === "SOA") {
+        const p = data.split(/\s+/);
+        if (p.length >= 7) detail = `primary ${p[0]} · kontakt ${p[1]} · serial ${p[2]} · refresh ${p[3]}s · retry ${p[4]}s · expire ${p[5]}s · minimum ${p[6]}s`;
+      } else if (type === "TXT") detail = data.replace(/^"|"$/g, "").replace(/"\s+"/g, "");
+      return `${detail}${ttl(a)}`;
+    });
+    if (vals.length) dnsRows.push({ k: `${type} · ${vals.length}`, v: vals.join(" | ").slice(0, 900) });
+    else if (!response) unavailable.push(type);
+    else if (response.Status === 0) noData.push(type);
+    else dnsRows.push({ k: type, v: `${statusNames[Number(response.Status)] || `DNS status ${response.Status}`}${response.Comment ? ` · ${String(response.Comment).slice(0, 180)}` : ""}` });
+    if (type === "NS" && vals.length && !facts.nameservers?.length) {
+      const ns = (response?.Answer || []).map((a: any) => String(a.data || "").replace(/\.$/, "")).filter(Boolean);
       facts.nameservers = ns;
       facts.dnsProvider = detectDnsProvider(ns);
     }
   }
-  if (dnsRows.length) out.push({ title: "🌐 DNS — rekordy domeny", rows: dnsRows });
+  if (noData.length) dnsRows.push({ k: "Brak rekordu", v: `${noData.join(", ")} · odpowiedź NOERROR (brak danych tego typu)` });
+  if (unavailable.length) dnsRows.push({ k: "Brak odpowiedzi", v: `${unavailable.join(", ")} · resolver nie zwrócił odpowiedzi` });
+  if (dnsRows.length) {
+    dnsRows.unshift({ k: "Zapytanie", v: `${hostname} · resolver Google DNS · TTL pokazuje czas cache odpowiedzi` });
+    out.push({ title: "🌐 DNS — rekordy domeny", rows: dnsRows });
+  }
   const ct = await getJson(`https://crt.sh/?q=${encodeURIComponent("%." + hostname)}&output=json`);
   if (Array.isArray(ct)) {
     const subs = uniq(ct.flatMap((x: any) => String(x.name_value || "").split(/\r?\n/)).map((s: string) => s.trim().toLowerCase()).filter(Boolean)).sort();
@@ -1656,7 +1696,9 @@ async function addWaybackIntel(hostname: string, facts: Facts, out: Card[]): Pro
   facts.waybackUrls = urls.slice(0, 20);
 }
 async function addEmailSecurityIntel(hostname: string, facts: Facts, out: Card[]): Promise<void> {
-  const dkimSelectors = ["default", "google", "selector1", "selector2", "k1", "mail", "dkim", "s1", "s2", "amazonses", "mandrill", "cm", "zoho", "protonmail"];
+  // DKIM selectors are not enumerable; this is a broad, explicitly limited
+  // dictionary probe. A miss does not prove that the domain has no DKIM.
+  const dkimSelectors = ["default", "google", "selector1", "selector2", "selector3", "selector2023", "selector2024", "selector2025", "selector2026", "k1", "k2", "k3", "mail", "email", "dkim", "dkim1", "dkim2", "s1", "s2", "s3", "smtp", "sendgrid", "amazonses", "mandrill", "cm", "zoho", "protonmail", "m1", "m2", "mx", "key1", "key2", "hs1", "hs2", "hubspot", "zendesk1", "zendesk2", "mailjet", "postmark", "sparkpost", "em", "d", "google1", "google2", "everlytickey1", "everlytickey2"];
   const [txt, dmarcResp, bimiResp, mtaStsResp, tlsRptResp, dnskeyResp, dsResp, dkimResults] = await Promise.all([
     doh(hostname, "TXT"),
     doh(`_dmarc.${hostname}`, "TXT"),
@@ -1667,7 +1709,8 @@ async function addEmailSecurityIntel(hostname: string, facts: Facts, out: Card[]
     doh(hostname, "DS"),
     mapLimit(dkimSelectors, 6, async sel => ({ sel, response: await doh(`${sel}._domainkey.${hostname}`, "TXT") })),
   ]);
-  const spf = txtValues(txt).find(v => /^v=spf1/i.test(v));
+  const spfRecords = txtValues(txt).filter(v => /^v=spf1(?:\s|$)/i.test(v));
+  const spf = spfRecords[0];
   const dmarc = txtValues(dmarcResp).find(v => /^v=DMARC1/i.test(v));
   const bimi = txtValues(bimiResp).find(v => /^v=BIMI1/i.test(v));
   const mtaSts = txtValues(mtaStsResp).find(v => /^v=STSv1/i.test(v));
@@ -1676,47 +1719,89 @@ async function addEmailSecurityIntel(hostname: string, facts: Facts, out: Card[]
   const dsRecords = (dsResp?.Answer || []).filter((a: any) => Number(a.type) === 43);
   const spfMechanisms = spf ? spf.split(/\s+/).slice(1) : [];
   const spfAll = spfMechanisms.find(m => /^[+\-~?]?all$/i.test(m));
-  const spfPolicy = spf ? (spfAll ? spfAll.replace(/all$/i, "") || "+" : "brak all") : "brak";
+  const spfQualifier = spfAll?.[0] && /[+\-~?]/.test(spfAll[0]) ? spfAll[0] : "+";
+  const spfPolicy = spf ? (spfAll ? ({ "+": "PASS — jawne dozwolenie", "-": "FAIL — odrzucaj", "~": "SOFTFAIL — oznacz jako podejrzane", "?": "NEUTRAL — bez rozstrzygnięcia" }[spfQualifier]) : "brak mechanizmu all — pozostałe źródła dostają wynik neutralny") : "brak";
   const dmarcTags = new Map<string, string>();
   if (dmarc) for (const part of dmarc.split(";")) {
     const i = part.indexOf("=");
     if (i > 0) dmarcTags.set(part.slice(0, i).trim().toLowerCase(), part.slice(i + 1).trim());
   }
   const dmarcPolicy = dmarc ? (dmarcTags.get("p") || "brak p") : "brak";
-  const foundDkim: string[] = [];
+  const foundDkim: Array<{ selector: string; value: string; keyType: string; keyBits?: number; ttl?: number; revoked: boolean }> = [];
+  const dkimAnswered = dkimResults.filter(r => r?.response).length;
   for (const r of dkimResults) {
     if (!r) continue;
-    const recs = txtValues(r.response).filter(v => /v=DKIM1|k=|p=/i.test(v));
-    if (!recs.length) continue;
-    const kt = recs.map(v => /(?:^|;)\s*k=([a-z0-9]+)/i.exec(v)?.[1]).find(Boolean) || "rsa?";
-    foundDkim.push(`${r.sel} (${kt})`);
+      const recs = txtValues(r.response).filter(v => /(?:^|;)\s*v=DKIM1(?:;|$)/i.test(v) && /(?:^|;)\s*p=/i.test(v));
+    for (const value of recs) {
+      const tags = new Map(value.split(";").map(part => part.trim()).filter(Boolean).map(part => {
+        const i = part.indexOf("=");
+        return (i > 0 ? [part.slice(0, i).trim().toLowerCase(), part.slice(i + 1).trim()] : [part.toLowerCase(), ""]) as [string, string];
+      }));
+      const keyType = tags.get("k") || "rsa (domyślny)";
+      const key = tags.get("p") || "";
+      const keyBits = keyType.toLowerCase() === "rsa" && key ? Math.max(0, Math.floor((key.replace(/=+$/, "").length * 6) / 8) * 8) : undefined;
+      const answer = r.response?.Answer?.find((a: any) => Number(a.type) === 16);
+      foundDkim.push({ selector: r.sel, value, keyType, keyBits, ttl: answer?.TTL, revoked: !key });
+    }
   }
-  let score = 0;
-  if (spf) score += 1;
-  if (spfAll && /^[-~]/.test(spfAll)) score += 1;
-  if (dmarc) score += 1;
-  if (/^(reject|quarantine)$/i.test(dmarcPolicy)) score += 2; else if (/^none$/i.test(dmarcPolicy)) score += 0.5;
-  if (foundDkim.length) score += 1;
-  if (dsRecords.length || dnskeys.length) score += 1;
-  if (mtaSts) score += 0.5;
-  if (tlsRpt) score += 0.5;
+  const dmarcTag = (key: string) => dmarcTags.get(key);
+  const dmarcReporting = [dmarcTag("rua") ? `rua=${dmarcTag("rua")}` : "", dmarcTag("ruf") ? `ruf=${dmarcTag("ruf")}` : ""].filter(Boolean).join(" · ");
+  const dmarcAlignment = `adkim=${dmarcTag("adkim") || "r (domyślnie)"} · aspf=${dmarcTag("aspf") || "r (domyślnie)"}`;
+  const dnssecAd = Boolean(dnskeyResp?.AD || dsResp?.AD);
+  const dnssecStatus = dnssecAd ? "zweryfikowane przez resolver (flaga AD)" : (dsRecords.length || dnskeys.length) ? "rekordy są, ale resolver nie potwierdził AD" : (!dnskeyResp || !dsResp) ? "brak odpowiedzi DNS" : "brak DS/DNSKEY — domena może nie być podpisana";
+  const mtaPolicy = await getText(`https://mta-sts.${hostname}/.well-known/mta-sts.txt`);
+  const mtaFields = mtaPolicy?.split(/\r?\n/).map(s => s.trim()).filter(Boolean) || [];
+  const mtaMode = mtaFields.find(s => /^mode:/i.test(s))?.split(":").slice(1).join(":").trim();
+  const mtaMx = mtaFields.filter(s => /^mx:/i.test(s)).map(s => s.slice(s.indexOf(":") + 1).trim());
+  const mtaMaxAge = mtaFields.find(s => /^max_age:/i.test(s))?.split(":").slice(1).join(":").trim();
   facts.spfPolicy = spfPolicy;
   facts.dmarcPolicy = dmarcPolicy;
-  facts.dkimSelectors = foundDkim;
-  facts.emailSecurity = `${Math.round(score * 10) / 10}/7`;
-  if (!dmarc || /^(none|brak)/i.test(dmarcPolicy)) addRisk(facts, dmarc ? "DMARC none" : "DMARC brak");
-  if (!spf) addRisk(facts, "SPF brak");
-  if (spfAll && /^\+/.test(spfAll)) addRisk(facts, "SPF +all");
-  out.push({ title: "📧 E-mail security — SPF / DMARC / DKIM / MTA-STS", rows: [
-    { k: "SPF", v: spf ? `${spf}${spfAll ? ` · all: ${spfPolicy || "+"}` : ""}` : "❌ brak" },
-    { k: "DMARC", v: dmarc ? `${dmarc}${dmarcPolicy !== "brak" ? ` · p=${dmarcPolicy}` : ""}` : "❌ brak" },
-    { k: "DKIM", v: foundDkim.length ? foundDkim.join(", ") : "❌ brak wykrytych" },
-    { k: "BIMI", v: bimi || "brak" },
-    { k: "MTA-STS", v: mtaSts || "brak" },
-    { k: "TLS-RPT", v: tlsRpt || "brak" },
-    { k: "DNSSEC", v: `DS: ${dsRecords.length ? "✅" : "❌"} · DNSKEY: ${dnskeys.length ? "✅" : "❌"}` },
-    { k: "Ocena", v: `${facts.emailSecurity} (SPF/DMARC/DKIM/DNSSEC/MTA-STS/TLS-RPT)` },
-  ]});
+  facts.dkimSelectors = foundDkim.filter(r => !r.revoked).map(r => `${r.selector} (${r.keyType}${r.keyBits ? ` ${r.keyBits} bit` : ""})`);
+  const dkimFound = foundDkim.some(r => !r.revoked);
+  const hasDmarcEnforcement = /^(reject|quarantine)$/i.test(dmarcPolicy);
+  facts.emailSecurity = (!txt || !dmarcResp) ? "Niepełne dane DNS" : (!dmarc || !spf) ? "Wymaga poprawy" : (!hasDmarcEnforcement || !dkimFound || !mtaSts || !spfAll || spfQualifier === "+") ? "Częściowa ochrona" : "Podstawowe mechanizmy wykryte";
+  if ((dmarcResp && !dmarc) || (dmarc && /^(none|brak)/i.test(dmarcPolicy))) addRisk(facts, dmarc ? "DMARC none" : "DMARC brak");
+  if (txt && !spf) addRisk(facts, "SPF brak");
+  if (spfAll && spfQualifier === "+") addRisk(facts, "SPF +all");
+  const rows: Row[] = [
+    { k: "Cel", v: hostname },
+    { k: "SPF — werdykt", v: !spf ? (txt ? "Nie znaleziono rekordu SPF" : "Nie udało się odczytać TXT") : `${spfPolicy} · mechanizm końcowy: ${spfAll || "brak"}` },
+  ];
+  if (spf) {
+    rows.push({ k: "SPF — rekord", v: spf, copyText: spf });
+    const lookupMechanisms = spfMechanisms.filter(m => /^(include:|redirect=|a(?::|\/|$)|mx(?::|\/|$)|ptr(?::|$)|exists:)/i.test(m));
+    rows.push({ k: "SPF — mechanizmy DNS", v: `${lookupMechanisms.length} bezpośrednich (limit SPF to 10 zapytań DNS w całym łańcuchu)${lookupMechanisms.length ? ` · ${lookupMechanisms.join(", ")}` : ""}` });
+    if (lookupMechanisms.length >= 10) rows.push({ k: "SPF — ostrzeżenie", v: "Już same mechanizmy bezpośrednie osiągają limit 10; includes mogą go dodatkowo przekroczyć. Skaner nie rozwija całego łańcucha SPF." });
+    if (spfRecords.length > 1) rows.push({ k: "SPF — uwaga", v: `Wykryto ${spfRecords.length} rekordy SPF; domena powinna publikować jeden rekord SPF.` });
+  }
+  rows.push({ k: "DMARC — polityka", v: !dmarc ? (!dmarcResp ? `Nie udało się odczytać _dmarc.${hostname}` : `Nie znaleziono rekordu pod _dmarc.${hostname}`) : `p=${dmarcPolicy} · sp=${dmarcTag("sp") || "dziedziczy p"} · pct=${dmarcTag("pct") || "100 (domyślnie)"}` });
+  if (dmarc) {
+    rows.push({ k: "DMARC — rekord", v: dmarc, copyText: dmarc });
+    rows.push({ k: "DMARC — zgodność", v: dmarcAlignment });
+    if (dmarcReporting) rows.push({ k: "DMARC — raporty", v: dmarcReporting, copyText: dmarcReporting });
+    rows.push({ k: "DMARC — raportowanie", v: dmarcReporting ? "Adresy raportów wykryte; sprawdź, czy skrzynki są obsługiwane i skonfigurowane." : "Brak rua/ruf — domena nie wskazuje odbiorcy raportów DMARC." });
+  }
+  rows.push({ k: "DKIM — wykryte selektory", v: foundDkim.length ? `${foundDkim.length} z ${dkimSelectors.length} sprawdzonych` : dkimAnswered ? `Nie znaleziono w ${dkimAnswered}/${dkimSelectors.length} odpowiedziach DNS. Selektorów nie da się wylistować, więc to nie dowodzi braku DKIM.` : `Nie udało się odczytać odpowiedzi dla ${dkimSelectors.length} selektorów.` });
+  for (const key of foundDkim) rows.push({ k: `DKIM — ${key.selector}`, v: `${key.revoked ? "klucz odwołany (p= puste)" : `${key.keyType}${key.keyBits ? ` · około ${key.keyBits} bit` : ""}`} · TTL ${key.ttl ?? "?"}s · ${key.value}`, copyText: key.value });
+  rows.push({ k: "BIMI", v: bimi ? `${bimi} · rekord DNS znaleziony; wymagania logo/VMC nie są tu walidowane.` : !bimiResp ? `Nie udało się odczytać default._bimi.${hostname}` : `Brak rekordu BIMI pod default._bimi.${hostname}`, ...(bimi ? { copyText: bimi } : {}) });
+  rows.push({ k: "MTA-STS", v: mtaSts ? `${mtaSts}${mtaMode ? ` · tryb ${mtaMode}` : " · nie udało się pobrać polityki HTTPS"}${mtaMx.length ? ` · MX: ${mtaMx.join(", ")}` : mtaPolicy ? " · brak wpisu mx w pliku polityki" : ""}${mtaMaxAge ? ` · max_age ${mtaMaxAge}s` : ""}` : !mtaStsResp ? `Nie udało się odczytać _mta-sts.${hostname}` : `Brak rekordu DNS _mta-sts.${hostname}` });
+  if (mtaPolicy) rows.push({ k: "MTA-STS — polityka HTTPS", v: mtaFields.join(" · "), copyText: mtaFields.join("\n") });
+  rows.push({ k: "TLS-RPT", v: tlsRpt ? `${tlsRpt} · rekord wykryty; nie wysłano testowego raportu.` : !tlsRptResp ? `Nie udało się odczytać _smtp._tls.${hostname}` : `Brak rekordu pod _smtp._tls.${hostname}`, ...(tlsRpt ? { copyText: tlsRpt } : {}) });
+  rows.push({ k: "DNSSEC", v: `${dnssecStatus} · DS: ${dsRecords.length} · DNSKEY: ${dnskeys.length}` });
+  if (dsRecords.length) rows.push({ k: "DS", v: dsRecords.map((a: any) => a.data).join(" | "), copyText: dsRecords.map((a: any) => a.data).join("\n") });
+  if (dnskeys.length) rows.push({ k: "DNSKEY", v: dnskeys.map((a: any) => String(a.data || "")).join(" | ").slice(0, 500), copyText: dnskeys.map((a: any) => a.data).join("\n") });
+  rows.push({ k: "Podsumowanie", v: `${facts.emailSecurity} — ocena orientacyjna na podstawie wykrytych rekordów; skaner nie potwierdza dostarczalności wiadomości ani faktycznego egzekwowania polityk.` });
+  const recommendations: string[] = [];
+  if (txt && !spf) recommendations.push("SPF: zinwentaryzuj wszystkie systemy wysyłające pocztę i opublikuj jeden rekord SPF.");
+  else if (spf && !spfAll) recommendations.push("SPF: rozważ dodanie końcowego all po sprawdzeniu wszystkich nadawców; obecny rekord nie określa jawnie wyniku dla pozostałych.");
+  if (dmarcResp && !dmarc) recommendations.push("DMARC: dodaj rekord _dmarc; zacznij od monitoringu p=none i skrzynki rua, potem zaostrzaj politykę po analizie raportów.");
+  else if (dmarc && /^none$/i.test(dmarcPolicy)) recommendations.push("DMARC: p=none tylko monitoruje; analizuj raporty i rozważ quarantine/reject po potwierdzeniu poprawnego SPF/DKIM.");
+  if (!dkimFound && dkimAnswered) recommendations.push("DKIM: nie wykryto znanych selektorów; sprawdź selektor u dostawcy poczty i zweryfikuj go ręcznie, bo selektorów nie da się enumerować.");
+  if (mtaStsResp && !mtaSts) recommendations.push("MTA-STS: dodaj rekord _mta-sts i politykę HTTPS, jeśli chcesz wymuszać TLS między serwerami poczty.");
+  if (tlsRptResp && !tlsRpt) recommendations.push("TLS-RPT: dodaj _smtp._tls z adresem do raportów, aby otrzymywać raporty o problemach z TLS.");
+  if (recommendations.length) rows.push({ k: "Co warto zrobić", v: recommendations.join(" · ") });
+  rows.push({ k: "Kopiowanie", v: "Przy rekordach kliknij „Kopiuj”, aby skopiować samą wartość." });
+  out.push({ title: "📧 Poczta domeny — SPF, DMARC, DKIM i TLS", rows });
 }
 async function addCertificateTransparency(hostname: string, facts: Facts, out: Card[]): Promise<void> {
   const d = await getJson(`https://api.certspotter.com/v1/issuances?domain=${encodeURIComponent(hostname)}&include_subdomains=true&expand=dns_names&expand=issuer`);

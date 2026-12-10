@@ -32,7 +32,8 @@
     .card h3 { margin:0 0 12px; color:var(--accent); font-size:14px; text-transform:uppercase; letter-spacing:.05em; }
     .row { display:flex; justify-content:space-between; gap:8px; padding:6px 0; border-bottom:1px solid #1a3a1a; font-size:15px; font-family: "Courier New", monospace; }
     .row:last-child { border-bottom:none; }
-    .key { color:#4ade80; opacity:.85; }
+    .key { color:#4ade80; opacity:.85; white-space:nowrap; }
+    .key::after { content:":"; }
     .val { text-align:right; word-break:break-all; color:#4ade80; }
     #results { background:#000; padding:16px; border-radius:12px; border:1px solid #1a3a1a; }
     .card { background:#050a05; border:1px solid #1a3a1a; }
@@ -43,6 +44,8 @@
     iframe { width:100%; height:100%; border:0; }
     .val a.ext { color:#39ff14; text-decoration:none; border-bottom:1px dotted #39ff14; }
     .val a.ext:hover { color:#fff; border-bottom-color:#fff; }
+    .copy-btn { margin-left:8px; padding:3px 8px; border:1px solid #28613a; border-radius:6px; background:#0b160e; color:#9af7a6; font:12px system-ui,sans-serif; cursor:pointer; }
+    .copy-btn:hover { background:#17321d; color:#fff; }
   </style>
 </head>
 <body>
