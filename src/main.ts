@@ -359,13 +359,15 @@ function addTech(f: Facts, tech: Tech) {
   if (!name || name.length > 60) return;
   const norm = (s: string) => s.toLowerCase().replace(/\s+/g, " ").trim();
   const list = f.technologies || (f.technologies = []);
-  const existing = list.find(t => norm(t.name) === norm(name) || (t.name === name && !t.version && !tech.version));
+  const version = cleanVersion(tech.version);
+  const existing = list.find(t => norm(t.name) === norm(name) && norm(t.version || "") === norm(version || ""));
   if (existing) {
-    if (!existing.version && tech.version) existing.version = tech.version;
     if (!existing.category && tech.category) existing.category = tech.category;
+    const sources = uniq([...(existing.source || "").split(" · "), tech.source].filter(Boolean));
+    existing.source = sources.slice(0, 4).join(" · ");
     return;
   }
-  list.push({ name, version: cleanVersion(tech.version), category: tech.category, source: tech.source });
+  list.push({ name, version, category: tech.category, source: tech.source });
 }
 function providersFromText(text: string, map: Array<[RegExp, string]>): string[] {
   const t = String(text || "").toLowerCase();
@@ -604,6 +606,7 @@ function renderCards(cards: Card[]) {
     const card = document.createElement("div");
     card.className = "card";
     if (c.title === "🌐 DNS — rekordy domeny") card.classList.add("dns-card");
+    if (c.title === "🤖 robots.txt / security.txt") card.classList.add("robots-card");
     if (c.title === "🧩 Nagłówki HTTP / aplikacja") card.classList.add("http-header-card");
     if (c.title === "Mapa") {
       card.innerHTML = `<h3>${esc(c.title)}</h3>` + c.rows.map(r => `<div class="map">${r.v}</div>`).join("");
@@ -946,6 +949,20 @@ async function addWhatWebIntel(hostname: string | undefined, ip: string, facts: 
   }
   const lower = raw.toLowerCase();
   for (const [re, name, category] of WHATWEB_TECH) if (re.test(lower)) addTech(facts, { name, category, source: "WhatWeb" });
+  const versionedPlugins: Array<[RegExp, string, string]> = [
+    [/\bWordPress\[([^\]]+)\]/i, "WordPress", "CMS"], [/\bDrupal\[([^\]]+)\]/i, "Drupal", "CMS"],
+    [/\bJoomla\[([^\]]+)\]/i, "Joomla", "CMS"], [/\bPHP\[([^\]]+)\]/i, "PHP", "Język / runtime"],
+    [/\bnginx\[([^\]]+)\]/i, "nginx", "Serwer WWW"], [/\bApache\[([^\]]+)\]/i, "Apache HTTP Server", "Serwer WWW"],
+    [/\bMicrosoft-IIS\[([^\]]+)\]/i, "Microsoft IIS", "Serwer WWW"], [/\bOpenResty\[([^\]]+)\]/i, "OpenResty", "Serwer WWW"],
+    [/\bLiteSpeed\[([^\]]+)\]/i, "LiteSpeed", "Serwer WWW"], [/\bjQuery\[([^\]]+)\]/i, "jQuery", "Biblioteka JS"],
+    [/\bReact\[([^\]]+)\]/i, "React", "Framework JS"], [/\bVue(?:\.js)?\[([^\]]+)\]/i, "Vue.js", "Framework JS"],
+    [/\bBootstrap\[([^\]]+)\]/i, "Bootstrap", "Biblioteka CSS"], [/\bMagento\[([^\]]+)\]/i, "Magento", "Platforma e-commerce"],
+    [/\bPrestaShop\[([^\]]+)\]/i, "PrestaShop", "Platforma e-commerce"], [/\bTomcat\[([^\]]+)\]/i, "Apache Tomcat", "Aplikacja / Java"],
+  ];
+  for (const [re, name, category] of versionedPlugins) {
+    const version = re.exec(raw)?.[1];
+    if (version) addTech(facts, { name, version, category, source: "WhatWeb · wersja z fingerprintu" });
+  }
   const waf = detectWafFromText(raw);
   const edge = detectEdgeFromText(raw);
   if (waf) facts.waf = mergeSignal(facts.waf, waf);
@@ -1268,23 +1285,28 @@ async function addOtxIntel(ip: string, facts: Facts, out: Card[]): Promise<void>
   const count = typeof pi.count === "number" ? pi.count : pulses.length;
   facts.otxPulses = count;
   if (typeof d.reputation === "number") facts.otxReputation = d.reputation;
-  const validation = (d.validation || []).map((v: any) => v.message || v.name).filter(Boolean);
+  const validation = (Array.isArray(d.validation) ? d.validation : []).map((v: any) => v.message || v.name || v).filter(Boolean);
   for (const msg of validation) if (/tor/i.test(String(msg))) addRisk(facts, "Tor");
   const related = pi.related?.other || {};
   const malwareFamilies = (related.malware_families || []).slice(0, 10);
   const adversaries = (related.adversary || []).slice(0, 10);
   const industries = (related.industries || []).slice(0, 10);
   const tags = new Set<string>();
-  const names = pulses.slice(0, 6).map((p: any) => { (p.tags || []).forEach((t: string) => tags.add(t)); return p.name; }).filter(Boolean);
+  const pulseRows = pulses.slice(0, 8).map((p: any) => {
+    (Array.isArray(p.tags) ? p.tags : []).forEach((t: string) => tags.add(t));
+    const meta = [p.author_name && `autor: ${p.author_name}`, p.modified && `aktualizacja: ${String(p.modified).slice(0, 10)}`, p.indicator_count != null && `IOC: ${p.indicator_count}`].filter(Boolean).join(" · ");
+    return `${p.name || "Pulse bez nazwy"}${meta ? ` (${meta})` : ""}${p.description ? `\n  ${String(p.description).replace(/\s+/g, " ").slice(0, 220)}` : ""}`;
+  });
   const rows: Row[] = [
-    { k: "Reputacja", v: String(d.reputation ?? "—") },
-    { k: "Pulsy zagrożeń", v: String(count) },
-    { k: "Walidacja", v: validation.join(", ") || "—" },
+    { k: "Reputacja OTX", v: `${d.reputation ?? "brak wyniku"} · ocena źródła OTX, nie prawdopodobieństwo infekcji ani werdykt` },
+    { k: "Powiązane pulsy", v: `${count} · liczba kolekcji OTX, które wymieniają ten adres` },
+    { k: "Walidacja OTX", v: validation.join(" · ") || "brak dodatkowych komunikatów walidacji" },
     { k: "Malware", v: malwareFamilies.join(", ") || "—" },
     { k: "Adwersarze", v: adversaries.join(", ") || "—" },
     { k: "Branże", v: industries.join(", ") || "—" },
     { k: "Tagi", v: Array.from(tags).slice(0, 20).join(", ") || "—" },
-    { k: "Ostatnie pulsy", v: names.join(" · ").slice(0, 500) || "—" },
+    { k: "Pulsy (najnowsze z odpowiedzi)", v: pulseRows.join("\n") || "Brak pulse’ów w zwróconym zestawie." },
+    { k: "Interpretacja", v: "Pulse to publiczna kolekcja IOC utworzona przez społeczność. Liczba pulse’ów i ich treść są sygnałami do weryfikacji; nie dowodzą, że host jest obecnie przejęty." },
   ];
   const malware = await getJson(`${base}/malware`);
   if (malware && Array.isArray(malware.data) && malware.data.length) {
@@ -1304,14 +1326,19 @@ async function addOtxDomainIntel(hostname: string, facts: Facts, out: Card[]): P
   const pulses: any[] = Array.isArray(pi.pulses) ? pi.pulses : [];
   const count = typeof pi.count === "number" ? pi.count : pulses.length;
   facts.otxPulses = Math.max(facts.otxPulses || 0, count);
-  const names = pulses.slice(0, 5).map((p: any) => p.name).filter(Boolean);
+  const pulseRows = pulses.slice(0, 8).map((p: any) => {
+    const meta = [p.author_name && `autor: ${p.author_name}`, p.modified && `aktualizacja: ${String(p.modified).slice(0, 10)}`, p.indicator_count != null && `IOC: ${p.indicator_count}`].filter(Boolean).join(" · ");
+    return `${p.name || "Pulse bez nazwy"}${meta ? ` (${meta})` : ""}${p.description ? `\n  ${String(p.description).replace(/\s+/g, " ").slice(0, 220)}` : ""}`;
+  });
   const tags = new Set<string>();
-  pulses.slice(0, 8).forEach((p: any) => (p.tags || []).forEach((t: string) => tags.add(t)));
+  pulses.slice(0, 8).forEach((p: any) => (Array.isArray(p.tags) ? p.tags : []).forEach((t: string) => tags.add(t)));
   out.push({ title: "🛡️ AlienVault OTX — domena", rows: [
-    { k: "Reputacja", v: String(d.reputation ?? "—") },
-    { k: "Pulsy", v: String(count) },
+    { k: "Domena sprawdzona", v: hostname },
+    { k: "Reputacja OTX", v: `${d.reputation ?? "brak wyniku"} · ocena źródła OTX, nie prawdopodobieństwo infekcji ani werdykt` },
+    { k: "Powiązane pulsy", v: `${count} · liczba kolekcji OTX, które wymieniają domenę` },
     { k: "Tagi", v: Array.from(tags).slice(0, 15).join(", ") || "—" },
-    { k: "Ostatnie pulsy", v: names.join(" · ") || "—" },
+    { k: "Pulsy (najnowsze z odpowiedzi)", v: pulseRows.join("\n") || "Brak pulse’ów w zwróconym zestawie." },
+    { k: "Interpretacja", v: "Pulse to publiczna kolekcja IOC utworzona przez społeczność. Wpis może dotyczyć tylko konkretnego URL-a lub historycznej aktywności, a nie całej domeny obecnie." },
   ]});
 }
 async function addIpapiIsIntel(ip: string, facts: Facts, out: Card[]): Promise<void> {
@@ -2182,32 +2209,73 @@ async function addRobotsSecurityTxt(hostname: string, facts: Facts, out: Card[])
     jinaText(`https://${hostname}/robots.txt`),
     jinaText(`https://${hostname}/.well-known/security.txt`),
   ]);
-  const rows: Row[] = [];
-  if (robots && !/<html|<!doctype/i.test(robots.slice(0, 200))) {
-    const lines = robots.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
-    const disallow = lines.filter(l => /^disallow:/i.test(l)).map(l => l.replace(/^disallow:\s*/i, "")).filter(Boolean);
-    const allow = lines.filter(l => /^allow:/i.test(l)).map(l => l.replace(/^allow:\s*/i, "")).filter(Boolean);
-    const sitemaps = lines.filter(l => /^sitemap:/i.test(l)).map(l => l.replace(/^sitemap:\s*/i, "")).filter(Boolean);
-    facts.robotsDisallow = disallow;
-    facts.sitemaps = sitemaps;
-    rows.push({ k: "robots.txt", v: `znaleziony (${lines.length} linii)` });
-    if (disallow.length) rows.push({ k: "Disallow", v: disallow.slice(0, 40).join(", ") });
-    if (allow.length) rows.push({ k: "Allow", v: allow.slice(0, 15).join(", ") });
-    if (sitemaps.length) rows.push({ k: "Sitemap", v: sitemaps.slice(0, 10).join(", ") });
+  const rows: Row[] = [{ k: "Domena", v: hostname }];
+  const isDocument = (text: string | null): text is string => !!text && !/<html|<!doctype/i.test(text.slice(0, 300));
+  const robotDocument = isDocument(robots) ? robots : null;
+  const securityDocument = isDocument(security) ? security : null;
+
+  if (robotDocument) {
+    const lines = robotDocument.split(/\r?\n/).map(line => line.replace(/\s*#.*$/, "").trim()).filter(Boolean);
+    const directives = lines.map(line => {
+      const m = /^([a-z-]+)\s*:\s*(.*)$/i.exec(line);
+      return m ? { key: m[1].toLowerCase(), value: m[2].trim() } : null;
+    }).filter((item): item is { key: string; value: string } => !!item);
+    const disallow = directives.filter(item => item.key === "disallow" && item.value).map(item => item.value);
+    const allow = directives.filter(item => item.key === "allow" && item.value).map(item => item.value);
+    const sitemaps = uniq(directives.filter(item => item.key === "sitemap" && item.value).map(item => item.value));
+    const agents = uniq(directives.filter(item => item.key === "user-agent" && item.value).map(item => item.value));
+    facts.robotsDisallow = uniq(disallow);
+    facts.sitemaps = uniq([...(facts.sitemaps || []), ...sitemaps]);
+    const robotsSummary = disallow.length
+      ? `${uniq(disallow).length} wskazówek Disallow dla robotów indeksujących`
+      : "plik znaleziony; nie zawiera niepustych reguł Disallow";
+    rows.push({ k: "🤖 robots.txt", v: `✅ Znaleziony · ${robotsSummary}` });
+    rows.push({ k: "Co to oznacza", v: "To wskazówki dla robotów (np. wyszukiwarek), a nie blokada dostępu. Wymienione ścieżki mogą być nadal publicznie dostępne." });
+    if (agents.length) rows.push({ k: "Reguły dla robotów", v: agents.slice(0, 20).join(", ") });
+    if (disallow.length) rows.push({ k: "Pomijane ścieżki", v: uniq(disallow).slice(0, 30).join("\n") });
+    if (allow.length) rows.push({ k: "Jawnie dozwolone ścieżki", v: uniq(allow).slice(0, 20).join("\n") });
+    if (sitemaps.length) rows.push({ k: "Mapy witryny", v: sitemaps.slice(0, 10).join("\n") });
+    const crawlDelay = directives.filter(item => item.key === "crawl-delay" && item.value).map(item => item.value);
+    if (crawlDelay.length) rows.push({ k: "Opóźnienie indeksowania", v: `${uniq(crawlDelay).join(", ")} s` });
+  } else {
+    rows.push({ k: "🤖 robots.txt", v: "⚪ Nie znaleziono czytelnego pliku; może nie istnieć albo serwer/proxy nie udostępnił jego treści." });
   }
-  if (security && !/<html|<!doctype/i.test(security.slice(0, 200))) {
-    const lines = security.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
-    const getValues = (key: string) => lines.filter(l => new RegExp(`^${key}:`, "i").test(l)).map(l => l.replace(new RegExp(`^${key}:\\s*`, "i"), ""));
-    const contacts = getValues("Contact");
-    const expires = getValues("Expires");
-    const policy = getValues("Policy");
+
+  if (securityDocument) {
+    const fields = new Map<string, string[]>();
+    for (const line of securityDocument.split(/\r?\n/)) {
+      const clean = line.trim();
+      const m = /^([a-z][a-z-]*)\s*:\s*(.*?)\s*$/i.exec(clean);
+      if (m && m[2]) {
+        const key = m[1].toLowerCase();
+        const values = fields.get(key) || [];
+        values.push(m[2]);
+        fields.set(key, values);
+      }
+    }
+    const get = (key: string) => fields.get(key) || [];
+    const contacts = get("contact");
+    const expires = get("expires");
+    const policies = get("policy");
     facts.securityTxt = contacts;
-    rows.push({ k: "security.txt", v: "znaleziony" });
-    if (contacts.length) rows.push({ k: "Contact", v: contacts.join(", ") });
-    if (expires.length) rows.push({ k: "Expires", v: expires.join(", ") });
-    if (policy.length) rows.push({ k: "Policy", v: policy.join(", ") });
+    rows.push({ k: "🛡️ security.txt", v: "✅ Znaleziony · plik kontaktowy dla zgłoszeń bezpieczeństwa" });
+    if (contacts.length) rows.push({ k: "Kontakt ds. bezpieczeństwa", v: contacts.join("\n") });
+    else rows.push({ k: "Kontakt", v: "Plik nie zawiera rozpoznanego pola Contact." });
+    if (policies.length) rows.push({ k: "Zasady zgłaszania", v: policies.join("\n") });
+    if (expires.length) {
+      const expiry = Date.parse(expires[0]);
+      const state = Number.isFinite(expiry) ? (expiry < Date.now() ? " · termin minął" : " · nadal ważny") : "";
+      rows.push({ k: "Ważność pliku", v: `${expires.join("\n")}${state}` });
+    }
+    for (const [field, label] of [["preferred-languages", "Preferowane języki"], ["encryption", "Szyfrowanie"], ["acknowledgments", "Podziękowania"], ["hiring", "Rekrutacja"], ["canonical", "Adres kanoniczny"]]) {
+      const values = get(field);
+      if (values.length) rows.push({ k: label, v: values.join("\n") });
+    }
+  } else {
+    rows.push({ k: "🛡️ security.txt", v: "⚪ Nie znaleziono czytelnego pliku; może nie istnieć albo serwer/proxy nie udostępnił jego treści." });
   }
-  if (rows.length) out.push({ title: "🤖 robots.txt / security.txt", rows });
+  rows.push({ k: "Źródło", v: `https://${hostname}/robots.txt · https://${hostname}/.well-known/security.txt` });
+  out.push({ title: "🤖 robots.txt / security.txt", rows });
 }
 async function addHttpHeadersIntel(hostname: string | undefined, ip: string, facts: Facts, out: Card[]): Promise<void> {
   // Use HEAD through a CORS proxy so the browser can read the target's response
@@ -2807,10 +2875,16 @@ function addTechnologiesCard(facts: Facts, out: Card[]): void {
     byCat.get(c)!.push(t);
   }
   const fmt = (t: Tech) => `${t.name}${t.version ? ` ${t.version}` : ""}`;
-  const rows: Row[] = [{ k: "Wykryte technologie", v: String(techs.length) }];
+  const withVersion = techs.filter(t => t.version).length;
+  const rows: Row[] = [
+    { k: "Wykryte technologie", v: `${techs.length} · ${withVersion} z rozpoznaną wersją` },
+    { k: "Jak czytać", v: "Wersja pojawia się tylko wtedy, gdy źródło ujawniło ją wprost. Nagłówki i fingerprinty mogą być ukryte, zmienione lub nieaktualne; obecność technologii nie potwierdza podatności." },
+  ];
   for (const [cat, list] of Array.from(byCat.entries()).sort((a, b) => a[0].localeCompare(b[0]))) {
     rows.push({ k: cat, v: uniq(list.map(fmt)).sort().join(", ").slice(0, 500) });
   }
+  const evidence = techs.slice(0, 45).map(t => `${fmt(t)} · ${t.source || "źródło nieopisane"}`);
+  if (evidence.length) rows.push({ k: "Źródła i dowody", v: evidence.join("\n") });
   out.push({ title: "🧩 Aplikacje / technologie i wersje", rows });
 }
 function buildSummary(f: Facts): Card | null {
