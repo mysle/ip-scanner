@@ -38,8 +38,9 @@ type Facts = {
   technologies?: Tech[]; portDetails?: PortSvc[];
   httpHeaders?: Record<string, string[]>;
   serverHeader?: string; poweredBy?: string; headerSource?: string;
+  edgeProvider?: string; securityHeaderCount?: number;
   httpTitle?: string; httpFinalUrl?: string; httpMethods?: string[];
-  securityHeadersFound?: string[]; securityHeadersMissing?: string[]; securityScore?: number;
+  securityHeadersFound?: string[]; securityHeadersMissing?: string[]; securityHeaderIssues?: string[]; securityScore?: number;
   cookieIssues?: string[];
   waf?: string;
   srvRecords?: Array<{ service: string; target: string; port: number; priority: number; weight: number }>;
@@ -413,24 +414,28 @@ const SaaS_VERIFY: Array<[RegExp, string]> = [
   [/netlify/i, "Netlify"],
 ];
 const HEADER_TECH: Array<[string, RegExp, string, string?]> = [
-  ["server", /nginx(?:\/([\d.]+))?/i, "nginx", "Serwer WWW"],
-  ["server", /apache(?:\/([\d.]+))?/i, "Apache HTTP Server", "Serwer WWW"],
-  ["server", /microsoft-iis(?:\/([\d.]+))?/i, "Microsoft IIS", "Serwer WWW"],
-  ["server", /litespeed/i, "LiteSpeed", "Serwer WWW"],
-  ["server", /openresty(?:\/([\d.]+))?/i, "OpenResty", "Serwer WWW"],
-  ["server", /cloudflare/i, "Cloudflare", "CDN / WAF"],
-  ["server", /gunicorn(?:\/([\d.]+))?/i, "Gunicorn", "Aplikacja / WSGI"],
-  ["server", /caddy/i, "Caddy", "Serwer WWW"],
-  ["server", /envoy/i, "Envoy", "Proxy / service mesh"],
-  ["server", /jetty/i, "Jetty", "Aplikacja / Java"],
+  ["server", /\bnginx(?:\/([\d.]+))?(?=\s|$)/i, "nginx", "Serwer WWW"],
+  ["server", /\bApache(?:\/([\d.]+))?(?=\s|$)/i, "Apache HTTP Server", "Serwer WWW"],
+  ["server", /\bMicrosoft-IIS(?:\/([\d.]+))?(?=\s|$)/i, "Microsoft IIS", "Serwer WWW"],
+  ["server", /\bLiteSpeed(?:\/([\d.]+))?(?=\s|$)/i, "LiteSpeed", "Serwer WWW"],
+  ["server", /\bOpenResty(?:\/([\d.]+))?(?=\s|$)/i, "OpenResty", "Serwer WWW"],
+  ["server", /\bgunicorn(?:\/([\d.]+))?(?=\s|$)/i, "Gunicorn", "Aplikacja / WSGI"],
+  ["server", /\buvicorn(?:\/([\d.]+))?(?=\s|$)/i, "Uvicorn", "Aplikacja / ASGI"],
+  ["server", /\bCaddy(?:\/([\d.]+))?(?=\s|$)/i, "Caddy", "Serwer WWW"],
+  ["server", /\bEnvoy(?:\/([\d.]+))?(?=\s|$)/i, "Envoy", "Proxy / service mesh"],
+  ["server", /\bJetty(?:\(([\d.]+)\))?(?=\s|$)/i, "Jetty", "Aplikacja / Java"],
+  ["server", /\bKestrel(?:\/([\d.]+))?(?=\s|$)/i, "Kestrel", "Serwer WWW / .NET"],
+  ["server", /\bWerkzeug(?:\/([\d.]+))?(?=\s|$)/i, "Werkzeug", "Aplikacja / Python"],
+  ["server", /\bApache-Coyote(?:\/([\d.]+))?(?=\s|$)/i, "Apache Tomcat connector", "Aplikacja / Java"],
   ["x-powered-by", /php\/([\d.]+)/i, "PHP", "Język / runtime"],
   ["x-powered-by", /express/i, "Express.js", "Framework Node.js"],
   ["x-powered-by", /asp\.net/i, "ASP.NET", "Framework .NET"],
   ["x-powered-by", /servlet/i, "Java Servlet", "Aplikacja / Java"],
   ["x-powered-by", /next\.js/i, "Next.js", "Framework JS"],
   ["x-powered-by", /nuxt/i, "Nuxt", "Framework JS"],
-  ["x-generator", /drupal(?:\s*([\d.]+))?/i, "Drupal", "CMS"],
-  ["x-generator", /wordpress(?:\s*([\d.]+))?/i, "WordPress", "CMS"],
+  ["x-generator", /\bdrupal(?:\s*([\d.]+))?/i, "Drupal", "CMS"],
+  ["x-generator", /\bwordpress(?:\s*([\d.]+))?/i, "WordPress", "CMS"],
+  ["x-generator", /\bjoomla(?:!?(?:\s*([\d.]+))?)?/i, "Joomla", "CMS"],
   ["x-drupal-cache", /.*/, "Drupal", "CMS"],
   ["x-aspnet-version", /([\d.]+)/, "ASP.NET", "Framework .NET"],
   ["x-aspnetmvc-version", /([\d.]+)/, "ASP.NET MVC", "Framework .NET"],
@@ -498,24 +503,65 @@ function detectCloudProvider(f: Facts): string | undefined {
   for (const [r, n] of CLOUD_PROVIDERS) if (r.test(t)) return n;
 }
 const WAF_FINGERPRINTS: Array<[RegExp, string]> = [
-  [/cloudflare|cf-ray|__cfduid|cf_clearance/i, "Cloudflare"],
-  [/akamai|ak_bmsc|bm_sz|akamaiedge|edgekey/i, "Akamai"],
-  [/sucuri|x-sucuri/i, "Sucuri"],
-  [/imperva|incapsula|incap_ses|visid_incap|x-iinfo/i, "Imperva / Incapsula"],
-  [/f5|big-ip|bigip|tscookie/i, "F5 BIG-IP"],
-  [/barracuda|barra/i, "Barracuda WAF"],
-  [/fortiweb|fortinet|fortigate/i, "Fortinet FortiWeb"],
-  [/aws.?waf|x-amzn-waf|awselb/i, "AWS WAF / ELB"],
-  [/azure.?front.?door|azurefd|x-azure-ref/i, "Azure Front Door"],
-  [/vercel|x-vercel/i, "Vercel"],
-  [/fastly|x-fastly|x-served-by/i, "Fastly"],
-  [/netlify|x-nf/i, "Netlify"],
-  [/mod_security|modsecurity/i, "ModSecurity"],
-  [/wordfence/i, "Wordfence"],
+  [/cf-mitigated:\s*challenge|cf_clearance|__cf_bm/i, "Cloudflare challenge / bot protection"],
+  [/x-sucuri-id|x-sucuri-cache|sucuri website firewall/i, "Sucuri WAF"],
+  [/incap_ses|visid_incap|x-iinfo|imperva incapsula/i, "Imperva / Incapsula WAF"],
+  [/x-amzn-waf-action|aws.?waf.?block/i, "AWS WAF signal"],
+  [/x-wa-info|big-ip asm|f5 asm/i, "F5 BIG-IP ASM signal"],
+  [/barracuda.{0,30}block|barra.{0,30}block/i, "Barracuda WAF block page"],
+  [/fortiweb.{0,30}(?:block|denied)|fortigate.{0,30}web filter/i, "Fortinet web filter signal"],
+  [/mod_security|modsecurity/i, "ModSecurity signal"],
+  [/wordfence.{0,40}(?:blocked|firewall)|generated by wordfence/i, "Wordfence firewall signal"],
 ];
 function detectWafFromText(text: string): string | undefined {
   const t = String(text || "").toLowerCase();
-  for (const [re, name] of WAF_FINGERPRINTS) if (re.test(t)) return name;
+  const found = WAF_FINGERPRINTS.filter(([re]) => re.test(t)).map(([, name]) => name);
+  return uniq(found).join(", ") || undefined;
+}
+function detectEdgeFromText(text: string): string | undefined {
+  const t = String(text || "").toLowerCase();
+  const signals: Array<[RegExp, string]> = [
+    [/cf-ray|cf-cache-status|server:\s*cloudflare|cloudflare/i, "Cloudflare edge"],
+    [/akamai|ak_bmsc|akamaiedge|edgekey/i, "Akamai edge"],
+    [/x-amz-cf-id|cloudfront\.net|x-cache:\s*(?:hit|miss).*cloudfront/i, "AWS CloudFront"],
+    [/x-azure-ref|azurefd\.net|azure front door/i, "Azure Front Door / CDN"],
+    [/x-vercel-id|x-vercel-cache|vercel/i, "Vercel edge"],
+    [/x-nf-request-id|netlify/i, "Netlify edge"],
+    [/x-fastly-request-id|fastly|x-served-by:\s*cache-/i, "Fastly edge"],
+    [/x-sucuri-id|sucuri/i, "Sucuri edge"],
+    [/x-iinfo|incap_ses|imperva|incapsula/i, "Imperva / Incapsula edge"],
+  ];
+  return uniq(signals.filter(([re]) => re.test(t)).map(([, name]) => name)).join(", ") || undefined;
+}
+function mergeSignal(existing: string | undefined, added: string | undefined): string | undefined {
+  const values = uniq([...(existing || "").split(/\s*;\s*/), ...(added || "").split(/\s*;\s*/)].map(s => s.trim()).filter(Boolean));
+  return values.length ? values.join("; ") : undefined;
+}
+function parseHttpHeaderBlocks(raw: string): Array<{ status: string; headers: Record<string, string[]> }> {
+  const blocks: Array<{ status: string; headers: Record<string, string[]> }> = [];
+  let current: { status: string; headers: Record<string, string[]> } | undefined;
+  let lastKey = "";
+  for (const line of raw.split(/\r?\n/)) {
+    if (/^HTTP\/\S+\s+\d{3}(?:\s|$)/i.test(line.trim())) {
+      current = { status: line.trim(), headers: {} };
+      blocks.push(current);
+      lastKey = "";
+      continue;
+    }
+    if (!line.trim()) { lastKey = ""; continue; }
+    if (!current) continue;
+    if (/^\s/.test(line) && lastKey) {
+      current.headers[lastKey][current.headers[lastKey].length - 1] += ` ${line.trim()}`;
+      continue;
+    }
+    const i = line.indexOf(":");
+    if (i <= 0) continue;
+    const key = line.slice(0, i).trim().toLowerCase();
+    if (!/^[!#$%&'*+.^_`|~0-9a-z-]+$/.test(key)) continue;
+    (current.headers[key] ||= []).push(line.slice(i + 1).trim());
+    lastKey = key;
+  }
+  return blocks;
 }
 function detectNetworkType(f: Facts): string {
   const t = `${f.asnName || ""} ${f.peeringName || ""} ${f.org || ""} ${f.usageType || ""}`.toLowerCase();
@@ -584,6 +630,7 @@ function renderCards(cards: Card[]) {
     const card = document.createElement("div");
     card.className = "card";
     if (c.title === "🌐 DNS — rekordy domeny") card.classList.add("dns-card");
+    if (c.title === "🧩 Nagłówki HTTP / aplikacja") card.classList.add("http-header-card");
     if (c.title === "Mapa") {
       card.innerHTML = `<h3>${esc(c.title)}</h3>` + c.rows.map(r => `<div class="map">${r.v}</div>`).join("");
     } else {
@@ -880,8 +927,8 @@ const WHATWEB_TECH: Array<[RegExp, string, string]> = [
   [/nuxt/i, "Nuxt", "Framework JS"], [/react/i, "React", "Framework JS"],
   [/vue(?:\.js)?/i, "Vue.js", "Framework JS"], [/angular/i, "Angular", "Framework JS"],
   [/jquery/i, "jQuery", "Biblioteka JS"], [/bootstrap/i, "Bootstrap", "Biblioteka CSS"],
-  [/cloudflare/i, "Cloudflare", "CDN / WAF"], [/akamai/i, "Akamai", "CDN / WAF"],
-  [/sucuri/i, "Sucuri", "CDN / WAF"], [/imperva|incapsula/i, "Imperva", "CDN / WAF"],
+  [/cloudflare/i, "Cloudflare", "CDN / edge"], [/akamai/i, "Akamai", "CDN / edge"],
+  [/sucuri/i, "Sucuri", "CDN / edge"], [/imperva|incapsula/i, "Imperva", "CDN / edge"],
   [/fastly/i, "Fastly", "CDN"], [/nginx/i, "nginx", "Serwer WWW"],
   [/apache/i, "Apache HTTP Server", "Serwer WWW"], [/microsoft-iis/i, "Microsoft IIS", "Serwer WWW"],
   [/litespeed/i, "LiteSpeed", "Serwer WWW"], [/openresty/i, "OpenResty", "Serwer WWW"],
@@ -908,6 +955,8 @@ async function addWhatWebIntel(hostname: string | undefined, ip: string, facts: 
   const ipMatch = /IP\[([^\]]*)\]/i.exec(raw)?.[1];
   const cookies = /Cookies\[([^\]]*)\]/i.exec(raw)?.[1];
   const uncommon = /UncommonHeaders\[([^\]]*)\]/i.exec(raw)?.[1];
+  const safeCookies = cookies?.split(/,\s*/).map(cookie => cookie.split("=", 1)[0].trim()).filter(Boolean).join(", ");
+  const safeRaw = raw.replace(/Cookies\[([^\]]*)\]/gi, (_all, value: string) => `Cookies[${value.split(/,\s*/).map(cookie => `${cookie.split("=", 1)[0].trim()}=<ukryto>`).join(", " )}]`);
   if (finalUrl) facts.httpFinalUrl = finalUrl;
   if (title) facts.httpTitle = title;
   if (allow) facts.httpMethods = allow.split(/[,\s]+/).map(x => x.trim().toUpperCase()).filter(Boolean);
@@ -924,7 +973,9 @@ async function addWhatWebIntel(hostname: string | undefined, ip: string, facts: 
   const lower = raw.toLowerCase();
   for (const [re, name, category] of WHATWEB_TECH) if (re.test(lower)) addTech(facts, { name, category, source: "WhatWeb" });
   const waf = detectWafFromText(raw);
-  if (waf) facts.waf = waf;
+  const edge = detectEdgeFromText(raw);
+  if (waf) facts.waf = mergeSignal(facts.waf, waf);
+  if (edge) facts.edgeProvider = mergeSignal(facts.edgeProvider, edge);
   if (facts.httpMethods?.some(m => ["PUT", "DELETE", "TRACE", "CONNECT"].includes(m))) {
     addRisk(facts, `HTTP ${facts.httpMethods.filter(m => ["PUT", "DELETE", "TRACE", "CONNECT"].includes(m)).join("/")}`);
   }
@@ -938,10 +989,11 @@ async function addWhatWebIntel(hostname: string | undefined, ip: string, facts: 
   if (metaGen) rows.push({ k: "Meta generator", v: metaGen });
   if (allow) rows.push({ k: "Dozwolone metody", v: allow });
   if (ipMatch || country) rows.push({ k: "IP / kraj", v: [ipMatch, country?.[1], country?.[2] ? `(${country[2]})` : ""].filter(Boolean).join(" ") });
-  if (cookies) rows.push({ k: "Cookies", v: cookies });
+  if (safeCookies) rows.push({ k: "Cookies (same nazwy)", v: safeCookies });
   if (uncommon) rows.push({ k: "Nietypowe nagłówki", v: uncommon });
-  if (waf) rows.push({ k: "WAF / CDN", v: waf });
-  rows.push({ k: "Raw (skrót)", v: raw.slice(0, 700) });
+  if (edge) rows.push({ k: "CDN / reverse proxy (sygnał)", v: edge });
+  if (waf) rows.push({ k: "WAF (sygnał)", v: `${waf} · wskaźnik odpowiedzi, nie potwierdzenie konfiguracji` });
+  rows.push({ k: "Raw (skrót, wartości cookies ukryte)", v: safeRaw.slice(0, 700) });
   out.push({ title: "🔬 WhatWeb — fingerprint aplikacji", rows });
 }
 async function probeTorExit(ip: string, facts: Facts, out: Card[]) {
@@ -2183,109 +2235,161 @@ async function addRobotsSecurityTxt(hostname: string, facts: Facts, out: Card[])
   }
   if (rows.length) out.push({ title: "🤖 robots.txt / security.txt", rows });
 }
-const SECURITY_HEADER_NAMES = [
-  "content-security-policy", "strict-transport-security", "x-frame-options",
-  "x-content-type-options", "referrer-policy", "permissions-policy",
-  "cross-origin-opener-policy", "cross-origin-resource-policy",
-];
 async function addHttpHeadersIntel(hostname: string | undefined, ip: string, facts: Facts, out: Card[]): Promise<void> {
-  const candidates: string[] = [];
-  if (hostname) candidates.push(`https://${hostname}`, `http://${hostname}`);
-  candidates.push(`https://${ip}`);
-  let raw: string | null = null;
-  let used = "";
-  for (const c of candidates.slice(0, 3)) {
-    const t = await getText(`https://api.hackertarget.com/httpheaders/?q=${encodeURIComponent(c)}`, 8000);
-    if (t && /HTTP\//i.test(t) && !/^error/i.test(t.trim())) { raw = t; used = c; break; }
+  const candidates = hostname
+    ? [`https://${hostname}`, `http://${hostname}`, `https://${ip}`, `http://${ip}`]
+    : [`https://${ip}`, `http://${ip}`];
+  let raw: string | null = null, used = "";
+  let blocks: ReturnType<typeof parseHttpHeaderBlocks> = [];
+  for (const candidate of candidates) {
+    const response = await getText(`https://api.hackertarget.com/httpheaders/?q=${encodeURIComponent(candidate)}`, 9000);
+    if (!response || /^\s*(?:error|api count exceeded|invalid|too many)/i.test(response)) continue;
+    const parsed = parseHttpHeaderBlocks(response);
+    if (parsed.length) { raw = response; blocks = parsed; used = candidate; break; }
   }
-  if (!raw) {
-    out.push({ title: "🧩 Nagłówki HTTP / aplikacja", rows: [{ k: "Status", v: "❌ nie udało się pobrać nagłówków (brak odpowiedzi HTTP lub blokada)" }] });
+  if (!raw || !blocks.length) {
+    out.push({ title: "🧩 Nagłówki HTTP / aplikacja", rows: [{ k: "Wynik", v: "Nie udało się pobrać odpowiedzi HTTP. Usługa źródłowa mogła odrzucić zapytanie, host może blokować pomiar albo nie odpowiadać przez HTTP(S)." }] });
     return;
   }
-  const headers: Record<string, string[]> = {};
-  const statusLines: string[] = [];
-  const setCookies: string[] = [];
-  let lastKey = "";
-  for (const line of raw.split(/\r?\n/)) {
-    if (/^HTTP\//i.test(line)) { statusLines.push(line.trim()); lastKey = ""; continue; }
-    if (!line.trim()) { lastKey = ""; continue; }
-    if (/^\s/.test(line) && lastKey) { headers[lastKey][headers[lastKey].length - 1] += " " + line.trim(); continue; }
-    const i = line.indexOf(":");
-    if (i <= 0) continue;
-    const key = line.slice(0, i).trim().toLowerCase();
-    const val = line.slice(i + 1).trim();
-    (headers[key] ||= []).push(val);
-    lastKey = key;
-    if (key === "set-cookie") setCookies.push(val);
-  }
+  // Analyze only the final response. Redirect/interim headers belong to other response hops.
+  const final = blocks[blocks.length - 1];
+  const headers = final.headers;
+  const values = (key: string) => headers[key.toLowerCase()] || [];
+  const first = (key: string) => values(key)[0];
+  const cookies = values("set-cookie");
   facts.httpHeaders = headers;
   facts.headerSource = used;
-  const firstVal = (k: string) => headers[k]?.[0];
-  const server = firstVal("server");
-  const powered = firstVal("x-powered-by");
-  if (server) facts.serverHeader = server;
-  if (powered) facts.poweredBy = powered;
-  for (const [hdr, re, name, category] of HEADER_TECH) {
-    for (const v of headers[hdr] || []) {
-      const m = re.exec(v);
-      if (m) { addTech(facts, { name, version: cleanVersion(m[1]), category: category || "Technologia", source: `Nagłówek ${hdr}` }); break; }
+  const server = values("server").join(" · ");
+  const powered = values("x-powered-by").join(" · ");
+  if (server) facts.serverHeader = mergeSignal(facts.serverHeader, server);
+  if (powered) facts.poweredBy = mergeSignal(facts.poweredBy, powered);
+  for (const [header, re, name, category] of HEADER_TECH) for (const value of values(header)) {
+    const match = re.exec(value);
+    if (match) addTech(facts, { name, version: cleanVersion(match[1]), category: category || "Technologia", source: `${header}: ${value}` });
+  }
+  for (const value of [server, powered, ...values("via")]) if (value) {
+    for (const product of matchProductVersion(value)) addTech(facts, { name: product.name, version: product.version, category: "Nagłówek HTTP", source: "Banner HTTP" });
+  }
+  const cookieFingerprints: Array<[RegExp, string, string]> = [
+    [/^php(?:sess|ssid)/, "PHP", "Język / runtime"], [/^jsessionid/, "Java (Servlet)", "Aplikacja / Java"],
+    [/^asp\.net_sessionid|^aspnet/, "ASP.NET", "Framework .NET"], [/^laravel_session/, "Laravel", "Framework PHP"],
+    [/^ci_session/, "CodeIgniter", "Framework PHP"], [/^wp-|wordpress/, "WordPress", "CMS"],
+    [/^csrftoken|^django/, "Django", "Framework Python"], [/^_rails|_session_id/, "Ruby on Rails", "Framework Ruby"],
+    [/^connect\.sid/, "Express.js", "Framework Node.js"], [/^_shopify|^shopify/, "Shopify", "Platforma e-commerce"],
+    [/^_ga$|^_gid$|^_ga_/, "Google Analytics", "Analityka"], [/^__cf|^cf_clearance/, "Cloudflare", "CDN / bot protection"],
+    [/^ak_bmsc|^bm_sz/, "Akamai", "CDN / bot protection"], [/^incap_ses|^visid_incap/, "Imperva Incapsula", "CDN / bot protection"],
+  ];
+  const cookieSummaries: string[] = [];
+  const cookieIssues: string[] = [];
+  for (const cookie of cookies) {
+    const [pair = "", ...rawAttrs] = cookie.split(";");
+    const name = pair.split("=", 1)[0].trim();
+    const attrs = new Map<string, string>();
+    for (const attr of rawAttrs) {
+      const [key, ...rest] = attr.trim().split("=");
+      if (key) attrs.set(key.toLowerCase(), rest.join("=").trim());
+    }
+    const secure = attrs.has("secure"), httpOnly = attrs.has("httponly");
+    const sameSite = attrs.get("samesite");
+    const shown = [secure && "Secure", httpOnly && "HttpOnly", sameSite && `SameSite=${sameSite}`, attrs.has("path") && `Path=${attrs.get("path")}`, attrs.has("domain") && `Domain=${attrs.get("domain")}`, attrs.has("max-age") && `Max-Age=${attrs.get("max-age")}`, attrs.has("expires") && `Expires=${attrs.get("expires")}`].filter(Boolean);
+    cookieSummaries.push(`${name || "(bez nazwy)"}${shown.length ? ` · ${shown.join("; ")}` : " · brak jawnych flag"}`);
+    const problems: string[] = [];
+    if (sameSite?.toLowerCase() === "none" && !secure) problems.push("SameSite=None wymaga Secure");
+    if (/^__secure-/i.test(name) && !secure) problems.push("prefiks __Secure- wymaga Secure");
+    if (/^__host-/i.test(name) && (!secure || attrs.get("path") !== "/" || attrs.has("domain"))) problems.push("prefiks __Host- wymaga Secure, Path=/ i braku Domain");
+    if (/^__http-/i.test(name) && (!secure || !httpOnly)) problems.push("prefiks __Http- wymaga Secure i HttpOnly");
+    if (/^__host-http-/i.test(name) && (!secure || !httpOnly || attrs.get("path") !== "/" || attrs.has("domain"))) problems.push("prefiks __Host-Http- wymaga Secure, HttpOnly, Path=/ i braku Domain");
+    if (/(?:^|[_-])(?:session|auth|token|sid|jwt|remember)(?:$|[_-])/i.test(name) || /^(?:phpsessid|jsessionid|asp\.net_sessionid|connect\.sid)$/i.test(name)) {
+      if (!secure) problems.push("cookie sesyjna bez Secure");
+      if (!httpOnly) problems.push("cookie sesyjna bez HttpOnly");
+    }
+    if (problems.length) cookieIssues.push(`${name}: ${uniq(problems).join(", ")}`);
+    for (const [pattern, tech, category] of cookieFingerprints) if (pattern.test(name.toLowerCase())) addTech(facts, { name: tech, category, source: `Nazwa cookie: ${name}` });
+  }
+  facts.cookieIssues = cookieIssues.slice(0, 20);
+
+  const secureProbe = used.startsWith("https://");
+  const valid: string[] = [], missing: string[] = [], headerIssues: string[] = [];
+  const csp = first("content-security-policy");
+  const cspReport = first("content-security-policy-report-only");
+  if (csp?.trim()) {
+    valid.push("CSP");
+    if (/['"]unsafe-(?:inline|eval)['"]|\bdefault-src\s+\*/i.test(csp)) headerIssues.push("CSP zawiera szeroką lub osłabiającą regułę (unsafe-* albo default-src *)");
+  } else missing.push("Content-Security-Policy");
+  if (!secureProbe) { /* HSTS is meaningful only on the HTTPS response. */ }
+  else {
+    const hsts = first("strict-transport-security");
+    const maxAge = /(?:^|;)\s*max-age\s*=\s*(\d+)/i.exec(hsts || "");
+    if (hsts && maxAge && Number(maxAge[1]) > 0) {
+      valid.push("HSTS");
+      if (Number(maxAge[1]) < 15_552_000) headerIssues.push(`HSTS max-age is short (${maxAge[1]} seconds)`);
+    } else { missing.push("Strict-Transport-Security"); if (hsts) headerIssues.push("HSTS jest obecny, ale max-age nie jest poprawny lub wynosi 0"); }
+  }
+  const xfo = first("x-frame-options")?.trim().toLowerCase();
+  const frameAncestors = /(?:^|;)\s*frame-ancestors\b/i.test(csp || "");
+  if (frameAncestors || xfo === "deny" || xfo === "sameorigin") valid.push("Ochrona przed osadzaniem (frame-ancestors / X-Frame-Options)");
+  else missing.push("Ochrona przed osadzaniem (frame-ancestors / X-Frame-Options)");
+  if (first("x-frame-options") && !["deny", "sameorigin"].includes(xfo || "") && !frameAncestors) headerIssues.push("X-Frame-Options ma nierozpoznaną wartość");
+  if (/^nosniff$/i.test(first("x-content-type-options")?.trim() || "")) valid.push("X-Content-Type-Options"); else missing.push("X-Content-Type-Options");
+  const referrer = first("referrer-policy")?.split(",").pop()?.trim().toLowerCase();
+  if (["no-referrer", "no-referrer-when-downgrade", "origin", "origin-when-cross-origin", "same-origin", "strict-origin", "strict-origin-when-cross-origin", "unsafe-url"].includes(referrer || "")) {
+    valid.push("Referrer-Policy"); if (referrer === "unsafe-url") headerIssues.push("Referrer-Policy=unsafe-url może ujawniać pełny adres strony");
+  } else missing.push("Referrer-Policy");
+  if (first("permissions-policy")?.trim()) valid.push("Permissions-Policy"); else missing.push("Permissions-Policy");
+  const policyHeaders: Array<[string, string, RegExp]> = [
+    ["cross-origin-opener-policy", "COOP", /^(same-origin|same-origin-allow-popups)$/i],
+    ["cross-origin-embedder-policy", "COEP", /^(require-corp|credentialless)$/i],
+    ["cross-origin-resource-policy", "CORP", /^(same-origin|same-site|cross-origin)$/i],
+  ];
+  for (const [key, label, pattern] of policyHeaders) {
+    const value = first(key)?.trim();
+    if (value && pattern.test(value)) valid.push(label);
+    else {
+      missing.push(label);
+      if (value?.toLowerCase() === "unsafe-none") headerIssues.push(`${label}=unsafe-none nie włącza izolacji między źródłami`);
     }
   }
-  for (const val of [server, powered, ...(headers["via"] || [])]) {
-    if (val) for (const pv of matchProductVersion(val)) addTech(facts, { name: pv.name, version: pv.version, category: "Nagłówek HTTP", source: "Banner" });
-  }
-  const cookieMap: Array<[RegExp, string, string]> = [
-    [/^php(?:sess|ssid)/, "PHP", "Język / runtime"],
-    [/^jsessionid/, "Java (Servlet)", "Aplikacja / Java"],
-    [/^asp\.net_sessionid|^aspnet/, "ASP.NET", "Framework .NET"],
-    [/^laravel_session/, "Laravel", "Framework PHP"],
-    [/^ci_session/, "CodeIgniter", "Framework PHP"],
-    [/^wp-|wordpress/, "WordPress", "CMS"],
-    [/^csrftoken|^django/, "Django", "Framework Python"],
-    [/^_rails|_session_id/, "Ruby on Rails", "Framework Ruby"],
-    [/^connect\.sid/, "Express.js", "Framework Node.js"],
-    [/^_shopify|^shopify/, "Shopify", "Platforma e-commerce"],
-    [/^_ga$|^_gid$|^_ga_/, "Google Analytics", "Analityka"],
-    [/^__cf|^cf_clearance/, "Cloudflare", "CDN / WAF"],
-    [/^ak_bmsc|^bm_sz/, "Akamai", "CDN / WAF"],
-    [/^incap_ses|^visid_incap/, "Imperva Incapsula", "CDN / WAF"],
-  ];
-  for (const c of setCookies) {
-    const cn = c.split("=")[0].trim().toLowerCase();
-    for (const [re, name, cat] of cookieMap) if (re.test(cn)) addTech(facts, { name, category: cat, source: "Cookie" });
-  }
-  const cookieIssues: string[] = [];
-  for (const c of setCookies) {
-    const name = c.split("=")[0].trim();
-    const lower = c.toLowerCase();
-    const flags: string[] = [];
-    if (!/;\s*secure\b/i.test(lower)) flags.push("brak Secure");
-    if (!/;\s*httponly\b/i.test(lower)) flags.push("brak HttpOnly");
-    if (!/;\s*samesite\b/i.test(lower)) flags.push("brak SameSite");
-    if (flags.length) cookieIssues.push(`${name || "(cookie)"}: ${flags.join(", ")}`);
-  }
-  if (cookieIssues.length) facts.cookieIssues = cookieIssues.slice(0, 20);
-  const waf = detectWafFromText(raw);
-  if (waf) facts.waf = waf;
-  const found: string[] = [];
-  const missing: string[] = [];
-  for (const h of SECURITY_HEADER_NAMES) (headers[h]?.length ? found : missing).push(h);
-  facts.securityHeadersFound = found;
+  if (cspReport) headerIssues.push("Content-Security-Policy-Report-Only raportuje reguły, ale samodzielnie ich nie egzekwuje");
+  facts.securityHeadersFound = valid;
   facts.securityHeadersMissing = missing;
-  facts.securityScore = Math.round((found.length / SECURITY_HEADER_NAMES.length) * 100);
-  const rows: Row[] = [{ k: "Źródło", v: used }];
-  if (statusLines.length) rows.push({ k: "Status HTTP", v: statusLines.join(" → ").slice(0, 300) });
-  if (server) rows.push({ k: "Server", v: server });
+  facts.securityHeaderIssues = headerIssues;
+  facts.securityHeaderCount = valid.length + missing.length;
+  facts.securityScore = Math.round(valid.length / Math.max(1, facts.securityHeaderCount) * 100);
+
+  const edge = detectEdgeFromText(raw);
+  const waf = detectWafFromText(raw);
+  if (edge) facts.edgeProvider = mergeSignal(facts.edgeProvider, edge);
+  if (waf) facts.waf = mergeSignal(facts.waf, waf);
+  const rows: Row[] = [{ k: "Badany adres", v: used }];
+  if (hostname && used.includes(`://${ip}`)) rows.push({ k: "Uwaga", v: "Odczyt po IP może trafić na domyślną witrynę serwera i nie odzwierciedlać konfiguracji podanej domeny." });
+  rows.push({ k: "Status końcowy", v: final.status });
+  if (blocks.length > 1) rows.push({ k: "Przebieg odpowiedzi", v: blocks.map(block => block.status).join(" → ") });
+  if (server) rows.push({ k: "Serwer / banner", v: server });
   if (powered) rows.push({ k: "X-Powered-By", v: powered });
-  for (const k of ["x-aspnet-version", "x-aspnetmvc-version", "x-generator", "via", "x-cache", "cf-ray", "x-vercel-id", "x-nextjs-cache", "x-drupal-cache", "x-runtime", "x-shopify-stage", "x-served-by", "x-timer", "x-powered-by"]) {
-    if (headers[k] && !(k === "x-powered-by" && powered)) rows.push({ k, v: headers[k].join(" · ").slice(0, 300) });
-  }
-  const cookiesShown = setCookies.map(c => c.split(";")[0]).slice(0, 10);
-  if (cookiesShown.length) rows.push({ k: "Set-Cookie", v: cookiesShown.join(" · ").slice(0, 400) });
-  if (facts.cookieIssues?.length) rows.push({ k: "⚠️ Flagi cookie", v: facts.cookieIssues.join(" · ").slice(0, 400) });
-  if (facts.waf) rows.push({ k: "WAF / CDN", v: facts.waf });
-  rows.push({ k: "Wszystkie nagłówki", v: Object.keys(headers).sort().join(", ").slice(0, 600) });
-  rows.push({ k: "Security headers", v: `${found.length}/${SECURITY_HEADER_NAMES.length} (${facts.securityScore}%)${missing.length ? ` · brak: ${missing.join(", ")}` : " · komplet"}` });
+  if (facts.httpTitle) rows.push({ k: "Tytuł strony", v: facts.httpTitle });
+  if (facts.httpFinalUrl) rows.push({ k: "Końcowy URL", v: facts.httpFinalUrl });
+  if (facts.httpMethods?.length) rows.push({ k: "Metody HTTP", v: facts.httpMethods.join(", ") });
+  const headerTech = (facts.technologies || []).filter(tech => /^(?:server|x-|via|Nazwa cookie:|Banner HTTP)/i.test(tech.source || ""));
+  if (headerTech.length) rows.push({ k: "Technologie i dowody", v: uniq(headerTech.map(tech => `${tech.name}${tech.version ? ` ${tech.version}` : ""} · ${tech.source}`)).slice(0, 20).join("\n") });
+  if (facts.edgeProvider) rows.push({ k: "CDN / reverse proxy (sygnał)", v: facts.edgeProvider });
+  if (facts.waf) rows.push({ k: "WAF (sygnał)", v: `${facts.waf} · wskaźnik odpowiedzi, nie potwierdzenie konfiguracji` });
+  rows.push({ k: "Nagłówki ochronne", v: `${valid.length}/${facts.securityHeaderCount} skutecznych · ${facts.securityScore}%${!secureProbe ? " · HSTS pominięto, sprawdzono HTTP" : ""}${missing.length ? ` · do sprawdzenia: ${missing.join(", ")}` : ""}` });
+  if (headerIssues.length) rows.push({ k: "Uwagi do polityk", v: headerIssues.join(" · ") });
+  if (csp) rows.push({ k: "CSP (egzekwowana)", v: csp.slice(0, 1500) });
+  if (cspReport) rows.push({ k: "CSP Report-Only", v: cspReport.slice(0, 1000) });
+  const hsts = first("strict-transport-security");
+  if (hsts) rows.push({ k: "HSTS", v: `${hsts}${!secureProbe ? " · odebrano po HTTP, ta odpowiedź nie ustanawia HSTS" : ""}` });
+  if (cookies.length) rows.push({ k: "Cookies (wartości ukryte)", v: cookieSummaries.slice(0, 20).join("\n") });
+  if (cookieIssues.length) rows.push({ k: "Problemy cookie", v: cookieIssues.slice(0, 20).join("\n") });
+  const displayHeaders = Object.keys(headers).sort().map(key => key === "set-cookie"
+    ? cookies.map(cookie => {
+      const [pair = "", ...attrs] = cookie.split(";");
+      const name = pair.split("=", 1)[0].trim();
+      return `${name}=${attrs.map(attr => attr.trim()).join("; ")}`;
+    }).map(line => `  ${line}`).join("\n`)
+    : values(key).map(value => `  ${value}`).join("\n`)
+  ).join("\n`);
+  rows.push({ k: "Pełna odpowiedź — nagłówki (wartości cookies ukryte)", v: displayHeaders.slice(0, 12_000) + (displayHeaders.length > 12_000 ? "\n… obcięto długi wynik" : "") });
   out.push({ title: "🧩 Nagłówki HTTP / aplikacja", rows });
 }
 const TECH_TO_CPE: Record<string, string> = {
@@ -2734,8 +2838,9 @@ function buildSummary(f: Facts): Card | null {
   add("Tytuł strony", f.httpTitle);
   add("Final URL", f.httpFinalUrl);
   add("Metody HTTP", f.httpMethods?.join(", "));
-  add("WAF / CDN", f.waf);
-  add("Security headers", f.securityScore !== undefined ? `${f.securityScore}% (${(f.securityHeadersFound || []).length}/8)${f.securityHeadersMissing?.length ? ` · brak: ${f.securityHeadersMissing.slice(0, 4).join(", ")}` : ""}` : undefined);
+  add("CDN / reverse proxy", f.edgeProvider);
+  add("WAF (sygnał)", f.waf);
+  add("Security headers", f.securityScore !== undefined ? `${f.securityScore}% (${(f.securityHeadersFound || []).length}/${f.securityHeaderCount || 0})${f.securityHeadersMissing?.length ? ` · brak: ${f.securityHeadersMissing.slice(0, 4).join(", ")}` : ""}` : undefined);
   add("Flagi cookie", f.cookieIssues?.length ? `⚠️ ${f.cookieIssues.slice(0, 4).join(" · ")}` : undefined);
   add("SRV", f.srvRecords?.length ? f.srvRecords.map(r => `${r.service}→${r.target}:${r.port}`).join(", ") : undefined);
   add("Well-known", f.wellKnown?.length ? f.wellKnown.map(w => w.path).join(", ") : undefined);
@@ -2814,7 +2919,8 @@ function buildAttackSurface(f: Facts): Card | null {
   add("Metody HTTP", f.httpMethods?.join(", "));
   add("Serwer WWW", f.serverHeader);
   add("X-Powered-By", f.poweredBy);
-  add("WAF / CDN", f.waf);
+  add("CDN / reverse proxy", f.edgeProvider);
+  add("WAF (sygnał)", f.waf);
   const versions = (f.technologies || []).filter(t => t.version).map(t => `${t.name} ${t.version}`);
   add("Wersje aplikacji", versions.slice(0, 24).join(", "));
   if (f.cookieIssues?.length) add("⚠️ Słabe flagi cookie", f.cookieIssues.join(" · "));
