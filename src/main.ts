@@ -3531,7 +3531,7 @@ async function addCommonSubdomains(hostname: string, facts: Facts, out: Card[]):
   const wildcard = await detectWildcard(hostname);
   if (wildcard.length) facts.wildcardDns = wildcard.join(", ");
   let suppressed = 0;
-  const found = (await mapLimit(COMMON_SUBDOMAINS, 12, async sub => {
+  const resolved = (await mapLimit(COMMON_SUBDOMAINS, 12, async sub => {
     const hit = await probeSubdomain(hostname, sub);
     if (!hit) return null;
     if (wildcard.length && !hit.cname && hit.ips.length && hit.ips.every(ip => wildcard.includes(ip))) {
@@ -3540,17 +3540,25 @@ async function addCommonSubdomains(hostname: string, facts: Facts, out: Card[]):
     }
     return hit;
   })).filter(Boolean) as SubdomainHit[];
+  // DNS odpowiadająca nazwa nie gwarantuje, że istnieje pod nią strona.
+  // Jina zwraca null dla błędów HTTP, w tym 404/410 i niedostępnych witryn.
+  const found = (await mapLimit(resolved, 4, async hit => {
+    const body = await jinaText(`https://${hit.name}/`);
+    if (body) return hit;
+    const httpBody = await jinaText(`http://${hit.name}/`);
+    return httpBody ? hit : null;
+  })).filter(Boolean) as SubdomainHit[];
   if (!found.length && !wildcard.length) return;
   found.sort((a, b) => a.name.localeCompare(b.name));
   facts.commonSubdomains = found;
   facts.discoveredSubdomains = pushUnique(facts.discoveredSubdomains, found.map(h => h.name));
   facts.subdomainCount = Math.max(facts.subdomainCount || 0, found.length);
-  const shown = found.slice(0, 80).map(h => `${h.name} → ${h.ips.length ? h.ips.join("/") : h.cname || "?"}${h.cname ? ` (CNAME ${h.cname})` : ""}`);
+  const shown = found.slice(0, 80).map(h => linkHtml(`https://${h.name}/`, h.name));
   const rows: Row[] = [
-    { k: "Znalezione", v: `${found.length} z ${COMMON_SUBDOMAINS.length} sprawdzonych nazw` },
+    { k: "Znalezione działające strony", v: `${found.length} z ${resolved.length} nazw DNS zweryfikowanych HTTP` },
   ];
   if (wildcard.length) rows.push({ k: "Wildcard DNS", v: `⚠️ domena odpowiada na losowe nazwy: ${wildcard.join(", ")} — ${suppressed} wyników odfiltrowano jako prawdopodobny wildcard, a nie realną subdomenę.` });
-  rows.push({ k: "Lista", v: shown.join("\n") + (found.length > shown.length ? `\n… (+${found.length - shown.length})` : "") || "—" });
+  rows.push({ k: "Lista", v: shown.join("<br>") + (found.length > shown.length ? `<br>… (+${found.length - shown.length})` : "") || "—", html: true });
   const cnames = found.filter(h => h.cname);
   if (cnames.length) rows.push({ k: "CNAME", v: cnames.map(h => `${h.name} → ${h.cname}${h.service ? ` (${h.service})` : ""}`).join("\n") });
   const delegations = found.filter(h => (h.ns || []).length);
@@ -3563,7 +3571,7 @@ async function addCommonSubdomains(hostname: string, facts: Facts, out: Card[]):
   if (nsProviders.size) rows.push({ k: "Dostawcy NS", v: Array.from(nsProviders.entries()).sort((a, b) => b[1] - a[1]).map(([p, n]) => `${p}: ${n}`).join(" · ") });
   const withHttp = found.filter(h => h.httpTitle || h.httpStatus);
   if (withHttp.length) rows.push({ k: "HTTP — próbka", v: withHttp.slice(0, 15).map(h => `${h.name}${h.httpStatus ? ` · ${h.httpStatus}` : ""}${h.httpTitle ? ` · ${h.httpTitle.slice(0, 70)}` : ""}`).join("\n") });
-  rows.push({ k: "Metodyka", v: "Słownik popularnych nazw + zapytania DNS A/AAAA/CNAME/NS przez DoH. Brak nazwy na liście nie oznacza, że nie istnieje." });
+  rows.push({ k: "Metodyka", v: "Słownik popularnych nazw + DNS przez DoH, następnie próba pobrania strony HTTPS/HTTP przez Jina Reader. Wyświetlane są tylko hosty, dla których strona odpowiada; błędy 404/410 są odrzucane. Brak nazwy na liście nie oznacza, że nie istnieje." });
   out.push({ title: "🔎 Subdomeny — DNS brute (common)", rows });
 }
 async function addSubdomainTakeoverIntel(hostname: string, facts: Facts, out: Card[]): Promise<void> {
