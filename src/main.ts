@@ -5128,7 +5128,9 @@ function buildPriorities(f: Facts): Card | null {
   const counts = items.reduce((acc, item) => { acc[item.severity]++; return acc; }, { critical: 0, high: 0, medium: 0, low: 0, info: 0 } as Record<Priority["severity"], number>);
   const rows: Row[] = [
     { k: "Podsumowanie", v: `${items.length} priorytetów · krytyczne: ${counts.critical} · wysokie: ${counts.high} · średnie: ${counts.medium} · niskie: ${counts.low} · info: ${counts.info}` },
-    { k: "Legenda", v: "🔴 krytyczny · 🟠 wysoki · 🟡 średni · 🔵 niski · ⚪ informacyjny\nKolejność według wpływu i dostępnych dowodów. To priorytety do weryfikacji, a nie potwierdzone podatności." },
+    { k: "Jak czytać tę kartę", v: "Zebrane sygnały pochodzą z pasywnych źródeł OSINT, publicznych rejestrów i odczytów konfiguracyjnych wykonanych przez skaner. Lista jest sortowana od najwyższego potencjalnego wpływu; poziom opisuje pilność sprawdzenia, a nie pewność wykorzystania. Każdy punkt zawiera zaobserwowany szczegół oraz praktyczny następny krok. Brak punktu oznacza brak sygnału w dostępnych odpowiedziach, nie gwarancję bezpieczeństwa." },
+    { k: "Zakres danych", v: "Uwzględniane są m.in. takeover i osierocone rekordy, AXFR, CVE/KEV/EPSS, ekspozycja portów i paneli, DNSBL, CORS, nagłówki i cookies, formularze oraz metody HTTP, TLS i certyfikaty CT, DNS i poczta (SPF/DMARC), RPKI/BGP, subdomeny, technologie, endpointy oraz historyczne ślady OSINT. Zestaw zależy od celu i dostępności źródeł." },
+    { k: "Legenda i weryfikacja", v: "🔴 krytyczny · 🟠 wysoki · 🟡 średni · 🔵 niski · ⚪ informacyjny\nPotwierdź obserwację bezpośrednio na zasobie i sprawdź jej aktualność, zakres oraz kontekst właściciela. Wersje z bannerów, wyniki reputacyjne, dane historyczne i dopasowania CVE mogą być niepełne albo nieaktualne; nie traktuj ich samodzielnie jako dowodu podatności." },
   ];
   items.forEach((item, index) => {
     rows.push({ k: `${index + 1}. ${labelMap[item.severity]} — ${item.label}`, v: `${item.detail}${item.action ? `\n→ ${item.action}` : ""}` });
