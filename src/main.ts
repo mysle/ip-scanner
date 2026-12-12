@@ -30,7 +30,7 @@ type OtxHttpEntry = {
   location?: string; certNames?: string[]; aDomains?: string[]; bodyHints?: string[];
 };
 type Priority = { severity: "critical" | "high" | "medium" | "low" | "info"; label: string; detail: string; action?: string };
-type OtxPulseMeta = { name: string; author?: string; modified?: string; tags: string[]; adversary?: string; malware: string[]; tlp?: string; countries: string[]; iocs?: number; description?: string };
+type OtxPulseMeta = { id?: string; name: string; author?: string; modified?: string; created?: string; tags: string[]; adversary?: string; malware: string[]; tlp?: string; countries: string[]; iocs?: number; description?: string };
 type Facts = {
   ip?: string; hostname?: string; ptr?: string;
   country?: string; countryCode?: string; city?: string; region?: string;
@@ -83,6 +83,7 @@ type Facts = {
   wildcardDns?: string;
   otxTags?: string[]; otxMalware?: string[]; otxAdversaries?: string[];
   otxPulseDetails?: OtxPulseMeta[];
+  otxTypeCounts?: Record<string, number>; otxPulseRange?: string;
   bgpOriginChanges?: number; bgpState?: { announced: number; withdrawn: number; peers: number };
   announcedPrefixCount?: number;
   dnsblCounts?: { listed: number; clear: number; unavailable: number; total: number };
@@ -95,11 +96,19 @@ type Facts = {
   otxHttp?: OtxHttpEntry[]; otxHttpCount?: number; otxFalsePositive?: string[]; otxPopularity?: string;
   bgpPaths?: Array<{ path: string; rrcs: number }>;
   bgpUpstreams?: string[];
-  bgpRecent?: { announce: number; withdraw: number; total: number; last?: string; topPaths?: string[] };
+  bgpRecent?: { announce: number; withdraw: number; total: number; last?: string; topPaths?: string[]; peers?: number; prefixes?: number; communities?: string[] };
   bgpVisibility?: { probes: number; notSeeing: number; fullTable: number };
+  bgpVisibility6?: { probes: number; notSeeing: number; fullTable: number };
+  bgpTimeline?: Array<{ origin: string; prefixCount: number; first?: string; last?: string; events: number }>;
+  bgpLgPeers?: string[]; bgpLgLatest?: string; bgpLgNextHops?: string[];
+  rpkiStatus?: string; rpkiRoas?: string[];
   takeoverVerified?: Array<{ host: string; service?: string; evidence: string }>;
   subdomainGroups?: Array<{ key: string; hosts: string[] }>;
+  nsProviderGroups?: Array<{ provider: string; hosts: string[] }>;
+  subdomainRisk?: { score: number; label: string };
   headerFindings?: string[]; infoDisclosure?: string[]; corsIssues?: string[]; uncommonHeaders?: string[]; corsEnabled?: boolean;
+  sriIssues?: string[]; mixedContent?: string[]; formFindings?: string[]; cacheControl?: string;
+  xRobotsTag?: string; reportingHeaders?: string[]; charset?: string; compression?: string; passwordFormCacheIssue?: string;
   portActions?: string[];
   surfaceScore?: number; surfaceGrade?: string;
   dnsblScore?: number;
@@ -793,6 +802,36 @@ const TAKEOVER_FINGERPRINTS: Array<[RegExp, string]> = [
 function takeoverService(cname: string): string | undefined {
   for (const [r, n] of TAKEOVER_FINGERPRINTS) if (r.test(cname)) return n;
 }
+const TAKEOVER_DOCS: Record<string, string> = {
+  "GitHub Pages": "https://docs.github.com/en/pages/configuring-a-custom-domain-for-your-github-pages-site/managing-a-custom-domain-for-your-github-pages-site",
+  "Heroku": "https://devcenter.heroku.com/articles/custom-domains",
+  "AWS S3": "https://docs.aws.amazon.com/AmazonS3/latest/userguide/website-hosting-custom-domain-walkthrough.html",
+  "AWS CloudFront": "https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/CNAMEs.html",
+  "AWS Elastic Beanstalk": "https://docs.aws.amazon.com/elasticbeanstalk/latest/dg/customdomains.html",
+  "Azure": "https://learn.microsoft.com/en-us/azure/app-service/app-service-web-tutorial-custom-domain",
+  "Netlify": "https://docs.netlify.com/domains-https/custom-domains/configure-external-dns/",
+  "Vercel": "https://vercel.com/docs/domains/working-with-domains/add-a-domain",
+  "Fastly": "https://www.fastly.com/documentation/guides/getting-started/domains/",
+  "Akamai": "https://techdocs.akamai.com/edge-diagnostics/docs/cname-verification",
+  "Firebase": "https://firebase.google.com/docs/hosting/custom-domain",
+  "Google App Engine": "https://cloud.google.com/appengine/docs/standard/mapping-custom-domains",
+  "Google Cloud Run": "https://cloud.google.com/run/docs/mapping-custom-domains",
+  "Cloudflare Pages": "https://developers.cloudflare.com/pages/configuration/custom-domains/",
+  "Cloudflare Workers": "https://developers.cloudflare.com/workers/configuration/routing/custom-domains/",
+  "Shopify": "https://help.shopify.com/en/manual/domains/add-a-domain/connecting-domains/connect-domain",
+  "Zendesk": "https://support.zendesk.com/hc/en-us/articles/4408843382938",
+  "Statuspage": "https://support.atlassian.com/statuspage/docs/configure-a-custom-domain/",
+  "WordPress.com": "https://wordpress.com/support/domains/",
+  "WP Engine": "https://wpengine.com/support/add-domain-in-user-portal/",
+  "Bitbucket": "https://support.atlassian.com/bitbucket-cloud/docs/use-custom-domains-for-a-static-site/",
+  "Fly.io": "https://fly.io/docs/networking/custom-domain/",
+  "Render": "https://render.com/docs/custom-domains",
+};
+function takeoverDocLink(service?: string): string | undefined {
+  if (!service) return undefined;
+  const url = TAKEOVER_DOCS[service];
+  return url ? linkHtml(url, `${service} — konfiguracja domeny`) : undefined;
+}
 const PORT_META: Record<number, PortMeta> = {
   20: { service: "FTP-data", category: "Pliki / udostępnianie", risk: "medium", note: "przesył danych FTP, często bez szyfrowania" },
   21: { service: "FTP", category: "Pliki / udostępnianie", risk: "high", note: "sprawdź anonimowy dostęp i szyfrowanie (FTPS)" },
@@ -1236,6 +1275,66 @@ const PORT_TEST_HINTS: Record<string, string> = {
   "Aplikacja / IoT": "curl -sk http://{host}:{port}/ · sprawdź domyślne dane logowania i anonimowy publish",
   "Inne": "nmap -sV -Pn -p {port} {host}",
 };
+// Konkretne komendy dla najczęstszych usług — bardziej użyteczne niż wskazówka kategorii.
+const PORT_COMMANDS: Record<number, string> = {
+  21: "nmap -Pn -p {port} --script ftp-anon,ftp-syst {host} · curl -v ftp://{host}:{port}/",
+  22: "ssh -v {host} -p {port} · nmap -Pn -p {port} --script ssh2-enum-algos,ssh-hostkey {host}",
+  23: "nc -nv {host} {port} · nmap -Pn -p {port} --script telnet-encryption {host}",
+  25: "nmap -Pn -p {port} --script smtp-commands,smtp-open-relay,smtp-enum-users {host} · swaks --to test@example.com --server {host}:{port}",
+  53: "dig @{host} version.bind chaos txt · dig AXFR @{host} example.com · nmap -Pn -p {port} --script dns-recursion,dns-zone-transfer {host}",
+  80: "whatweb http://{host}:{port}/ · curl -sI http://{host}:{port}/ · nmap -Pn -p {port} --script http-title,http-headers,http-methods {host}",
+  110: "nmap -Pn -p {port} --script pop3-capabilities,pop3-brute {host} · openssl s_client -connect {host}:{port} -starttls pop3",
+  111: "rpcinfo -p {host} · showmount -e {host} · nmap -Pn -p {port} --script rpcinfo {host}",
+  123: "nmap -Pn -sU -p {port} --script ntp-monlist,ntp-info {host} · ntpq -p {host}",
+  135: "nmap -Pn -p {port} --script msrpc-enum {host} · rpcclient -U '' -N {host}",
+  139: "nmap -Pn -p {port} --script smb-enum-shares,smb-os-discovery,smb-security-mode {host} · smbclient -L //{host} -N",
+  143: "nmap -Pn -p {port} --script imap-capabilities {host} · openssl s_client -connect {host}:{port} -starttls imap",
+  161: "nmap -sU -Pn -p {port} --script snmp-info,snmp-brute,snmp-sysdescr {host} · snmpwalk -v2c -c public {host}",
+  389: "nmap -Pn -p {port} --script ldap-rootdse,ldap-search {host} · ldapsearch -x -H ldap://{host}:{port} -s base",
+  443: "whatweb https://{host}:{port}/ · curl -skI https://{host}:{port}/ · nmap -Pn -p {port} --script ssl-enum-ciphers,http-headers,http-title {host}",
+  445: "nmap -Pn -p {port} --script smb-vuln-*,smb-enum-shares,smb-os-discovery {host} · smbclient -L //{host} -N",
+  465: "openssl s_client -connect {host}:{port} -brief · nmap -Pn -p {port} --script smtp-commands,ssl-enum-ciphers {host}",
+  587: "nmap -Pn -p {port} --script smtp-commands,smtp-open-relay {host} · swaks --to test@example.com --server {host}:{port} -tls",
+  623: "nmap -sU -Pn -p {port} --script ipmi-info,ipmi-cipher-zero {host} · ipmitool -I lanplus -H {host} -U ADMIN -P ADMIN chassis status",
+  636: "nmap -Pn -p {port} --script ssl-enum-ciphers,ldap-rootdse {host} · ldapsearch -x -H ldaps://{host}:{port} -s base",
+  873: "nmap -Pn -p {port} --script rsync-list-modules {host} · rsync rsync://{host}:{port}/",
+  993: "openssl s_client -connect {host}:{port} -brief · nmap -Pn -p {port} --script imap-capabilities,ssl-enum-ciphers {host}",
+  995: "openssl s_client -connect {host}:{port} -brief · nmap -Pn -p {port} --script pop3-capabilities,ssl-enum-ciphers {host}",
+  1080: "curl -x socks5://{host}:{port} http://example.com · nmap -Pn -p {port} --script socks-open-proxy {host}",
+  1433: "nmap -Pn -p {port} --script ms-sql-info,ms-sql-empty-password,ms-sql-brute {host} · sqsh -S {host} -U sa",
+  1521: "nmap -Pn -p {port} --script oracle-tns-version,oracle-sid-brute {host} · tnscmd10g version -h {host}",
+  2049: "showmount -e {host} · nmap -Pn -p {port} --script nfs-showmount,nfs-ls,nfs-statfs {host}",
+  2181: "nmap -Pn -p {port} --script zookeeper-info {host} · echo ruok | nc -w 2 {host} {port}",
+  2375: "curl -s http://{host}:{port}/version · curl -s http://{host}:{port}/containers/json · docker -H tcp://{host}:{port} info",
+  2379: "curl -sk https://{host}:{port}/version · curl -sk https://{host}:{port}/v2/keys/ · etcdctl --endpoints=https://{host}:{port} endpoint health",
+  3306: "nmap -Pn -p {port} --script mysql-info,mysql-empty-password,mysql-brute {host} · mysql -h {host} -P {port} -u root",
+  3389: "nmap -Pn -p {port} --script rdp-ntlm-info,rdp-enum-encryption,rdp-vuln-ms12-020 {host} · xfreerdp /v:{host}:{port}",
+  5432: "nmap -Pn -p {port} --script pgsql-brute {host} · psql -h {host} -p {port} -U postgres",
+  5900: "nmap -Pn -p {port} --script vnc-info,vnc-brute,realvnc-auth-bypass {host} · vncviewer {host}:{port}",
+  5984: "curl -s http://{host}:{port}/_all_dbs · curl -s http://{host}:{port}/_utils/ · nmap -Pn -p {port} --script couchdb-databases,couchdb-stats {host}",
+  6379: "redis-cli -h {host} -p {port} info · redis-cli -h {host} -p {port} config get dir · nmap -Pn -p {port} --script redis-info,redis-brute {host}",
+  6443: "curl -sk https://{host}:{port}/version · curl -sk https://{host}:{port}/api/v1/namespaces · kubectl --server=https://{host}:{port} --insecure-skip-tls-verify get nodes",
+  7001: "curl -sk https://{host}:{port}/console/login/LoginForm.jsp · nmap -Pn -p {port} --script http-title,http-headers {host}",
+  8009: "nmap -Pn -p {port} --script ajp-methods,ajp-headers {host} · sprawdź Ghostcat (CVE-2020-1938)",
+  8080: "curl -sI http://{host}:{port}/ · nmap -Pn -p {port} --script http-title,http-headers,http-methods {host}",
+  8161: "curl -s http://{host}:{port}/admin/ · curl -s http://{host}:{port}/api/jolokia/version · domyślne admin/admin",
+  8200: "curl -sk https://{host}:{port}/v1/sys/seal-status · curl -sk https://{host}:{port}/v1/sys/health",
+  8500: "curl -s http://{host}:{port}/v1/catalog/nodes · curl -s http://{host}:{port}/v1/agent/members · nmap -Pn -p {port} --script http-title {host}",
+  9000: "curl -sI http://{host}:{port}/ · curl -s http://{host}:{port}/api/status · sprawdź panel (Portainer/SonarQube/MinIO)",
+  9042: "nmap -Pn -p {port} --script cassandra-info,cassandra-brute {host} · cqlsh {host} {port}",
+  9090: "curl -s http://{host}:{port}/-/healthy · curl -s http://{host}:{port}/api/v1/targets · curl -s http://{host}:{port}/metrics",
+  9092: "nmap -Pn -p {port} --script kafka-info {host} · kcat -b {host}:{port} -L",
+  9200: "curl -s http://{host}:{port}/ · curl -s http://{host}:{port}/_cat/indices?v · curl -s http://{host}:{port}/_cluster/health",
+  9300: "curl -s http://{host}:{port}/ · nmap -Pn -p {port} --script http-title {host}",
+  9418: "git ls-remote git://{host}:{port}/repo.git · nmap -Pn -p {port} --script http-title {host}",
+  10000: "curl -sk https://{host}:{port}/ · curl -sk https://{host}:{port}/session_login.cgi · panel Webmin",
+  10250: "curl -sk https://{host}:{port}/pods · curl -sk https://{host}:{port}/metrics · kubelet API — sprawdź anonimowy dostęp",
+  11211: "nmap -Pn -p {port} --script memcached-info {host} · printf 'stats\\r\\n' | nc {host} {port}",
+  15672: "curl -s http://{host}:{port}/api/overview · curl -s http://{host}:{port}/ · domyślne guest/guest",
+  27017: "nmap -Pn -p {port} --script mongodb-info,mongodb-databases {host} · mongosh 'mongodb://{host}:{port}'",
+  61616: "nmap -Pn -p {port} --script http-title {host} · sprawdź panel ActiveMQ i domyślne konto admin/admin",
+};
+const COMMON_PORT_NUMBERS = new Set<number>([21, 22, 23, 25, 53, 80, 110, 143, 443, 445, 465, 587, 993, 995, 1433, 1521, 3306, 3389, 5432, 5900, 6379, 8080, 8443, 9200, 27017]);
 async function probeShodan(ip: string, facts: Facts, out: Card[]) {
   let res: Response;
   try {
@@ -1280,16 +1379,35 @@ async function probeShodan(ip: string, facts: Facts, out: Card[]) {
   const tagRiskText = riskyTags.length
     ? riskyTags.map(tag => `${tag} — ${SHODAN_TAG_INFO[tag]?.info || "sygnał Shodana"} ${sevBadge(SHODAN_TAG_INFO[tag]?.risk || "info")}`).join("\n")
     : "Brak tagów wskazujących bezpośrednio na kompromitację, podatność lub nietypową ekspozycję.";
-  const cveLinks = vulns.slice(0, 15).map(id => linkHtml(`https://nvd.nist.gov/vuln/detail/${id}`, id)).join(" · ");
+  const cveLinks = vulns.slice(0, 15).map(id => [
+    linkHtml(`https://nvd.nist.gov/vuln/detail/${id}`, `${id} NVD`),
+    linkHtml(`https://www.shodan.io/search?query=${encodeURIComponent(`vuln:${id}`)}`, "Shodan"),
+  ].join(" ")).join(" · ");
   const parsedCpes = cpes.map(cpe => {
     const parsed = parseCpe(cpe);
     const tokens = cpeTokens(cpe);
     return parsed ? `${parsed.product}${parsed.version ? ` ${parsed.version}` : ""}${tokens ? ` [${tokens.vendor}:${tokens.product}]` : ""}` : cpe;
   });
+  const cpeVendors = new Map<string, number>();
+  const cpeProducts = new Map<string, number>();
+  for (const cpe of cpes) {
+    const parsed = parseCpe(cpe);
+    const tokens = cpeTokens(cpe);
+    if (tokens?.vendor) cpeVendors.set(tokens.vendor, (cpeVendors.get(tokens.vendor) || 0) + 1);
+    if (parsed) cpeProducts.set(parsed.product, (cpeProducts.get(parsed.product) || 0) + 1);
+  }
+  const cpeLinks = cpes.slice(0, 20).map(cpe => {
+    const parsed = parseCpe(cpe);
+    const label = parsed ? `${parsed.product}${parsed.version ? ` ${parsed.version}` : ""}` : cpe;
+    const query = parsed ? `${parsed.product}${parsed.version ? ` ${parsed.version}` : ""}` : cpe;
+    return `${esc(label)}: ${linkHtml(`https://nvd.nist.gov/vuln/search/results?query=${encodeURIComponent(query)}&search_type=all`, "NVD")} · ${linkHtml(`https://www.shodan.io/search?query=${encodeURIComponent(`product:"${parsed?.product || cpe}"`)}`, "Shodan produkt")}`;
+  });
+  const unknownPorts = ports.filter(p => !PORT_SERVICES[p]);
+  const hostLinks = hosts.slice(0, 30).map(h => linkHtml(`https://www.shodan.io/search?query=${encodeURIComponent(`hostname:"${h}"`)}`, h));
   const cmdHost = facts.hostname || (ip.includes(":") ? `[${ip}]` : ip);
   const portTests = riskyPorts.slice(0, 8).map(p => {
     const meta = portInfo(p);
-    const hint = PORT_TEST_HINTS[meta.category] || PORT_TEST_HINTS["Inne"];
+    const hint = PORT_COMMANDS[p] || PORT_TEST_HINTS[meta.category] || PORT_TEST_HINTS["Inne"];
     return `${portLabel(p)} — ${hint.replace(/\{port\}/g, String(p)).replace(/\{host\}/g, cmdHost)}`;
   });
   const recommendations: string[] = [];
@@ -1304,11 +1422,14 @@ async function probeShodan(ip: string, facts: Facts, out: Card[]) {
   ];
   if (categoryText) rows.push({ k: "Porty wg kategorii", v: categoryText });
   if (riskyText) rows.push({ k: "Ekspozycja krytyczna / wysoka", v: riskyText });
-  rows.push({ k: "Hostnames", v: hosts.join(", ") || "—" });
+  rows.push({ k: "Hostnames", v: hosts.length ? `${hosts.length} nazw:\n${hosts.map(h => `• ${h}`).join("\n")}${hostLinks.length ? `\nShodan: ${hostLinks.join(" · ")}` : ""}` : "—", html: hosts.length > 0 });
   rows.push({ k: "Tagi Shodan", v: tagText, html: tagLines.length > 0 });
   rows.push({ k: "Ryzyko z tagów", v: tagRiskText, html: true });
   rows.push({ k: "CVE (Shodan)", v: vulns.length ? `${vulns.length} CVE · ${cveLinks}` : "Brak CVE w InternetDB.", html: vulns.length > 0 });
   rows.push({ k: "CPE / produkty", v: parsedCpes.join("\n") || "—" });
+  if (cpeVendors.size || cpeProducts.size) rows.push({ k: "CPE — vendor / product", v: `vendor: ${Array.from(cpeVendors.entries()).sort((a, b) => b[1] - a[1]).map(([v, n]) => `${v} (${n})`).join(", ") || "—"}\nproduct: ${Array.from(cpeProducts.entries()).sort((a, b) => b[1] - a[1]).map(([v, n]) => `${v} (${n})`).join(", ") || "—"}` });
+  if (cpeLinks.length) rows.push({ k: "CPE — weryfikacja NVD / Shodan", v: cpeLinks.join("\n") + "\nCPE to katalogowy fingerprint; wersja i podatność wymagają potwierdzenia.", html: true });
+  if (unknownPorts.length) rows.push({ k: "Porty bez rozpoznanej usługi", v: `${unknownPorts.join(", ")}\nNumery spoza mapy skanera — sprawdź banner (nmap -sV) i nie zakładaj usługi na podstawie samego numeru.` });
   if (portTests.length) rows.push({ k: "Szybkie testy (dla pentestera)", v: portTests.join("\n") });
   rows.push({ k: "Rekomendacja", v: recommendations.join("\n") });
   rows.push({ k: "Linki", v: [linkHtml(`https://www.shodan.io/host/${ip}`, "Shodan"), linkHtml(`https://search.censys.io/hosts/${ip}`, "Censys"), linkHtml(`https://viz.greynoise.io/ip/${ip}`, "GreyNoise"), linkHtml(`https://urlscan.io/ip/${ip}`, "URLScan"), linkHtml(`https://www.virustotal.com/gui/ip-address/${ip}`, "VirusTotal")].join(" · "), html: true });
@@ -1528,10 +1649,13 @@ async function addRipeIntel(ip: string, facts: Facts, out: Card[]): Promise<void
   const rk = rpki?.data;
   if (rk) {
     const roas = (rk.validating_roas || []).map((r: any) => `${r.prefix} (AS${r.origin}, max ${r.max_length ?? "—"})`);
+    facts.rpkiStatus = asStr(rk.status);
+    facts.rpkiRoas = roas;
     out.push({ title: "🛰️ RIPEstat — RPKI", rows: [
       { k: "Status", v: rk.status || "—" },
       { k: "Walidator", v: rk.validator || "—" },
       { k: "ROA", v: roas.join(", ") || "—" },
+      { k: "Interpretacja", v: rk.status === "valid" ? "Prefiks ma poprawny ROA — ogłoszenie jest zgodne z RPKI." : rk.status === "invalid" || rk.status === "invalid_asn" || rk.status === "invalid_length" ? "⚠️ Ogłoszenie niezgodne z ROA — możliwy błąd konfiguracji lub próba przejęcia prefiksu. Zweryfikuj origin i maxLength." : "Brak lub niepełne pokrycie ROA — prefiks nie jest w pełni walidowany przez RPKI." },
     ]});
   }
 }
@@ -1667,6 +1791,7 @@ async function addRoutingHistoryIntel(ip: string, facts: Facts, out: Card[]): Pr
   facts.bgpOrigins = origins;
   facts.bgpMoas = origins.length > 1;
   facts.bgpOriginChanges = Math.max(0, origins.length - 1);
+  facts.bgpTimeline = originStats.slice(0, 15).map(o => ({ origin: o.origin, prefixCount: o.prefixCount, first: o.firstSeen || undefined, last: o.lastSeen || undefined, events: o.events }));
   const stateList: any[] = Array.isArray(stateResp?.data?.bgp_state) ? stateResp.data.bgp_state : [];
   const announced = stateList.filter(s => String(s.state || "").toUpperCase() === "A").length;
   const withdrawn = stateList.filter(s => String(s.state || "").toUpperCase() === "W").length;
@@ -1682,6 +1807,7 @@ async function addRoutingHistoryIntel(ip: string, facts: Facts, out: Card[]): Pr
     ).join("\n") });
     const changes = originStats.flatMap(o => o.prefixes.map(p => `${p} @ ${o.origin}${o.firstSeen ? ` (od ${o.firstSeen})` : ""}`));
     rows.push({ k: "Trasy (top)", v: changes.slice(0, 20).join(" · ") || "—" });
+    rows.push({ k: "Timeline originów", v: originStats.slice(0, 12).map(o => `${o.origin}: ${o.firstSeen ? o.firstSeen.slice(0, 10) : "?"} → ${o.lastSeen ? o.lastSeen.slice(0, 10) : "?"} · ${o.events} zdarzeń · ${o.prefixCount} prefiksów`).join("\n") });
   }
   if (stateList.length) {
     const byPrefix = new Map<string, { a: number; w: number }>();
@@ -1713,10 +1839,19 @@ async function addRoutingHistoryIntel(ip: string, facts: Facts, out: Card[]): Pr
     const pathMap = new Map<string, Set<string>>();
     const upstreamSet = new Set<string>();
     const lgOrigins = new Set<string>();
+    const lgPeers = new Set<string>();
+    const lgNextHops = new Set<string>();
+    let lgLatest = "";
     for (const rrc of rrcs) {
       const rrcName = asStr(rrc.rrc) || "RRC?";
       const peerList: any[] = Array.isArray(rrc.peers) ? rrc.peers : [];
       for (const peer of peerList) {
+        const latest = asStr(peer.latest_time);
+        if (latest && (!lgLatest || latest > lgLatest)) lgLatest = latest;
+        const peerIp = asStr(peer.peer);
+        if (peerIp) lgPeers.add(peerIp);
+        const nextHop = asStr(peer.next_hop);
+        if (nextHop) lgNextHops.add(nextHop);
         const path = Array.isArray(peer.as_path) ? peer.as_path.join(" ") : (asStr(peer.as_path) || "");
         if (!path) continue;
         const hops = path.split(/\s+/).filter(Boolean);
@@ -1728,6 +1863,9 @@ async function addRoutingHistoryIntel(ip: string, facts: Facts, out: Card[]): Pr
         pathMap.get(key)!.add(rrcName);
       }
     }
+    if (lgLatest) { facts.bgpLgLatest = lgLatest; rows.push({ k: "Ostatnia obserwacja (LG)", v: `${lgLatest} · ${lgPeers.size} peerów · ${lgNextHops.size} next-hopów` }); }
+    if (lgPeers.size) facts.bgpLgPeers = Array.from(lgPeers).sort();
+    if (lgNextHops.size) facts.bgpLgNextHops = Array.from(lgNextHops).sort();
     const paths = Array.from(pathMap.entries())
       .map(([path, set]) => ({ path, rrcs: set.size }))
       .sort((a, b) => b.rrcs - a.rrcs || a.path.length - b.path.length);
@@ -1741,15 +1879,33 @@ async function addRoutingHistoryIntel(ip: string, facts: Facts, out: Card[]): Pr
       rows.push({ k: "Upstream / sąsiedzi (AS)", v: upstreams.map(a => linkHtml(`https://bgp.tools/as/${a.replace(/^AS/, "")}`, a)).join(" · "), html: true });
     }
     if (lgOrigins.size) rows.push({ k: "Origin w looking-glass", v: Array.from(lgOrigins).join(", ") });
+    if (lgNextHops.size) rows.push({ k: "Next-hop (LG)", v: Array.from(lgNextHops).sort().slice(0, 20).join(", ") + (lgNextHops.size > 20 ? " …" : "") });
   }
   const updates: any[] = Array.isArray(updResp?.data?.updates) ? updResp.data.updates : [];
   if (updates.length) {
-    let announce = 0, withdraw = 0, last = "";
+    let announce = 0, withdraw = 0, last = "", firstUpd = "";
     const pathCount = new Map<string, number>();
+    const sourceIds = new Set<string>();
+    const targetPrefixes = new Set<string>();
+    const communityCount = new Map<string, number>();
     for (const u of updates) {
       const type = String(u.type || "").toUpperCase();
       if (type === "A") announce++; else if (type === "W") withdraw++;
-      if (u.timestamp && (!last || String(u.timestamp) > last)) last = String(u.timestamp);
+      const ts = asStr(u.timestamp);
+      if (ts) {
+        if (!last || ts > last) last = ts;
+        if (!firstUpd || ts < firstUpd) firstUpd = ts;
+      }
+      const sid = asStr(u.attrs?.source_id);
+      if (sid) sourceIds.add(sid);
+      const tp = asStr(u.attrs?.target_prefix);
+      if (tp) targetPrefixes.add(tp);
+      if (Array.isArray(u.attrs?.community)) {
+        for (const c of u.attrs.community) {
+          const key = String(c);
+          communityCount.set(key, (communityCount.get(key) || 0) + 1);
+        }
+      }
       const hops: string[] = Array.isArray(u.attrs?.path) ? u.attrs.path.map(String) : [];
       if (hops.length) {
         const key = hops.map((h: string) => `AS${h}`).join(" → ");
@@ -1757,12 +1913,15 @@ async function addRoutingHistoryIntel(ip: string, facts: Facts, out: Card[]): Pr
       }
     }
     const topPaths = Array.from(pathCount.entries()).sort((a, b) => b[1] - a[1]).slice(0, 5).map(([p, n]) => `${p} (${n}×)`);
-    facts.bgpRecent = { announce, withdraw, total: updates.length, last: last || undefined, topPaths };
-    rows.push({ k: "Ostatnie zmiany BGP (~2 dni)", v: `Ogłoszenia: ${announce} · wycofania: ${withdraw} · łącznie: ${updates.length}${last ? `\nOstatnia zmiana: ${last}` : ""}${topPaths.length ? `\nNajczęstsze ścieżki: ${topPaths.join(" · ")}` : ""}` });
+    const communities = Array.from(communityCount.entries()).sort((a, b) => b[1] - a[1]).slice(0, 12).map(([c, n]) => `${c} (${n}×)`);
+    facts.bgpRecent = { announce, withdraw, total: updates.length, last: last || undefined, topPaths, peers: sourceIds.size, prefixes: targetPrefixes.size, communities };
+    rows.push({ k: "Ostatnie zmiany BGP (~2 dni)", v: `Ogłoszenia: ${announce} · wycofania: ${withdraw} · łącznie: ${updates.length}${last ? `\nOstatnia zmiana: ${last}` : ""}${firstUpd ? ` · od ${firstUpd}` : ""}${topPaths.length ? `\nNajczęstsze ścieżki: ${topPaths.join(" · ")}` : ""}` });
+    if (sourceIds.size || targetPrefixes.size) rows.push({ k: "Zmiany — źródła / prefiksy", v: `${sourceIds.size} peerów źródłowych · ${targetPrefixes.size} dotkniętych prefiksów${targetPrefixes.size ? `\n${Array.from(targetPrefixes).slice(0, 12).join(", ")}${targetPrefixes.size > 12 ? " …" : ""}` : ""}` });
+    if (communities.length) rows.push({ k: "Wspólnoty BGP (top)", v: `${communities.join(" · ")}\nWspólnoty mogą ujawniać politykę operatora (blackhole, no-export, prepending) — interpretuj razem z ASN.` });
   }
   const visibilities: any[] = Array.isArray(visResp?.data?.visibilities) ? visResp.data.visibilities : [];
   if (visibilities.length) {
-    let probes = 0, notSeeing = 0, fullTable = 0;
+    let probes = 0, notSeeing = 0, fullTable = 0, notSeeing6 = 0, fullTable6 = 0;
     const probeNames: string[] = [];
     for (const v of visibilities) {
       const probe = v.probe?.name || v.probe || "RIS";
@@ -1771,10 +1930,19 @@ async function addRoutingHistoryIntel(ip: string, facts: Facts, out: Card[]): Pr
       const ns = v.ipv4_full_table_peers_not_seeing;
       notSeeing += Array.isArray(ns) ? ns.length : Number(ns || 0) || 0;
       fullTable += Number(v.ipv4_full_table_peer_count ?? v.ipv4_full_table_peers_total ?? 0) || 0;
+      const ns6 = v.ipv6_full_table_peers_not_seeing;
+      notSeeing6 += Array.isArray(ns6) ? ns6.length : Number(ns6 || 0) || 0;
+      fullTable6 += Number(v.ipv6_full_table_peer_count ?? v.ipv6_full_table_peers_total ?? 0) || 0;
     }
     facts.bgpVisibility = { probes, notSeeing, fullTable };
+    if (fullTable6 || notSeeing6) facts.bgpVisibility6 = { probes, notSeeing: notSeeing6, fullTable: fullTable6 };
     const ratio = fullTable ? Math.round((notSeeing / fullTable) * 100) : 0;
-    rows.push({ k: "Widoczność w RIS", v: `${probes} probe’ów RIS · ${notSeeing}/${fullTable} peerów z pełną tablicą nie widzi prefiksu (${ratio}%)${probeNames.length ? `\nProbe: ${uniq(probeNames).slice(0, 12).join(", ")}` : ""}${ratio > 20 ? "\n⚠️ Wysoki odsetek niewidzących peerów może wskazywać na filtrowanie, problem z ogłaszaniem lub krótki zasięg (anycast/CDN)." : ""}` });
+    const ratio6 = fullTable6 ? Math.round((notSeeing6 / fullTable6) * 100) : 0;
+    rows.push({ k: "Widoczność w RIS", v: `${probes} probe’ów RIS · IPv4: ${notSeeing}/${fullTable} peerów z pełną tablicą nie widzi prefiksu (${ratio}%)${fullTable6 ? ` · IPv6: ${notSeeing6}/${fullTable6} (${ratio6}%)` : ""}${probeNames.length ? `\nProbe: ${uniq(probeNames).slice(0, 12).join(", ")}` : ""}${ratio > 20 ? "\n⚠️ Wysoki odsetek niewidzących peerów może wskazywać na filtrowanie, problem z ogłaszaniem lub krótki zasięg (anycast/CDN)." : ""}` });
+  }
+  if (facts.rpkiStatus) {
+    const rpkiLabel = facts.rpkiStatus === "valid" ? "✅ valid — zgodne z ROA" : /^invalid/.test(facts.rpkiStatus) ? `⚠️ ${facts.rpkiStatus} — niezgodne z ROA` : `ℹ️ ${facts.rpkiStatus}`;
+    rows.push({ k: "RPKI (walidacja)", v: `${rpkiLabel}${facts.rpkiRoas?.length ? `\nROA: ${facts.rpkiRoas.join(" · ")}` : "\nBrak ROA dla tego prefiksu/ASN."}` });
   }
   if (facts.bgpPaths || facts.bgpUpstreams || facts.bgpRecent || facts.bgpVisibility) {
     const links = [
@@ -1852,11 +2020,24 @@ async function addIpQueryIntel(ip: string, facts: Facts, out: Card[]): Promise<v
     { k: "Risk score", v: String(risk.risk_score ?? "—") },
   ]});
 }
-function otxPulseSummary(pulses: any[], limit = 10): { lines: string[]; meta: OtxPulseMeta[]; tags: string[]; malware: string[]; adversaries: string[] } {
+function otxPulseSummary(pulses: any[], limit = 10): { lines: string[]; meta: OtxPulseMeta[]; tags: string[]; malware: string[]; adversaries: string[]; typeCounts: Record<string, number>; firstSeen?: string; lastSeen?: string } {
   const tags = new Set<string>();
   const malware = new Set<string>();
   const adversaries = new Set<string>();
+  const typeCounts: Record<string, number> = {};
+  let firstSeen = "", lastSeen = "";
   const sorted = pulses.slice().sort((a: any, b: any) => String(b.modified || "").localeCompare(String(a.modified || "")));
+  for (const p of pulses) {
+    const created = asStr(p.created), modified = asStr(p.modified);
+    if (created && (!firstSeen || created < firstSeen)) firstSeen = created;
+    if (modified && (!lastSeen || modified > lastSeen)) lastSeen = modified;
+    if (p.indicator_type_counts && typeof p.indicator_type_counts === "object") {
+      for (const [key, value] of Object.entries(p.indicator_type_counts)) {
+        const n = Number(value);
+        if (Number.isFinite(n)) typeCounts[key] = (typeCounts[key] || 0) + n;
+      }
+    }
+  }
   const meta: OtxPulseMeta[] = sorted.slice(0, limit).map((p: any) => {
     const pulseTags: string[] = (Array.isArray(p.tags) ? p.tags : []).map(String).filter(Boolean);
     const fams: string[] = Array.isArray(p.malware_families) ? p.malware_families.map(String).filter(Boolean) : [];
@@ -1866,7 +2047,7 @@ function otxPulseSummary(pulses: any[], limit = 10): { lines: string[]; meta: Ot
     fams.forEach(f => malware.add(f));
     if (adv) adversaries.add(adv);
     return {
-      name: asStr(p.name) || "Pulse bez nazwy", author: asStr(p.author_name), modified: asStr(p.modified),
+      id: asStr(p.id), name: asStr(p.name) || "Pulse bez nazwy", author: asStr(p.author_name), modified: asStr(p.modified), created: asStr(p.created),
       tags: pulseTags, adversary: adv, malware: fams, tlp: asStr(p.tlp), countries,
       iocs: asNum(p.indicator_count), description: asStr(p.description),
     };
@@ -1875,6 +2056,7 @@ function otxPulseSummary(pulses: any[], limit = 10): { lines: string[]; meta: Ot
     const bits = [
       p.author && `autor: ${p.author}`,
       p.modified && `aktualizacja: ${p.modified.slice(0, 10)}`,
+      p.created && `utworzony: ${p.created.slice(0, 10)}`,
       p.tlp && `TLP:${p.tlp}`,
       p.iocs != null && `IOC: ${p.iocs}`,
       p.adversary && `adversary: ${p.adversary}`,
@@ -1884,7 +2066,11 @@ function otxPulseSummary(pulses: any[], limit = 10): { lines: string[]; meta: Ot
     ].filter(Boolean).join(" · ");
     return `• ${p.name}${bits ? ` (${bits})` : ""}${p.description ? `\n  ${p.description.replace(/\s+/g, " ").slice(0, 260)}` : ""}`;
   });
-  return { lines, meta, tags: Array.from(tags), malware: Array.from(malware), adversaries: Array.from(adversaries) };
+  return { lines, meta, tags: Array.from(tags), malware: Array.from(malware), adversaries: Array.from(adversaries), typeCounts, firstSeen: firstSeen || undefined, lastSeen: lastSeen || undefined };
+}
+function otxPulseLinks(meta: OtxPulseMeta[]): Row | null {
+  const links = meta.filter(p => p.id).slice(0, 12).map(p => linkHtml(`https://otx.alienvault.com/pulse/${encodeURIComponent(p.id!)}`, p.name.slice(0, 90)));
+  return links.length ? { k: "Pulsy — linki", v: links.join(" · "), html: true } : null;
 }
 function parseOtxWhois(raw: unknown): Row[] {
   if (raw == null) return [];
@@ -2021,8 +2207,13 @@ async function addOtxIntel(ip: string, facts: Facts, out: Card[]): Promise<void>
   const count = typeof pi.count === "number" ? pi.count : pulses.length;
   facts.otxPulses = count;
   if (typeof d.reputation === "number") facts.otxReputation = d.reputation;
-  const validation = (Array.isArray(d.validation) ? d.validation : []).map((v: any) => v.message || v.name || v).filter(Boolean);
-  for (const msg of validation) if (/tor/i.test(String(msg))) addRisk(facts, "Tor");
+  const validationRaw: any[] = Array.isArray(d.validation) ? d.validation : [];
+  const validation = validationRaw.map((v: any) => {
+    const msg = asStr(v?.message) || asStr(v?.name) || (typeof v === "string" ? v : "");
+    const src = asStr(v?.source);
+    return msg ? `${src ? `[${src}] ` : ""}${msg}` : "";
+  }).filter(Boolean);
+  for (const msg of validation) if (/tor/i.test(msg)) addRisk(facts, "Tor");
   const related = pi.related?.other || {};
   const summary = otxPulseSummary(pulses, 10);
   const relatedTags = (related.tags || []).map(String).filter(Boolean);
@@ -2034,6 +2225,8 @@ async function addOtxIntel(ip: string, facts: Facts, out: Card[]): Promise<void>
   facts.otxMalware = malwareFamilies;
   facts.otxAdversaries = adversaries;
   facts.otxPulseDetails = summary.meta;
+  facts.otxTypeCounts = summary.typeCounts;
+  facts.otxPulseRange = [summary.firstSeen && `od ${summary.firstSeen.slice(0, 10)}`, summary.lastSeen && `do ${summary.lastSeen.slice(0, 10)}`].filter(Boolean).join(" ") || undefined;
   const reputationText = typeof d.reputation === "number"
     ? `${d.reputation} · skala OTX (wartość dodatnia/ujemna zależy od społeczności, nie jest werdyktem)`
     : "brak wyniku · OTX nie podał oceny";
@@ -2048,6 +2241,16 @@ async function addOtxIntel(ip: string, facts: Facts, out: Card[]): Promise<void>
     { k: "Tagi", v: tags.slice(0, 40).join(", ") || "—" },
     { k: "Pulsy (najnowsze)", v: summary.lines.join("\n") || "Brak pulse’ów w zwróconym zestawie." },
   ];
+  const typeEntries = Object.entries(summary.typeCounts).sort((a, b) => b[1] - a[1]);
+  if (typeEntries.length) rows.push({ k: "IOC — typy w pulsach", v: typeEntries.map(([type, n]) => `${type}: ${n.toLocaleString("pl-PL")}`).join(" · ") });
+  if (summary.firstSeen || summary.lastSeen) {
+    const span: string[] = [];
+    if (summary.firstSeen) span.push(`najstarszy pulse: ${summary.firstSeen.slice(0, 10)}`);
+    if (summary.lastSeen) span.push(`ostatnia aktualizacja: ${summary.lastSeen.slice(0, 10)}`);
+    rows.push({ k: "Pulsy — zakres czasu", v: span.join(" · ") });
+  }
+  const pulseLinksIp = otxPulseLinks(summary.meta);
+  if (pulseLinksIp) rows.push(pulseLinksIp);
   const [malware, passive, urls, httpScans, reputation, geo] = await Promise.all([
     getJson(`${base}/malware`),
     getJson(`${base}/passive_dns`),
@@ -2108,8 +2311,20 @@ async function addOtxDomainIntel(hostname: string, facts: Facts, out: Card[]): P
   facts.otxPulseDetails = [...(facts.otxPulseDetails || []), ...summary.meta];
   facts.otxMalware = uniq([...(facts.otxMalware || []), ...summary.malware]);
   facts.otxAdversaries = uniq([...(facts.otxAdversaries || []), ...summary.adversaries]);
+  const mergedTypes: Record<string, number> = { ...(facts.otxTypeCounts || {}) };
+  for (const [type, n] of Object.entries(summary.typeCounts)) mergedTypes[type] = (mergedTypes[type] || 0) + n;
+  facts.otxTypeCounts = mergedTypes;
+  if (summary.firstSeen || summary.lastSeen) {
+    const range = [summary.firstSeen && `od ${summary.firstSeen.slice(0, 10)}`, summary.lastSeen && `do ${summary.lastSeen.slice(0, 10)}`].filter(Boolean).join(" ");
+    facts.otxPulseRange = [facts.otxPulseRange, range].filter(Boolean).join(" · ");
+  }
   const whoisRows = parseOtxWhois((d as any).whois);
-  const validation = (Array.isArray(d.validation) ? d.validation : []).map((v: any) => v.message || v.name || v).filter(Boolean);
+  const validationRaw: any[] = Array.isArray(d.validation) ? d.validation : [];
+  const validation = validationRaw.map((v: any) => {
+    const msg = asStr(v?.message) || asStr(v?.name) || (typeof v === "string" ? v : "");
+    const src = asStr(v?.source);
+    return msg ? `${src ? `[${src}] ` : ""}${msg}` : "";
+  }).filter(Boolean);
   const alexaRaw = asStr((d as any).alexa);
   const alexaRank = asNum((d as any).alexa) ?? (alexaRaw && !/^https?:/i.test(alexaRaw) ? asNum(/(\d{1,3}(?:[.,]\d{3})*|\d+)/.exec(alexaRaw)?.[1]?.replace(/[.,]/g, "")) : undefined);
   const rankMatch = validation.map((v: any) => /(alexa|akamai)\s*(?:popular domain)?[^#\d]*#?\s*([\d,]+)/i.exec(String(v))).find(Boolean);
@@ -2117,9 +2332,12 @@ async function addOtxDomainIntel(hostname: string, facts: Facts, out: Card[]): P
   if (alexaRank) popularityBits.push(`Alexa rank: #${alexaRank.toLocaleString("pl-PL")}`);
   else if (rankMatch) popularityBits.push(`${rankMatch[1][0].toUpperCase()}${rankMatch[1].slice(1).toLowerCase()} rank: #${Number(rankMatch[2].replace(/,/g, "")).toLocaleString("pl-PL")}`);
   if (alexaRaw && !alexaRank && !/^https?:/i.test(alexaRaw)) popularityBits.push(`Alexa: ${alexaRaw}`);
-  const falsePositive: string[] = uniq(((Array.isArray((d as any).false_positive) ? (d as any).false_positive : []) as any[])
-    .map((fp: any) => asStr(fp?.assessment) || asStr(fp?.value))
-    .filter((s: string | undefined): s is string => !!s));
+  const falsePositive: string[] = uniq([
+    ...((Array.isArray((d as any).false_positive) ? (d as any).false_positive : []) as any[])
+      .map((fp: any) => asStr(fp?.assessment) || asStr(fp?.value))
+      .filter((s: string | undefined): s is string => !!s),
+    ...validationRaw.filter((v: any) => /false[_-]?positive/i.test(asStr(v?.source) || "")).map((v: any) => asStr(v?.message) || asStr(v?.name) || "").filter(Boolean),
+  ]);
   const rows: Row[] = [
     { k: "Domena sprawdzona", v: hostname },
     { k: "Reputacja OTX", v: typeof d.reputation === "number" ? `${d.reputation} · ocena społeczności OTX, nie werdykt` : "brak wyniku" },
@@ -2127,6 +2345,16 @@ async function addOtxDomainIntel(hostname: string, facts: Facts, out: Card[]): P
     { k: "Tagi", v: tags.slice(0, 40).join(", ") || "—" },
     { k: "Pulsy (najnowsze)", v: summary.lines.join("\n") || "Brak pulse’ów w zwróconym zestawie." },
   ];
+  const typeEntries = Object.entries(summary.typeCounts).sort((a, b) => b[1] - a[1]);
+  if (typeEntries.length) rows.push({ k: "IOC — typy w pulsach", v: typeEntries.map(([type, n]) => `${type}: ${n.toLocaleString("pl-PL")}`).join(" · ") });
+  if (summary.firstSeen || summary.lastSeen) {
+    const span: string[] = [];
+    if (summary.firstSeen) span.push(`najstarszy pulse: ${summary.firstSeen.slice(0, 10)}`);
+    if (summary.lastSeen) span.push(`ostatnia aktualizacja: ${summary.lastSeen.slice(0, 10)}`);
+    rows.push({ k: "Pulsy — zakres czasu", v: span.join(" · ") });
+  }
+  const pulseLinksDomain = otxPulseLinks(summary.meta);
+  if (pulseLinksDomain) rows.push(pulseLinksDomain);
   if (summary.malware.length) rows.push({ k: "Malware (pulsy)", v: summary.malware.join(", ") });
   if (summary.adversaries.length) rows.push({ k: "Adwersarze (pulsy)", v: summary.adversaries.join(", ") });
   if (popularityBits.length) {
@@ -2220,6 +2448,12 @@ const DNSBL_IP_ZONES: DnsblZone[] = [
   { zone: "ips.backscatterer.org", name: "Backscatterer", category: "backscatter / błędne odbicia", severity: "low", removal: "https://www.backscatterer.org/?target=removal" },
   { zone: "dnsbl.spfbl.net", name: "SPFBL", category: "SPF / reputacja poczty", severity: "medium", removal: "https://spfbl.net/en/removal/" },
   { zone: "ubl.lashback.com", name: "Lashback UBL", category: "wypisana poczta masowa", severity: "low", removal: "https://www.lashback.com/blacklist-removal/" },
+  { zone: "bl.blocklist.de", name: "Blocklist.de", category: "ataki / brute force / spam", severity: "high", removal: "https://www.blocklist.de/en/requestremove.html" },
+  { zone: "rbl.interserver.net", name: "InterServer RBL", category: "spam / nadużycia", severity: "medium", removal: "https://www.interserver.net/rbl/" },
+  { zone: "dnsbl.justspam.org", name: "JustSpam", category: "spam / reputacja poczty", severity: "low", removal: "https://www.justspam.org/remove" },
+  { zone: "truncate.gbudb.net", name: "GBUdb Truncate", category: "reputacja / spam", severity: "low", removal: "https://www.gbudb.com/" },
+  { zone: "bl.nordspam.com", name: "NordSpam BL", category: "spam / reputacja", severity: "low", removal: "https://www.nordspam.com/removal.html" },
+  { zone: "rbl.abuse.ro", name: "Abuse.ro RBL", category: "nadużycia / spam", severity: "medium", removal: "https://rbl.abuse.ro/" },
 ];
 const DNSBL_DOMAIN_ZONES: DnsblZone[] = [
   { zone: "dbl.spamhaus.org", name: "Spamhaus DBL", category: "spam / phishing / malware / botnet", severity: "critical", removal: "https://www.spamhaus.org/domain-reputation/" },
@@ -2227,6 +2461,10 @@ const DNSBL_DOMAIN_ZONES: DnsblZone[] = [
   { zone: "black.uribl.com", name: "URIBL", category: "URI w treści spamu", severity: "high", removal: "https://www.uribl.com/removal.shtml" },
   { zone: "dbl.spameatingmonkey.net", name: "SpamEatingMonkey DBL", category: "reputacja domeny", severity: "medium", removal: "https://www.spameatingmonkey.net/remove" },
   { zone: "uribl.spameatingmonkey.net", name: "SpamEatingMonkey URIBL", category: "URI w treści spamu", severity: "medium", removal: "https://www.spameatingmonkey.net/remove" },
+  { zone: "dnsbl.spamrats.com", name: "SpamRats DBL", category: "spam / reputacja domeny", severity: "medium", removal: "https://www.spamrats.com/removal.php" },
+  { zone: "rhsbl.ryms.net", name: "RYMS RHSBL", category: "reputacja domeny / poczta", severity: "low", removal: "http://ryms.net/?page=removal" },
+  { zone: "uribl.abuse.ro", name: "Abuse.ro URIBL", category: "URI w treści spamu", severity: "medium", removal: "https://uribl.abuse.ro/" },
+  { zone: "dbl.nordspam.com", name: "NordSpam DBL", category: "reputacja domeny", severity: "low", removal: "https://www.nordspam.com/removal.html" },
 ];
 const DNSBL_SEVERITY_WEIGHT: Record<DnsblZone["severity"], number> = { critical: 30, high: 20, medium: 10, low: 5 };
 type DnsblResult = { state: "listed" | "clear" | "unavailable"; codes: string[]; details: string[]; resolver?: string; ttl?: number; response?: string; reason?: string };
@@ -2272,7 +2510,27 @@ function dnsblCodeMeaning(zone: string, code: string): string {
     };
     return meanings[code] || "wpis DroneBL; kod nie ma opisu w skanerze";
   }
-  if (code === "127.0.0.2") return "adres znajduje się na tej liście";
+  if (zone === "bl.blocklist.de" && code === "127.0.0.2") return "adres zgłoszony za ataki (brute force / spam / exploitation)";
+  if (zone === "rbl.interserver.net" && /^127\.0\.0\.\d+$/.test(code)) return "adres na liście InterServer — spam lub nadużycia";
+  if (zone === "rbl.abuse.ro") {
+    const meanings: Record<string, string> = {
+      "127.0.0.2": "adres nadużywany — spam / abuse",
+      "127.0.0.3": "adres powiązany z phishingiem lub malware",
+      "127.0.0.4": "adres w botnecie / po kompromitacji",
+    };
+    return meanings[code] || "wpis Abuse.ro RBL; sprawdź kod na stronie listy";
+  }
+  if (zone === "dnsbl.justspam.org" && code === "127.0.0.2") return "adres zgłoszony jako źródło spamu";
+  if (zone === "truncate.gbudb.net" && code === "127.0.0.2") return "adres o bardzo niskiej reputacji w GBUdb";
+  if (zone === "bl.nordspam.com" && code === "127.0.0.2") return "adres na NordSpam Blocklist";
+  if (zone === "dnsbl.spamrats.com" && code === "127.0.0.2") return "domena zgłoszona jako źródło spamu";
+  if (zone === "rhsbl.ryms.net" && /^127\.0\.0\.\d+$/.test(code)) return "domena o złej reputacji pocztowej (RYMS RHSBL)";
+  if (zone === "uribl.abuse.ro") {
+    const meanings: Record<string, string> = { "127.0.0.2": "domena w treści spamu", "127.0.0.3": "domena phishingowa / malware", "127.0.0.4": "domena w kampanii botnetowej" };
+    return meanings[code] || "domena na URIBL Abuse.ro";
+  }
+  if (zone === "dbl.nordspam.com" && code === "127.0.0.2") return "domena na NordSpam Domain Blocklist";
+  if (code === "127.0.0.2") return "adres/domena znajduje się na tej liście";
   if (/^127\.255\.255\./.test(code)) return "specjalny kod błędu DNSBL — nie interpretuj go jako wpisu";
   return "odpowiedź DNSBL; szczegółowe znaczenie kodu nie jest znane";
 }
@@ -2302,14 +2560,15 @@ async function checkDnsbl(qname: string, zone: string): Promise<DnsblResult> {
 }
 type DnsblCheck = { target: string; kind: "IP" | "Domena"; zone: string; name: string; meta: DnsblZone; result: DnsblResult };
 function dnsblValue(check: DnsblCheck): string {
-  const { result: r, zone, name } = { result: check.result, zone: check.zone, name: check.name };
+  const { result: r, zone, name, meta } = { result: check.result, zone: check.zone, name: check.name, meta: check.meta };
+  const tag = `${meta.category} · ${meta.severity.toUpperCase()}`;
   if (r.state === "listed") {
     const codes = r.codes.map(code => `${code} — ${dnsblCodeMeaning(zone, code)}`).join("\n   ");
     const txt = r.details.length ? `\n   TXT listy: ${r.details.join(" · ")}` : "";
-    return `🔴 WPIS na ${name}\n   ${codes}${txt}${r.ttl !== undefined ? `\n   TTL: ${r.ttl}s` : ""}`;
+    return `🔴 WPIS na ${name} [${tag}]\n   ${codes}${txt}${r.ttl !== undefined ? `\n   TTL: ${r.ttl}s` : ""}`;
   }
   if (r.state === "unavailable") {
-    return `⚠️ NIEROZSTRZYGNIĘTE (${name}): ${r.reason || "brak poprawnej odpowiedzi"}${r.codes.length ? `\n   kody: ${r.codes.join(", ")}` : ""}${r.details.length ? `\n   odpowiedź: ${r.details.join(" · ")}` : ""}`;
+    return `⚠️ NIEROZSTRZYGNIĘTE (${name}) [${tag}]: ${r.reason || "brak poprawnej odpowiedzi"}${r.codes.length ? `\n   kody: ${r.codes.join(", ")}` : ""}${r.details.length ? `\n   odpowiedź: ${r.details.join(" · ")}` : ""}`;
   }
   return `✅ Brak wpisu (${name})${r.response ? ` · ${r.response}` : ""}${r.ttl !== undefined ? ` · TTL ${r.ttl}s` : ""}`;
 }
@@ -2356,6 +2615,17 @@ async function addDnsblIntel(ip: string, hostname: string | undefined, facts: Fa
   }).filter(Boolean).join("\n");
   rows.unshift({ k: "Podsumowanie", v: `🔴 ${listedChecks.length} wpisów · ✅ ${clear} odpowiedzi bez wpisu · ⚠️ ${unavailable} list niedostępnych lub nierozstrzygniętych · ${checks.length} sprawdzeń${listedChecks.length ? `\nIndeks ryzyka DNSBL: ${dnsblScore}/100` : "\nIndeks ryzyka DNSBL: 0/100"}` });
   if (listedBySev) rows.push({ k: "Wpisy wg istotności", v: listedBySev });
+  const catMap = new Map<string, { listed: number; total: number }>();
+  for (const c of checks) {
+    const key = c.meta.category.split(" / ")[0].split(",")[0].trim();
+    const e = catMap.get(key) || { listed: 0, total: 0 };
+    e.total++;
+    if (c.result.state === "listed") e.listed++;
+    catMap.set(key, e);
+  }
+  const catRows = Array.from(catMap.entries()).sort((a, b) => b[1].listed - a[1].listed || b[1].total - a[1].total)
+    .map(([cat, e]) => `${e.listed ? "🔴" : "✅"} ${cat}: ${e.listed}/${e.total}`);
+  if (catRows.length) rows.push({ k: "Listy wg kategorii", v: `${catRows.join("\n")}\nKategorie zawierają zarówno listy IP, jak i domenowe; „wpis” oznacza odpowiedź listy, nie potwierdzone nadużycie.` });
   rows.splice(1, 0, { k: "Sprawdzono", v: `${checks.length} zapytań · ${new Intl.DateTimeFormat("pl-PL", { dateStyle: "medium", timeStyle: "short" }).format(new Date())}` });
   if (listed.length) rows.push({ k: "Wpisy — priorytet", v: listed.join("\n") });
   const order = (c: DnsblCheck) => c.result.state === "listed" ? 0 : c.result.state === "unavailable" ? 1 : 2;
@@ -2457,7 +2727,7 @@ function addPortIntel(facts: Facts, out: Card[]): void {
   const versions = (facts.technologies || []).filter(t => t.version).map(t => `${t.name} ${t.version}`);
   const critical = entries.filter(e => ["critical", "high"].includes(e.risk));
   const cmdHost = host || "";
-  const testCmd = (e: typeof entries[number]) => (PORT_TEST_HINTS[e.category] || PORT_TEST_HINTS["Inne"])
+  const testCmd = (e: typeof entries[number]) => (PORT_COMMANDS[e.port] || PORT_TEST_HINTS[e.category] || PORT_TEST_HINTS["Inne"])
     .replace(/\{port\}/g, String(e.port)).replace(/\{host\}/g, cmdHost);
   const attackPriority = entries.filter(e => e.risk === "critical" || e.risk === "high").slice(0, 8)
     .map(e => `${e.port}/tcp · ${e.service} (${PORT_RISK_LABEL[e.risk]})\n   ${e.note}\n   test: ${testCmd(e)}`);
@@ -2486,6 +2756,19 @@ function addPortIntel(facts: Facts, out: Card[]): void {
   if (suspicious.length) rows.push({ k: "Nietypowe / wymagające uwagi", v: suspicious.map(e => `${portLabel(e.port)} — ${e.note}`).join("\n") });
   if (versions.length) rows.push({ k: "Wersje aplikacji", v: versions.slice(0, 24).join(", ") });
   if (facts.cves?.length) rows.push({ k: "CVE (łącznie)", v: `${facts.cves.length}${facts.cpeCveCount ? ` · z CPE: ${facts.cpeCveCount}` : ""}${facts.kevCves?.length ? ` · KEV: ${facts.kevCves.join(", ")}` : ""}` });
+  const unusual = entries.filter(e => !PORT_META[e.port]);
+  if (unusual.length) rows.push({ k: "Porty nietypowe / nieznane", v: `${unusual.map(e => `${e.port}/tcp`).join(", ")}\nNumery spoza mapy typowych usług. Mogą to być aplikacje na niestandardowych portach, alternatywne instancje lub pozostałości po testach — zweryfikuj banner i kontekst.` });
+  const tlsEntries = entries.filter(e => isTlsPort(e.port) || /TLS|SSL|HTTPS|SMTPS|IMAPS|POP3S|LDAPS/i.test(e.service));
+  if (tlsEntries.length) rows.push({ k: "Porty szyfrowane (TLS)", v: tlsEntries.map(e => `${portLabel(e.port)}`).join(" · ") + "\nSprawdź wersję TLS, ważność certyfikatu, SNI i obsługę HSTS. Nie zakładaj, że port z TLS ma poprawną konfigurację." });
+  const fullNmap = `nmap -sV -sC -Pn -p ${entries.map(e => e.port).join(",")} ${cmdHost}`;
+  rows.push({ k: "Pełna komenda nmap", v: `${fullNmap}\nDla usług TLS dodaj --script ssl-enum-ciphers,ssl-cert. Dla web: --script http-title,http-headers,http-methods. Skanuj tylko cele, do których masz uprawnienia.` });
+  if (facts.portDetails?.length) {
+    const matched = entries.filter(e => facts.portDetails!.some(d => d.port === e.port && d.product)).map(e => {
+      const d = facts.portDetails!.find(x => x.port === e.port)!;
+      return `${e.port}/tcp → ${d.product}${d.version ? ` ${d.version}` : ""} (${d.source || "Shodan"})`;
+    });
+    if (matched.length) rows.push({ k: "Produkty wskazane przez źródło portów", v: matched.join("\n") });
+  }
   rows.push({ k: "Co sprawdzić najpierw", v: actions.join("\n") });
   rows.push({ k: "Metodyka", v: "Mapowanie numer port → usługa jest typowe (IANA/common), a nie potwierdzeniem produktu. Ryzyko wynika z klasy usługi i typowych błędów konfiguracji, nie z aktywnego testu." });
   out.push({ title: "🚪 Otwarte porty — interpretacja", rows });
@@ -3269,6 +3552,14 @@ async function addCommonSubdomains(hostname: string, facts: Facts, out: Card[]):
   if (cnames.length) rows.push({ k: "CNAME", v: cnames.map(h => `${h.name} → ${h.cname}${h.service ? ` (${h.service})` : ""}`).join("\n") });
   const delegations = found.filter(h => (h.ns || []).length);
   if (delegations.length) rows.push({ k: "Delegacja NS", v: delegations.map(h => `${h.name} → ${(h.ns || []).join(", ")}`).join("\n") });
+  const nsProviders = new Map<string, number>();
+  for (const h of delegations) {
+    const provider = detectDnsProvider(h.ns || []) || (h.ns || [])[0]?.split(".").slice(-2).join(".") || "nieznany";
+    nsProviders.set(provider, (nsProviders.get(provider) || 0) + 1);
+  }
+  if (nsProviders.size) rows.push({ k: "Dostawcy NS", v: Array.from(nsProviders.entries()).sort((a, b) => b[1] - a[1]).map(([p, n]) => `${p}: ${n}`).join(" · ") });
+  const withHttp = found.filter(h => h.httpTitle || h.httpStatus);
+  if (withHttp.length) rows.push({ k: "HTTP — próbka", v: withHttp.slice(0, 15).map(h => `${h.name}${h.httpStatus ? ` · ${h.httpStatus}` : ""}${h.httpTitle ? ` · ${h.httpTitle.slice(0, 70)}` : ""}`).join("\n") });
   rows.push({ k: "Metodyka", v: "Słownik popularnych nazw + zapytania DNS A/AAAA/CNAME/NS przez DoH. Brak nazwy na liście nie oznacza, że nie istnieje." });
   out.push({ title: "🔎 Subdomeny — DNS brute (common)", rows });
 }
@@ -3308,6 +3599,18 @@ async function addSubdomainTakeoverIntel(hostname: string, facts: Facts, out: Ca
       hit.takeover = strong ? "confirmed" : "suspected";
     } else if (hit.dangling) hit.takeover = "suspected";
   }
+  const entryTargets = real.filter(h => !h.httpTitle && !h.evidence && ENTRY_POINT_GROUPS.some(g => g.names.includes(h.name.split(".")[0]))).slice(0, 10);
+  const entryProbes = await mapLimit(entryTargets, 4, async hit => {
+    const chain = hit.cnameChain || [];
+    const targetHost = !hit.ips.length && chain.length ? chain[chain.length - 1] : hit.name;
+    const v = await verifyTakeoverHttp(targetHost);
+    return { hit, v };
+  });
+  for (const { hit, v } of entryProbes) {
+    if (v.title) hit.httpTitle = v.title;
+    if (v.status) hit.httpStatus = v.status;
+    if (v.evidence && !hit.takeover) hit.takeover = "suspected";
+  }
   const details: TakeoverInfo[] = real.map(h => ({
     host: h.name,
     cname: h.cname,
@@ -3337,6 +3640,15 @@ async function addSubdomainTakeoverIntel(hostname: string, facts: Facts, out: Ca
     groups.get(key)!.push(d.host);
   }
   facts.subdomainGroups = Array.from(groups.entries()).map(([key, hosts]) => ({ key, hosts })).sort((a, b) => b.hosts.length - a.hosts.length);
+  const nsGroups = new Map<string, string[]>();
+  for (const d of details) {
+    const ns = d.ns || [];
+    if (!ns.length) continue;
+    const provider = detectDnsProvider(ns) || ns[0].split(".").slice(-2).join(".");
+    if (!nsGroups.has(provider)) nsGroups.set(provider, []);
+    nsGroups.get(provider)!.push(d.host);
+  }
+  facts.nsProviderGroups = Array.from(nsGroups.entries()).map(([provider, hosts]) => ({ provider, hosts })).sort((a, b) => b.hosts.length - a.hosts.length);
   const ep: string[] = [];
   const rows: Row[] = [];
   rows.push({ k: "Sprawdzone nazwy", v: `${candidates.length} subdomen (common + CT/HackerTarget/OTX) · realnych: ${real.length} · zweryfikowanych HTTP: ${verified.length}` });
@@ -3346,6 +3658,20 @@ async function addSubdomainTakeoverIntel(hostname: string, facts: Facts, out: Ca
   const nsDelegated = details.filter(d => (d.ns || []).length);
   if (nsDelegated.length) rows.push({ k: "Delegacja NS", v: nsDelegated.map(d => `${d.host} → ${(d.ns || []).join(", ")} — subdomena ma własne nameservery; sprawdź, czy nie są porzucone`).join("\n") });
   if (facts.subdomainGroups.length > 1) rows.push({ k: "Grupowanie po usługach", v: facts.subdomainGroups.slice(0, 12).map(g => `${g.key} (${g.hosts.length}): ${g.hosts.slice(0, 8).join(", ")}${g.hosts.length > 8 ? " …" : ""}`).join("\n") });
+  if (facts.nsProviderGroups?.length) {
+    rows.push({ k: "Dostawcy NS (delegacje)", v: facts.nsProviderGroups.map(g => `${g.provider} (${g.hosts.length}): ${g.hosts.slice(0, 10).join(", ")}${g.hosts.length > 10 ? " …" : ""}`).join("\n") });
+  }
+  const adminHits = real.filter(h => ENTRY_POINT_GROUPS[0].names.includes(h.name.split(".")[0]));
+  const nonProdHits = real.filter(h => ENTRY_POINT_GROUPS[3].names.includes(h.name.split(".")[0]));
+  let subRisk = Math.min(40, confirmed.length * 40) + Math.min(30, dangling.length * 15) + Math.min(20, serviceCnames.length * 4) + Math.min(15, nsDelegated.length * 5) + Math.min(10, adminHits.length * 4) + Math.min(10, nonProdHits.length * 3) + (facts.wildcardDns ? 5 : 0);
+  subRisk = Math.min(100, subRisk);
+  const subRiskLabel = subRisk >= 75 ? "krytyczne" : subRisk >= 50 ? "wysokie" : subRisk >= 25 ? "średnie" : subRisk > 0 ? "niskie" : "brak sygnałów";
+  facts.subdomainRisk = { score: subRisk, label: subRiskLabel };
+  if (subRisk > 0) rows.push({ k: "Ryzyko subdomen", v: `${subRisk}/100 · ${subRiskLabel}\nSkładniki: takeover potwierdzony ${confirmed.length}× · dangling ${dangling.length}× · usługi hostingowe ${serviceCnames.length}× · delegacje NS ${nsDelegated.length}× · panele ${adminHits.length}× · środowiska nieprod. ${nonProdHits.length}×${facts.wildcardDns ? " · wildcard DNS" : ""}` });
+  const httpProbed = real.filter(h => h.httpTitle || h.httpStatus);
+  if (httpProbed.length) rows.push({ k: "HTTP — probe punktów wejścia", v: httpProbed.map(h => `${h.name}${h.httpStatus ? ` · HTTP ${h.httpStatus}` : ""}${h.httpTitle ? ` · „${h.httpTitle.slice(0, 90)}”` : ""}`).join("\n") });
+  const serviceDocs = uniq(details.map(d => d.service).filter((s): s is string => !!s)).map(s => takeoverDocLink(s)).filter((s): s is string => !!s);
+  if (serviceDocs.length) rows.push({ k: "Weryfikacja usług / dokumentacja", v: `${serviceDocs.join(" · ")}\nSprawdź, czy rekord CNAME jest nadal przypisany do Twojego zasobu; usuń osierocone wpisy i zwolnij nieużywane nazwy w usłudze hostingowej.`, html: true });
   for (const g of ENTRY_POINT_GROUPS) {
     const groupHits = real.filter(h => g.names.includes(h.name.split(".")[0]));
     if (!groupHits.length) continue;
@@ -3537,6 +3863,9 @@ async function addHttpHeadersIntel(hostname: string | undefined, ip: string, fac
     forms: 0, passwordForms: 0, scripts: 0, iframes: 0,
     comments: [], emails: [], endpoints: [], assets: [], internalLinks: [], externalLinks: [],
   };
+  const sriIssues: string[] = [];
+  const mixedContent: string[] = [];
+  const formFindings: string[] = [];
   if (htmlDoc && pageBody) {
     const parsedHtml = new DOMParser().parseFromString(pageBody, "text/html");
     htmlTitle = parsedHtml.title.replace(/\s+/g, " ").trim().slice(0, 240);
@@ -3594,6 +3923,41 @@ async function addHttpHeadersIntel(hostname: string | undefined, ip: string, fac
       if (abs) assetSet.add(abs);
     }
     pageInfo.assets = Array.from(assetSet).slice(0, 80);
+    // SRI: cross-origin script/link without integrity attribute
+    for (const el of Array.from(parsedHtml.querySelectorAll("script[src], link[rel='stylesheet'][href], link[rel='preload'][href]"))) {
+      const ref = el.getAttribute("src") || el.getAttribute("href") || "";
+      if (!ref) continue;
+      const abs = absolute(ref);
+      if (!abs) continue;
+      const integrity = el.getAttribute("integrity");
+      if (!isInternalUrl(abs) && !integrity) {
+        try {
+          const host = new URL(abs).hostname;
+          if (!sriIssues.includes(host)) sriIssues.push(host);
+        } catch { /* ignore */ }
+      }
+    }
+    // Mixed content: HTTP subresources on an HTTPS page
+    const insecureRefs = uniq([...pageInfo.assets, ...resolvedLinks].filter(u => /^http:\/\//i.test(u)));
+    if (insecureRefs.length) mixedContent.push(...insecureRefs.slice(0, 20));
+    // Forms: method, action, hidden/CSRF heuristics
+    const formEls = Array.from(parsedHtml.querySelectorAll("form"));
+    formEls.slice(0, 20).forEach((form, idx) => {
+      const method = (form.getAttribute("method") || "GET").toUpperCase();
+      const action = form.getAttribute("action") || "";
+      const inputNames = Array.from(form.querySelectorAll("input, textarea, select")).map(i => (i.getAttribute("name") || "").toLowerCase());
+      const hiddenNames = Array.from(form.querySelectorAll('input[type="hidden"]')).map(i => (i.getAttribute("name") || "").toLowerCase());
+      const hasPassword = form.querySelector('input[type="password" i]');
+      const csrf = hiddenNames.filter(n => /csrf|xsrf|token|authenticity|nonce|_token|__requestverification/i.test(n));
+      const bits = [`#${idx + 1} ${method} ${action || "(bez action — bieżący URL)"}`];
+      if (hasPassword) bits.push("pole hasła");
+      if (hiddenNames.length) bits.push(`hidden: ${hiddenNames.slice(0, 6).join(", ")}`);
+      if (hasPassword && !csrf.length) bits.push("⚠️ brak widocznego tokenu CSRF w hidden");
+      if (method === "GET" && hasPassword) bits.push("⚠️ formularz hasła wysyłany metodą GET — dane mogą trafić do logów/historii");
+      if (/^http:\/\//i.test(action) && used.startsWith("https://")) bits.push("⚠️ action po HTTP");
+      if (inputNames.some(n => /password|passwd|pwd/i.test(n)) && method === "GET") bits.push("hasło w query string");
+      formFindings.push(bits.join(" · "));
+    });
     const commentRe = /<!--([\s\S]*?)-->/g;
     let cm: RegExpExecArray | null;
     while ((cm = commentRe.exec(pageBody)) && pageInfo.comments.length < 12) {
@@ -3661,6 +4025,27 @@ async function addHttpHeadersIntel(hostname: string | undefined, ip: string, fac
   facts.internalLinks = pageInfo.internalLinks;
   facts.externalLinks = pageInfo.externalLinks;
   facts.htmlEmails = pageInfo.emails;
+  facts.sriIssues = sriIssues.length ? sriIssues.slice(0, 20) : undefined;
+  facts.mixedContent = mixedContent.length ? uniq(mixedContent) : undefined;
+  facts.formFindings = formFindings.length ? formFindings : undefined;
+  const cacheControl = values("cache-control").join(" · ");
+  facts.cacheControl = cacheControl || undefined;
+  const xRobots = values("x-robots-tag").join(" · ");
+  facts.xRobotsTag = xRobots || undefined;
+  const reportingHeaders = [
+    first("expect-ct") && `Expect-CT: ${first("expect-ct")}`,
+    first("nel") && `NEL: ${first("nel")}`,
+    first("report-to") && `Report-To: ${first("report-to")}`,
+    first("reporting-endpoints") && `Reporting-Endpoints: ${first("reporting-endpoints")}`,
+  ].filter(Boolean) as string[];
+  facts.reportingHeaders = reportingHeaders.length ? reportingHeaders : undefined;
+  const charset = /charset=([\w-]+)/i.exec(contentType)?.[1] || /<meta[^>]+charset=["']?([\w-]+)/i.exec(pageBody.slice(0, 4000))?.[1];
+  if (charset) facts.charset = charset.toLowerCase();
+  const compression = first("content-encoding");
+  if (compression) facts.compression = compression;
+  if (pageInfo.passwordForms > 0 && !/no-store|private/i.test(cacheControl)) {
+    facts.passwordFormCacheIssue = `Strona zawiera ${pageInfo.passwordForms} pole(a) hasła, a Cache-Control nie zawiera no-store/private${cacheControl ? ` (${cacheControl})` : " (brak nagłówka)"}. Współdzielone proxy lub przeglądarka mogą zapisać odpowiedź.`;
+  }
   const raw = [finalStatus, ...Object.entries(headers).flatMap(([key, vals]) => vals.map(value => `${key}: ${value}`))].join("\n");
   const server = values("server").join(" · ");
   const powered = values("x-powered-by").join(" · ");
@@ -3850,7 +4235,7 @@ async function addHttpHeadersIntel(hostname: string | undefined, ip: string, fac
   if (acam && /\*/.test(acam)) corsIssues.push("Access-Control-Allow-Methods zawiera * — zbyt szeroki zestaw metod.");
   if (acah && /\*/.test(acah)) corsIssues.push("Access-Control-Allow-Headers zawiera * — zbyt szeroki zestaw nagłówków.");
   if (acac && /^true$/i.test(acac) && !acao) corsIssues.push("Allow-Credentials: true bez jawnego Allow-Origin — konfiguracja niekompletna.");
-  facts.headerFindings = uniq([...headerIssues, ...infoDisclosure.map(line => line.split(" — ")[0]), ...corsIssues]);
+  facts.headerFindings = uniq([...headerIssues, ...infoDisclosure.map(line => line.split(" — ")[0]), ...corsIssues, ...(sriIssues.length ? [`SRI: ${sriIssues.length} hostów bez integrity`] : []), ...(mixedContent.length ? [`Mixed content: ${uniq(mixedContent).length}`] : []), ...(facts.passwordFormCacheIssue ? ["Pola hasła bez no-store/private"] : [])]);
   facts.infoDisclosure = infoDisclosure.slice(0, 30);
   facts.corsIssues = corsIssues;
   if (hasCors) facts.corsEnabled = true;
@@ -3927,6 +4312,19 @@ async function addHttpHeadersIntel(hostname: string | undefined, ip: string, fac
   if (facts.corsIssues?.length) rows.push({ k: "CORS — problemy", v: facts.corsIssues.join("\n") });
   if (facts.corsEnabled) rows.push({ k: "CORS — konfiguracja", v: [acao && `Access-Control-Allow-Origin: ${acao}`, acac && `Allow-Credentials: ${acac}`, acam && `Allow-Methods: ${acam}`, acah && `Allow-Headers: ${acah}`].filter(Boolean).join("\n") || "Nagłówki CORS obecne, ale bez Allow-Origin." });
   if (facts.uncommonHeaders?.length) rows.push({ k: "Nietypowe / dodatkowe nagłówki", v: `${facts.uncommonHeaders.join(", ")}\nObecność nietypowych nagłówków bywa wskazówką stosu technologicznego lub pośredników; sprawdź, czy nie ujawniają wersji lub hostów wewnętrznych.` });
+  if (facts.sriIssues?.length) rows.push({ k: "SRI / integralność zasobów", v: `⚠️ Zasoby cross-origin bez atrybutu integrity: ${facts.sriIssues.join(", ")}\nBez SRI przejęcie CDN lub dostawcy skryptu pozwala wstrzyknąć dowolny kod do strony. Wymagaj integrity + crossorigin dla krytycznych bibliotek.` });
+  else if (pageInfo.assets.length) rows.push({ k: "SRI / integralność zasobów", v: "Nie znaleziono zewnętrznych skryptów/CSS bez atrybutu integrity w odczytanym fragmencie HTML (lub wszystkie zasoby są własne)." });
+  if (facts.mixedContent?.length) rows.push({ k: "Mixed content", v: `⚠️ Zasoby/łącza HTTP na stronie HTTPS (${facts.mixedContent.length}):\n${facts.mixedContent.slice(0, 15).join("\n")}\nPrzeglądarki mogą blokować aktywne zasoby HTTP; to także ryzyko przechwycenia i modyfikacji.` });
+  if (facts.formFindings?.length) rows.push({ k: "Formularze — metoda, action, CSRF", v: `${facts.formFindings.join("\n")}\nAnaliza jest heurystyczna: brak tokenu w HTML nie zawsze oznacza brak ochrony (może być ustawiany przez JS lub cookie).` });
+  const cacheRow = [
+    facts.cacheControl && `Cache-Control: ${facts.cacheControl}`,
+    facts.passwordFormCacheIssue,
+  ].filter(Boolean).join("\n");
+  if (cacheRow) rows.push({ k: "Cache-Control / formularze", v: cacheRow });
+  if (facts.xRobotsTag) rows.push({ k: "X-Robots-Tag", v: `${facts.xRobotsTag}\nDyrektywa dla robotów; może ujawniać noindex/nofollow lub celowo ukrywać treść przed wyszukiwarkami.` });
+  if (facts.reportingHeaders?.length) rows.push({ k: "Raportowanie / CT / NEL", v: `${facts.reportingHeaders.join("\n")}\nNagłówki raportowania błędów i Certificate Transparency. NEL/Report-To wymagają poprawnego endpointu; Expect-CT jest wycofywany na rzecz domyślnego CT.` });
+  const encodingBits = [facts.charset && `charset: ${facts.charset}`, facts.compression && `kompresja: ${facts.compression}`, first("vary") && `Vary: ${first("vary")}`, first("accept-ranges") && `Accept-Ranges: ${first("accept-ranges")}`].filter(Boolean) as string[];
+  if (encodingBits.length) rows.push({ k: "Kodowanie / kompresja / cache", v: encodingBits.join(" · ") });
   rows.push({ k: "Ograniczenia odczytu", v: "Żądanie nie wysyła cookies ani danych logowania, a treść odpowiedzi jest czytana maksymalnie do 64 KB. Publiczne proxy może ukryć Set-Cookie albo zmienić nagłówki. „Niezaobserwowane” oznacza brak nagłówka w odczytanej odpowiedzi — proxy lub wariant odpowiedzi mogą mieć wpływ na wynik." });
   if (cspDirectives.size) {
     rows.push({ k: "CSP — dyrektywy", v: Array.from(cspDirectives.entries()).map(([name, tokens]) => `${name} ${tokens.join(" ")}`.trim()).join("\n") });
@@ -4141,6 +4539,8 @@ const WELL_KNOWN_PATHS: Array<{ path: string; kind: "json" | "text" | "xml" }> =
   { path: "/.well-known/change-password", kind: "text" },
   { path: "/.well-known/assetlinks.json", kind: "json" },
   { path: "/.well-known/apple-app-site-association", kind: "json" },
+  { path: "/wp-json/", kind: "json" },
+  { path: "/readme.html", kind: "text" },
   { path: "/sitemap.xml", kind: "xml" },
 ];
 function tryParseJson(body: string): any | null {
@@ -4182,6 +4582,13 @@ async function addWellKnownIntel(hostname: string, facts: Facts, out: Card[]): P
             }
           }
         }
+        if (/wp-json/i.test(item.path)) {
+          if (json.name) detailBits.push(`site: ${json.name}`);
+          if (json.description) detailBits.push(`opis: ${String(json.description).slice(0, 120)}`);
+          if (Array.isArray(json.namespaces)) detailBits.push(`namespaces: ${json.namespaces.slice(0, 12).join(", ")}`);
+          if (Array.isArray(json.routes)) detailBits.push(`endpointy: ${json.routes.length}`);
+          addTech(facts, { name: "WordPress REST API", category: "CMS", source: "/wp-json/" });
+        }
         found.push({ path: item.path, status: "200 JSON", detail: detailBits.join(" · ").slice(0, 600) });
         rows.push({ k: item.path, v: detailBits.length ? detailBits.join(" · ").slice(0, 700) : "✅ JSON (bez rozpoznanych pól)" });
         if (/openid-configuration/i.test(item.path)) addTech(facts, { name: "OpenID Connect", category: "Uwierzytelnianie", source: "well-known" });
@@ -4203,6 +4610,10 @@ async function addWellKnownIntel(hostname: string, facts: Facts, out: Card[]): P
       if (text.length > 2) {
         found.push({ path: item.path, status: "200", detail: text.slice(0, 200) });
         rows.push({ k: item.path, v: text.slice(0, 300) });
+        if (/readme\.html/i.test(item.path) && /wordpress/i.test(text)) {
+          const ver = /Version\s+([\d.]+)/i.exec(text)?.[1];
+          addTech(facts, { name: "WordPress", version: ver, category: "CMS", source: `/readme.html${ver ? ` (wersja ${ver})` : ""}` });
+        }
         if (/change-password/i.test(item.path)) addTech(facts, { name: "Zmiana hasła (well-known)", category: "Bezpieczeństwo", source: "well-known" });
       }
     }
@@ -4354,6 +4765,7 @@ function techSourceFamilies(source: string): string[] {
 }
 function addTechnologiesCard(facts: Facts, out: Card[]): void {
   const wpAssets = [...(facts.pageInfo?.assets || []), ...(facts.pageInfo?.internalLinks || [])];
+  const allAssets = uniq([...wpAssets, ...(facts.pageInfo?.externalLinks || [])]);
   const wpPlugins = new Map<string, string>();
   const wpThemes = new Map<string, string>();
   for (const asset of wpAssets) {
@@ -4365,6 +4777,23 @@ function addTechnologiesCard(facts: Facts, out: Card[]): void {
   }
   for (const [slug, ver] of wpPlugins) addTech(facts, { name: `WP plugin: ${slug}`, version: ver, category: "Wtyczka WordPress", source: "HTML · WordPress ?ver= (wersja wtyczki)" });
   for (const [slug, ver] of wpThemes) addTech(facts, { name: `WP theme: ${slug}`, version: ver, category: "Motyw WordPress", source: "HTML · WordPress ?ver= (wersja motywu)" });
+  const genericAssets = new Map<string, { version: string; source: string }>();
+  for (const asset of allAssets) {
+    let url: URL;
+    try { url = new URL(asset, "https://example.invalid"); } catch { continue; }
+    if (/\/wp-content\//i.test(url.pathname)) continue;
+    const ver = url.searchParams.get("ver") || url.searchParams.get("v") || url.searchParams.get("version");
+    if (!ver || !/^[\w.+-]{2,32}$/.test(ver)) continue;
+    const segs = url.pathname.split("/").filter(Boolean);
+    const file = segs.pop() || "";
+    const base = file.replace(/\.(js|mjs|css|json|png|jpe?g|gif|svg|webp|woff2?|ttf|eot|map)$/i, "");
+    if (!base) continue;
+    const generic = /^(app|main|index|bundle|vendor|runtime|styles?|scripts?|chunk|polyfills?|client|server|polyfill)$/i.test(base);
+    const key = generic && segs.length ? `${segs.slice(-2).join("/")}/${base}` : base;
+    const prev = genericAssets.get(key);
+    if (!prev || cmpVersion(ver, prev.version) > 0) genericAssets.set(key, { version: ver, source: url.pathname });
+  }
+  for (const [key, info] of genericAssets) addTech(facts, { name: `Asset: ${key}`, version: info.version, category: "Zasób wersjonowany", source: `HTML · parametr ?ver/?v (${info.source})` });
   const techs = (facts.technologies || []).filter(t => t.name);
   if (!techs.length) {
     out.push({ title: "🧩 Aplikacje / technologie i wersje", rows: [
@@ -4412,6 +4841,19 @@ function addTechnologiesCard(facts: Facts, out: Card[]): void {
     ];
     rows.push({ k: "WordPress — wtyczki / motywy (?ver=)", v: `${lines.join("\n")}\nWersje pochodzą z parametru ?ver= w zasobach HTML. To silny sygnał, ale administrator może go nadpisać lub ukryć; potwierdź przez /wp-content/.../readme.txt lub aktywny skan.` });
   }
+  if (genericAssets.size) {
+    const lines = Array.from(genericAssets.entries()).map(([key, info]) => `${key}: ${info.version} (${info.source})`);
+    rows.push({ k: "Zasoby z parametrem wersji (?ver=/?v)", v: `${lines.slice(0, 30).join("\n")}${lines.length > 30 ? `\n… oraz ${lines.length - 30} dalszych` : ""}\nParametr cache-busting może zawierać wersję biblioteki lub aplikacji, ale bywa też losowy/hashowany. Traktuj jako wskazówkę, nie pewnik.` });
+  }
+  const confidence = { high: 0, medium: 0, low: 0 };
+  for (const group of byName.values()) {
+    const families = uniq(group.flatMap(t => techSourceFamilies(t.source || "")));
+    const hasVersion = group.some(t => t.version);
+    if (hasVersion && families.length >= 2) confidence.high++;
+    else if (hasVersion || families.length >= 2) confidence.medium++;
+    else confidence.low++;
+  }
+  rows.push({ k: "Pewność wykryć", v: `wysoka: ${confidence.high} (wersja + ≥2 niezależne źródła) · średnia: ${confidence.medium} (wersja lub ≥2 źródła) · niska: ${confidence.low} (pojedynczy fingerprint)\nPewność opisuje jakość fingerprintu, nie bezpieczeństwo produktu.` });
   const cpeMappings: string[] = [];
   for (const group of byName.values()) {
     const tech = group.find(t => t.version);
@@ -4519,6 +4961,12 @@ function buildSummary(f: Facts): Card | null {
   add("WAF (sygnał)", f.waf);
   add("Security headers", f.securityScore !== undefined ? `${f.securityScore}% · ocena ${securityGrade(f.securityScore).grade} (${(f.securityHeadersFound || []).length}/${f.securityHeaderCount || 0})${f.securityHeadersMissing?.length ? ` · brak: ${f.securityHeadersMissing.slice(0, 4).join(", ")}` : ""}` : undefined);
   add("Flagi cookie", f.cookieIssues?.length ? `⚠️ ${f.cookieIssues.slice(0, 4).join(" · ")}` : undefined);
+  add("SRI / mixed content", [f.sriIssues?.length ? `⚠️ SRI: ${f.sriIssues.length} hostów bez integrity` : "", f.mixedContent?.length ? `⚠️ mixed content: ${f.mixedContent.length}` : ""].filter(Boolean).join(" · ") || undefined);
+  add("Formularze / cache", [f.pageInfo?.forms ? `${f.pageInfo.forms} formularzy${f.pageInfo.passwordForms ? ` (${f.pageInfo.passwordForms} z hasłem)` : ""}` : "", f.passwordFormCacheIssue ? "⚠️ hasła bez no-store/private" : ""].filter(Boolean).join(" · ") || undefined);
+  add("Cache-Control", f.cacheControl);
+  add("X-Robots-Tag", f.xRobotsTag);
+  add("Raportowanie (CT/NEL)", f.reportingHeaders?.length ? f.reportingHeaders.join(" · ") : undefined);
+  add("Kodowanie / kompresja", [f.charset && `charset ${f.charset}`, f.compression && `kompresja ${f.compression}`].filter(Boolean).join(" · ") || undefined);
   add("SRV", f.srvRecords?.length ? f.srvRecords.map(r => `${r.service}→${r.target}:${r.port}`).join(", ") : undefined);
   add("Well-known", f.wellKnown?.length ? f.wellKnown.map(w => w.path).join(", ") : undefined);
   add("AXFR", f.zoneTransfer?.length ? `🔴 otwarty transfer strefy (${f.zoneTransfer.length} rekordów)` : undefined);
@@ -4534,15 +4982,24 @@ function buildSummary(f: Facts): Card | null {
   add("OTX — HTTP (historia)", f.otxHttpCount ? `${f.otxHttpCount} portów z metadanymi HTTP${f.otxHttp?.length ? `: ${f.otxHttp.slice(0, 4).map(e => `:${e.port}${e.title ? ` „${e.title.slice(0, 40)}”` : ""}`).join(", ")}` : ""}` : undefined);
   add("OTX — popularność", f.otxPopularity);
   add("OTX — false positive", f.otxFalsePositive?.length ? f.otxFalsePositive.join(" · ") : undefined);
+  add("OTX — typy IOC", f.otxTypeCounts && Object.keys(f.otxTypeCounts).length ? Object.entries(f.otxTypeCounts).sort((a, b) => b[1] - a[1]).slice(0, 10).map(([type, n]) => `${type}: ${n}`).join(" · ") : undefined);
+  add("OTX — zakres pulsów", f.otxPulseRange);
   add("BGP — ścieżki (top)", f.bgpPaths?.length ? f.bgpPaths.slice(0, 3).map(p => `${p.path} (${p.rrcs} RRC)`).join(" · ") : undefined);
   add("BGP — upstreams", f.bgpUpstreams?.length ? f.bgpUpstreams.slice(0, 12).join(", ") : undefined);
   add("BGP — ostatnie zmiany", f.bgpRecent ? `${f.bgpRecent.announce} A · ${f.bgpRecent.withdraw} W · ${f.bgpRecent.total} zdarzeń${f.bgpRecent.last ? ` · ostatnio ${f.bgpRecent.last}` : ""}` : undefined);
   add("BGP — widoczność RIS", f.bgpVisibility ? `${f.bgpVisibility.notSeeing}/${f.bgpVisibility.fullTable} peerów nie widzi prefiksu (${f.bgpVisibility.probes} probe’ów)` : undefined);
+  add("BGP — widoczność IPv6", f.bgpVisibility6 ? `${f.bgpVisibility6.notSeeing}/${f.bgpVisibility6.fullTable} peerów nie widzi prefiksu IPv6` : undefined);
+  add("BGP — ostatnia obserwacja LG", f.bgpLgLatest);
+  add("BGP — timeline originów", f.bgpTimeline?.length ? f.bgpTimeline.slice(0, 5).map(o => `${o.origin}: ${o.first?.slice(0, 10) || "?"}→${o.last?.slice(0, 10) || "?"} (${o.events})`).join(" · ") : undefined);
+  add("BGP — źródła zmian", f.bgpRecent ? `${f.bgpRecent.peers ?? "—"} peerów · ${f.bgpRecent.prefixes ?? "—"} prefiksów${f.bgpRecent.communities?.length ? ` · wspólnoty: ${f.bgpRecent.communities.slice(0, 5).join(", ")}` : ""}` : undefined);
+  add("RPKI", f.rpkiStatus ? `${f.rpkiStatus}${f.rpkiRoas?.length ? ` · ROA: ${f.rpkiRoas.slice(0, 3).join(", ")}` : ""}` : undefined);
   add("Nagłówki — ujawnienia", f.infoDisclosure?.length ? f.infoDisclosure.slice(0, 6).join(" · ") : undefined);
   add("CORS", f.corsIssues?.length ? `⚠️ ${f.corsIssues.slice(0, 4).join(" · ")}` : f.corsEnabled ? "nagłówki CORS obecne" : undefined);
   add("OTX — malware / adwersarze", [f.otxMalware?.length ? `malware: ${f.otxMalware.slice(0, 10).join(", ")}` : "", f.otxAdversaries?.length ? `adwersarze: ${f.otxAdversaries.slice(0, 10).join(", ")}` : ""].filter(Boolean).join(" · ") || undefined);
   add("PeeringDB IX / facility", f.peeringIx !== undefined || f.peeringFac !== undefined ? `${f.peeringIx ?? "—"} / ${f.peeringFac ?? "—"}` : undefined);
   add("Subdomeny", f.subdomainCount);
+  add("Ryzyko subdomen", f.subdomainRisk ? `${f.subdomainRisk.score}/100 · ${f.subdomainRisk.label}` : undefined);
+  add("Dostawcy NS (subdomeny)", f.nsProviderGroups?.length ? f.nsProviderGroups.slice(0, 8).map(g => `${g.provider} (${g.hosts.length})`).join(", ") : undefined);
   add("Rejestrator", f.domainRegistrar);
   add("Wiek domeny", f.domainAgeDays !== undefined ? `${f.domainAgeDays} dni` : undefined);
   add("Wygasa", f.domainExpiryDays !== undefined ? `${f.domainExpires} (za ${f.domainExpiryDays} dni)` : f.domainExpires);
@@ -4581,6 +5038,13 @@ function computeSurfaceScore(f: Facts): void {
   if ((f.certExpired || 0) > 0) score += 3;
   if (f.wildcardDns) score += 1;
   if ((f.bgpRecent?.total || 0) > 50) score += 2;
+  score += Math.min(12, Math.round((f.subdomainRisk?.score || 0) / 4));
+  if (f.sriIssues?.length) score += Math.min(6, 2 + f.sriIssues.length);
+  if (f.mixedContent?.length) score += 5;
+  if (f.passwordFormCacheIssue) score += 3;
+  if (/^invalid/i.test(f.rpkiStatus || "")) score += 8;
+  const riskyForm = (f.formFindings || []).filter(line => /GET|CSRF|action po HTTP|hasło w query/i.test(line));
+  if (riskyForm.length) score += Math.min(5, riskyForm.length * 2);
   score = Math.max(0, Math.min(100, Math.round(score)));
   f.surfaceScore = score;
   f.surfaceGrade = surfaceGradeOf(score).grade;
@@ -4611,6 +5075,14 @@ function buildPriorities(f: Facts): Card | null {
   else if ((f.dnsblScore || 0) >= 30) add("medium", "Wysoki indeks DNSBL", `${f.dnsblScore}/100 mimo braku wpisów w zwróconym zestawie`, "Niektóre listy blokują publiczne resolvery — zweryfikuj reputację przez własny resolver lub panel operatora.");
   if (f.corsIssues?.length) add("high", "Problemy CORS", f.corsIssues.slice(0, 6).join("\n"), "Ogranicz Access-Control-Allow-Origin do zaufanych źródeł; nie łącz wildcard z credentials.");
   if ((f.infoDisclosure?.length || 0) >= 3) add("low", "Nagłówki ujawniają informacje", f.infoDisclosure!.slice(0, 6).join("\n"), "Ukryj wersje i hosty wewnętrzne w nagłówkach produkcyjnych (Server, X-Powered-By, X-Debug-Token).");
+  if (f.subdomainRisk && f.subdomainRisk.score >= 50) add(f.subdomainRisk.score >= 75 ? "critical" : "high", "Wysokie ryzyko subdomen", `${f.subdomainRisk.score}/100 · ${f.subdomainRisk.label}${f.nsProviderGroups?.length ? ` · NS: ${f.nsProviderGroups.slice(0, 5).map(g => `${g.provider} (${g.hosts.length})`).join(", ")}` : ""}`, "Przejrzyj dangling CNAME, delegacje NS, panele administracyjne i środowiska nieprodukcyjne; usuń osierocone rekordy.");
+  if (/^invalid/i.test(f.rpkiStatus || "")) add("high", "RPKI — ogłoszenie niezgodne z ROA", `${f.rpkiStatus}${f.rpkiRoas?.length ? ` · ROA: ${f.rpkiRoas.join(", ")}` : ""}`, "Zweryfikuj origin ASN i maxLength; niezgodność może być błędem konfiguracji lub próbą przejęcia prefiksu.");
+  if (f.mixedContent?.length) add("medium", "Mixed content na stronie HTTPS", `${f.mixedContent.length} zasobów/łączy HTTP: ${f.mixedContent.slice(0, 8).join(", ")}`, "Przenieś wszystkie zasoby na HTTPS; przeglądarki mogą blokować aktywne zasoby HTTP.");
+  if (f.sriIssues?.length) add("low", "Brak SRI dla zasobów zewnętrznych", `Hosty bez integrity: ${f.sriIssues.slice(0, 8).join(", ")}`, "Dodaj integrity + crossorigin dla krytycznych bibliotek CDN lub hostuj je lokalnie.");
+  if (f.passwordFormCacheIssue) add("high", "Pola hasła bez no-store/private", f.passwordFormCacheIssue, "Ustaw Cache-Control: no-store (lub private, no-store) dla stron logowania i odpowiedzi zawierających dane uwierzytelniające.");
+  const riskyForm = (f.formFindings || []).filter(line => /GET|CSRF|action po HTTP|hasło w query/i.test(line));
+  if (riskyForm.length) add(riskyForm.some(line => /POST|GET/i.test(line) && /hasło|password/i.test(line)) ? "high" : "medium", "Formularze — metoda / CSRF / cache", riskyForm.slice(0, 6).join("\n"), "Wymuś POST + HTTPS dla formularzy z hasłem, dodaj token CSRF i walidację po stronie serwera; nie loguj danych z query string.");
+  if (f.bgpVisibility6 && f.bgpVisibility6.fullTable > 0 && f.bgpVisibility6.notSeeing / f.bgpVisibility6.fullTable > 0.2) add("low", "Niska widoczność IPv6 w RIS", `${f.bgpVisibility6.notSeeing}/${f.bgpVisibility6.fullTable} peerów nie widzi prefiksu IPv6`, "Sprawdź ogłaszanie i filtry IPv6, jeśli prefiks powinien być globalnie widoczny.");
   if (f.bgpVisibility && f.bgpVisibility.fullTable > 0 && f.bgpVisibility.notSeeing / f.bgpVisibility.fullTable > 0.2) add("medium", "Niska widoczność BGP w RIS", `${f.bgpVisibility.notSeeing}/${f.bgpVisibility.fullTable} peerów nie widzi prefiksu (${f.bgpVisibility.probes} probe’ów)`, "Sprawdź, czy prefiks jest poprawnie ogłaszany i filtrowany; krótki zasięg może być celowy (anycast/CDN).");
   if ((f.bgpRecent?.total || 0) > 100) add("low", "Duża liczba zmian BGP", `${f.bgpRecent!.announce} ogłoszeń · ${f.bgpRecent!.withdraw} wycofań w ~2 dni`, "Flapping lub częste zmiany mogą wskazywać niestabilność routingu; skoreluj z kartą RIPEstat.");
   if (f.torRelay) add("high", "Węzeł Tor", f.torRelay, "Zweryfikuj, czy to oczekiwana rola hosta; ruch może być blokowany przez usługi i WAF.");
@@ -4719,6 +5191,14 @@ function buildAttackSurface(f: Facts): Card | null {
     if (f.securityHeaderIssues?.length) web.push(`Uwagi: ${f.securityHeaderIssues.slice(0, 6).join(" · ")}`);
   }
   if (f.cookieIssues?.length) web.push(`Cookies: ${f.cookieIssues.join(" · ")}`);
+  if (f.sriIssues?.length) web.push(`SRI: ⚠️ ${f.sriIssues.length} hostów bez integrity — ${f.sriIssues.slice(0, 10).join(", ")}`);
+  if (f.mixedContent?.length) web.push(`Mixed content: ⚠️ ${f.mixedContent.length} — ${f.mixedContent.slice(0, 8).join(", ")}`);
+  if (f.formFindings?.length) web.push(`Formularze:\n${f.formFindings.slice(0, 10).join("\n")}`);
+  if (f.passwordFormCacheIssue) web.push(`Cache a hasła: ⚠️ ${f.passwordFormCacheIssue}`);
+  if (f.cacheControl) web.push(`Cache-Control: ${f.cacheControl}`);
+  if (f.xRobotsTag) web.push(`X-Robots-Tag: ${f.xRobotsTag}`);
+  if (f.reportingHeaders?.length) web.push(`Raportowanie: ${f.reportingHeaders.join(" · ")}`);
+  if (f.charset || f.compression) web.push(`Kodowanie/kompresja: ${[f.charset && `charset ${f.charset}`, f.compression && f.compression].filter(Boolean).join(" · ")}`);
   const pi = f.pageInfo;
   if (pi) {
     const structure: string[] = [];
@@ -4762,7 +5242,12 @@ function buildAttackSurface(f: Facts): Card | null {
     const nsDelegated = f.takeoverDetails.filter(d => (d.ns || []).length);
     if (nsDelegated.length) dns.push(`Delegacja NS:\n${nsDelegated.slice(0, 15).map(d => `${d.host} → ${(d.ns || []).join(", ")}`).join("\n")}`);
     if (f.subdomainGroups?.length) dns.push(`Grupowanie subdomen:\n${f.subdomainGroups.slice(0, 10).map(g => `${g.key}: ${g.hosts.length}`).join("\n")}`);
+    if (f.nsProviderGroups?.length) dns.push(`Dostawcy NS:\n${f.nsProviderGroups.slice(0, 10).map(g => `${g.provider}: ${g.hosts.length}`).join("\n")}`);
   }
+  if (f.subdomainRisk) dns.push(`Ryzyko subdomen: ${f.subdomainRisk.score}/100 · ${f.subdomainRisk.label}`);
+  if (f.rpkiStatus) dns.push(`RPKI: ${f.rpkiStatus}${f.rpkiRoas?.length ? ` · ROA: ${f.rpkiRoas.join(", ")}` : ""}`);
+  if (f.bgpVisibility6) dns.push(`BGP widoczność IPv6: ${f.bgpVisibility6.notSeeing}/${f.bgpVisibility6.fullTable} peerów nie widzi prefiksu`);
+  if (f.bgpLgLatest) dns.push(`BGP ostatnia obserwacja LG: ${f.bgpLgLatest}`);
   if (f.entryPoints?.length) dns.push(`Punkty wejścia: ${f.entryPoints.slice(0, 40).join(", ")}`);
   if (f.commonSubdomains?.length) dns.push(`Subdomeny (common):\n${f.commonSubdomains.slice(0, 40).map(s => `${s.name}${s.ips?.length ? ` (${s.ips.join("/")})` : ""}${s.cname ? ` → ${s.cname}` : ""}${s.dangling ? " ⚠️ dangling" : ""}`).join("\n")}`);
   if (f.discoveredSubdomains?.length) dns.push(`Nazwy z CT/OSINT: ${f.discoveredSubdomains.length}${f.discoveredSubdomains.length ? `\n${f.discoveredSubdomains.slice(0, 40).join(", ")}${f.discoveredSubdomains.length > 40 ? " …" : ""}` : ""}`);
@@ -4793,6 +5278,8 @@ function buildAttackSurface(f: Facts): Card | null {
   if (f.otxHttpCount) osint.push(`OTX HTTP: ${f.otxHttpCount} portów${f.otxHttp?.length ? ` — ${f.otxHttp.slice(0, 6).map(e => `:${e.port}${e.server ? ` ${e.server}` : ""}${e.title ? ` „${e.title.slice(0, 30)}”` : ""}`).join(" · ")}` : ""}`);
   if (f.otxPopularity) osint.push(`OTX popularność: ${f.otxPopularity}`);
   if (f.otxFalsePositive?.length) osint.push(`OTX false positive: ${f.otxFalsePositive.join(" · ")}`);
+  if (f.otxTypeCounts && Object.keys(f.otxTypeCounts).length) osint.push(`OTX typy IOC: ${Object.entries(f.otxTypeCounts).sort((a, b) => b[1] - a[1]).slice(0, 10).map(([t, n]) => `${t}: ${n}`).join(" · ")}`);
+  if (f.otxPulseRange) osint.push(`OTX zakres pulsów: ${f.otxPulseRange}`);
   if (f.dnsblListed?.length) osint.push(`DNSBL: 🔴 ${f.dnsblListed.join(", ")}${f.dnsblScore !== undefined ? ` · indeks ${f.dnsblScore}/100` : ""}`);
   else if (f.dnsblCounts) osint.push(`DNSBL: ${f.dnsblCounts.listed}/${f.dnsblCounts.total} list · czyste ${f.dnsblCounts.clear} · brak odpowiedzi ${f.dnsblCounts.unavailable}${f.dnsblScore !== undefined ? ` · indeks ${f.dnsblScore}/100` : ""}`);
   if (f.torRelay) osint.push(`Tor: ${f.torRelay}`);
@@ -4802,6 +5289,12 @@ function buildAttackSurface(f: Facts): Card | null {
   if (f.bgpUpstreams?.length) osint.push(`BGP upstreams: ${f.bgpUpstreams.slice(0, 15).join(", ")}`);
   if (f.bgpRecent) osint.push(`BGP zmiany (~2 dni): ${f.bgpRecent.announce} A · ${f.bgpRecent.withdraw} W · ${f.bgpRecent.total} zdarzeń${f.bgpRecent.last ? ` · ostatnio ${f.bgpRecent.last}` : ""}${f.bgpRecent.topPaths?.length ? `\nTop ścieżki: ${f.bgpRecent.topPaths.join(" · ")}` : ""}`);
   if (f.bgpVisibility) osint.push(`BGP widoczność RIS: ${f.bgpVisibility.notSeeing}/${f.bgpVisibility.fullTable} peerów nie widzi prefiksu · ${f.bgpVisibility.probes} probe’ów`);
+  if (f.bgpVisibility6) osint.push(`BGP widoczność IPv6: ${f.bgpVisibility6.notSeeing}/${f.bgpVisibility6.fullTable} peerów`);
+  if (f.bgpRecent?.peers || f.bgpRecent?.prefixes) osint.push(`BGP źródła zmian: ${f.bgpRecent?.peers ?? "—"} peerów · ${f.bgpRecent?.prefixes ?? "—"} prefiksów${f.bgpRecent?.communities?.length ? ` · wspólnoty: ${f.bgpRecent.communities.slice(0, 8).join(", ")}` : ""}`);
+  if (f.bgpTimeline?.length) osint.push(`BGP timeline:\n${f.bgpTimeline.slice(0, 10).map(o => `${o.origin}: ${o.first?.slice(0, 10) || "?"} → ${o.last?.slice(0, 10) || "?"} · ${o.events} zdarzeń · ${o.prefixCount} prefiksów`).join("\n")}`);
+  if (f.rpkiStatus) osint.push(`RPKI: ${f.rpkiStatus}${f.rpkiRoas?.length ? ` · ROA: ${f.rpkiRoas.slice(0, 4).join(", ")}` : ""}`);
+  if (f.bgpLgLatest) osint.push(`BGP ostatnia obserwacja LG: ${f.bgpLgLatest}`);
+  if (f.bgpLgPeers?.length) osint.push(`BGP peerzy LG: ${f.bgpLgPeers.slice(0, 15).join(", ")}`);
   if (f.announcedPrefixCount) osint.push(`Prefiksy ASN: ${f.announcedPrefixCount}`);
   if (f.waybackUrls?.length) osint.push(`Wayback: ${f.waybackUrls.length} historycznych URL`);
   if (osint.length) add("OSINT i reputacja", osint.join("\n"));
@@ -4810,6 +5303,12 @@ function buildAttackSurface(f: Facts): Card | null {
   if (takeoverCount(f)) next.push(`Sprawdź dangling CNAME/NS (${takeoverCount(f)} kandydatów) i potwierdź własność usług hostingowych.`);
   if ((f.takeoverDetails || []).some(d => d.state === "confirmed")) next.push("Priorytet: potwierdzony takeover — odzyskaj zasób lub usuń rekord DNS.");
   if (f.corsIssues?.length) next.push("Popraw CORS: zawęź Allow-Origin, usuń wildcard przy credentials i nie ufaj Origin: null.");
+  if (f.sriIssues?.length) next.push(`Dodaj SRI (integrity) dla zewnętrznych skryptów/CSS lub hostuj je lokalnie: ${f.sriIssues.slice(0, 6).join(", ")}.`);
+  if (f.mixedContent?.length) next.push("Usuń mixed content — przenieś wszystkie zasoby i formularze na HTTPS.");
+  if (f.passwordFormCacheIssue) next.push("Ustaw Cache-Control: no-store dla stron logowania i odpowiedzi z danymi uwierzytelniającymi.");
+  if ((f.formFindings || []).some(line => /GET|CSRF|action po HTTP|hasło w query/i.test(line))) next.push("Popraw formularze: POST + HTTPS dla haseł, token CSRF, walidacja serwerowa; nie loguj danych z query string.");
+  if (/^invalid/i.test(f.rpkiStatus || "")) next.push("Wyjaśnij niezgodność RPKI (origin/maxLength) — sprawdź ROA i ogłoszenia BGP.");
+  if (f.subdomainRisk && f.subdomainRisk.score >= 50) next.push(`Przejrzyj ryzyko subdomen (${f.subdomainRisk.score}/100): dangling CNAME, delegacje NS i panele.`);
   if (f.infoDisclosure?.length) next.push("Ukryj wersje i hosty wewnętrzne w nagłówkach (Server, X-Powered-By, X-Debug-Token, Via).");
   if (f.bgpVisibility && f.bgpVisibility.fullTable && f.bgpVisibility.notSeeing / f.bgpVisibility.fullTable > 0.2) next.push("Zweryfikuj ogłaszanie prefiksu i filtry BGP — prefiks nie jest widziany przez część peerów RIS.");
   if (f.zoneTransfer?.length) next.push("Ogranicz AXFR i usuń niepotrzebne rekordy z ujawnionej strefy.");
