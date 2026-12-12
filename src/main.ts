@@ -2558,19 +2558,20 @@ async function checkDnsbl(qname: string, zone: string): Promise<DnsblResult> {
   if (d.Status === 0 || d.Status === 3) return { state: "clear", codes: [], details: [], resolver, ttl, response };
   return { state: "unavailable", codes: [], details: [], resolver, ttl, response, reason: "resolver DNS nie zwrócił poprawnego wyniku" };
 }
-type DnsblCheck = { target: string; kind: "IP" | "Domena"; zone: string; name: string; meta: DnsblZone; result: DnsblResult };
+type DnsblCheck = { target: string; kind: "IP" | "Domena"; qname: string; zone: string; name: string; meta: DnsblZone; result: DnsblResult };
 function dnsblValue(check: DnsblCheck): string {
   const { result: r, zone, name, meta } = { result: check.result, zone: check.zone, name: check.name, meta: check.meta };
-  const tag = `${meta.category} · ${meta.severity.toUpperCase()}`;
+  const tag = `${meta.category} · istotność listy: ${meta.severity.toUpperCase()}`;
+  const provenance = `\n   Zapytanie: ${check.qname} · strefa: ${zone}${r.resolver ? ` · resolver: ${r.resolver}` : ""}`;
   if (r.state === "listed") {
     const codes = r.codes.map(code => `${code} — ${dnsblCodeMeaning(zone, code)}`).join("\n   ");
     const txt = r.details.length ? `\n   TXT listy: ${r.details.join(" · ")}` : "";
-    return `🔴 WPIS na ${name} [${tag}]\n   ${codes}${txt}${r.ttl !== undefined ? `\n   TTL: ${r.ttl}s` : ""}`;
+    return `🔴 WPIS na ${name} [${tag}]\n   ${codes}${txt}${r.ttl !== undefined ? `\n   TTL odpowiedzi: ${r.ttl}s` : ""}${provenance}`;
   }
   if (r.state === "unavailable") {
-    return `⚠️ NIEROZSTRZYGNIĘTE (${name}) [${tag}]: ${r.reason || "brak poprawnej odpowiedzi"}${r.codes.length ? `\n   kody: ${r.codes.join(", ")}` : ""}${r.details.length ? `\n   odpowiedź: ${r.details.join(" · ")}` : ""}`;
+    return `⚠️ NIEROZSTRZYGNIĘTE (${name}) [${tag}]: ${r.reason || "brak poprawnej odpowiedzi"}${r.codes.length ? `\n   kody odpowiedzi: ${r.codes.join(", ")}` : ""}${r.details.length ? `\n   TXT diagnostyczny: ${r.details.join(" · ")}` : ""}${r.ttl !== undefined ? `\n   TTL odpowiedzi: ${r.ttl}s` : ""}${provenance}`;
   }
-  return `✅ Brak wpisu (${name})${r.response ? ` · ${r.response}` : ""}${r.ttl !== undefined ? ` · TTL ${r.ttl}s` : ""}`;
+  return `✅ Brak wpisu (${name}) [${tag}]${r.response ? ` · odpowiedź: ${r.response}` : ""}${r.ttl !== undefined ? ` · TTL ${r.ttl}s` : ""}${provenance}`;
 }
 async function addDnsblIntel(ip: string, hostname: string | undefined, facts: Facts, out: Card[]): Promise<void> {
   const rows: Row[] = [];
@@ -2585,7 +2586,7 @@ async function addDnsblIntel(ip: string, hostname: string | undefined, facts: Fa
     else {
       const reversed = ip.split(".").reverse().join(".");
       const results = await mapLimit(DNSBL_IP_ZONES, 6, async z => ({ z, r: await checkDnsbl(`${reversed}.${z.zone}`, z.zone) }));
-      for (const { z, r } of results) checks.push({ target: ip, kind: "IP", zone: z.zone, name: z.name, meta: z, result: r });
+      for (const { z, r } of results) checks.push({ target: ip, kind: "IP", qname: `${reversed}.${z.zone}`, zone: z.zone, name: z.name, meta: z, result: r });
     }
   } else {
     rows.push({ k: "IP · IPv6", v: "⚪ Publiczne listy IP używane w skanerze są IPv4-only (m.in. Spamhaus ZEN nie obsługuje zapytań IPv6). Brak wyniku nie oznacza, że adres IPv6 jest czysty." });
@@ -2596,7 +2597,7 @@ async function addDnsblIntel(ip: string, hostname: string | undefined, facts: Fa
     const domains = uniq([host, base]);
     for (const domain of domains) {
       const results = await mapLimit(DNSBL_DOMAIN_ZONES, 4, async z => ({ z, r: await checkDnsbl(`${domain}.${z.zone}`, z.zone) }));
-      for (const { z, r } of results) checks.push({ target: domain, kind: "Domena", zone: z.zone, name: z.name, meta: z, result: r });
+      for (const { z, r } of results) checks.push({ target: domain, kind: "Domena", qname: `${domain}.${z.zone}`, zone: z.zone, name: z.name, meta: z, result: r });
     }
   } else rows.push({ k: "Domena", v: "Nie podano domeny — sprawdzono tylko adres IP." });
   const listedChecks = checks.filter(c => c.result.state === "listed");
@@ -2639,8 +2640,10 @@ async function addDnsblIntel(ip: string, hostname: string | undefined, facts: Fa
       .map(z => linkHtml(z.removal!, `${z.name} — removal`));
     if (removal.length) rows.push({ k: "Delisting / removal", v: `${removal.join(" · ")}\nDelisting zwykle zgłasza operator adresu lub administrator domeny. Część list (np. Spamhaus) wymaga kontaktu przez formularz/ISP i może odrzucić zgłoszenie z publicznego resolvera.`, html: true });
   }
-  rows.push({ k: "Jak czytać wynik", v: "DNSBL to listy reputacyjne używane głównie przy filtrowaniu poczty. Wpis IP nie oznacza automatycznie, że strona WWW jest złośliwa. „Brak wpisu” opisuje odpowiedź resolvera, a nie gwarancję czystości; część list blokuje wspólne publiczne resolvery. Kody błędu i odmowy są oznaczane jako nierozstrzygnięte." });
-  rows.push({ k: "Zakres", v: `Sprawdzono ${DNSBL_IP_ZONES.length} list IP i ${DNSBL_DOMAIN_ZONES.length} list domenowych. Domenę bazową wyznaczono heurystycznie (${hostname ? baseDomainOf(hostname) : "—"}). SORBS pominięto — usługa została wyłączona w 2024 r.` });
+  rows.push({ k: "Jak interpretować", v: "DNSBL/RBL oceniają reputację adresów IP, a RHSBL/DBL/URIBL — domen lub URI, zwykle w kontekście e-maila, spamu, phishingu, malware i nadużyć sieciowych. Wpis IP nie dowodzi, że witryna WWW jest złośliwa: adres może być współdzielony, należeć do puli operatora albo mieć reputację poprzedniego użytkownika. Przy domenie sprawdzamy nazwę hosta oraz heurystycznie wyznaczoną domenę bazową; wpis domeny wymaga sprawdzenia, czy dotyczy właśnie tej nazwy, czy całej domeny." });
+  rows.push({ k: "Pewność i ograniczenia", v: "„Wpis” oznacza odpowiedź pasującą do formatu danej listy, nie niezależne potwierdzenie incydentu. Kody A i rekordy TXT są pokazywane tam, gdzie lista je udostępnia. NXDOMAIN/NODATA oznacza brak wpisu w otrzymanej odpowiedzi; timeout, odmowa i specjalne kody blokady lub limitu są nierozstrzygnięte. Publiczne resolvery DoH mogą być ograniczane przez operatora DNSBL, a wyniki cache’owane przez TTL — zweryfikuj trafienie bezpośrednio u operatora listy i sprawdź czas ostatniej aktywności." });
+  rows.push({ k: "Indeks DNSBL", v: `Indeks ${dnsblScore}/100 to orientacyjna suma wag list, ograniczona do 100 (krytyczna 30, wysoka 20, średnia 10, niska 5 za każdy wpis). Kilka list może opisywać to samo zdarzenie lub korzystać z podobnych źródeł, więc wynik nie jest prawdopodobieństwem, oceną złośliwości ani niezależną liczbą incydentów. Porównuj przede wszystkim konkretne listy, kody i kategorię sygnału.` });
+  rows.push({ k: "Zakres i źródła", v: `Sprawdzono ${DNSBL_IP_ZONES.length} list IP dla IPv4${ip.includes(":") ? " (pominięte dla IPv6)" : ""} oraz ${DNSBL_DOMAIN_ZONES.length} list domenowych dla ${hostname ? `${uniq([hostname.toLowerCase().replace(/\\.$/, ""), baseDomainOf(hostname)]).length} nazw (host i domena bazowa)` : "brak domeny"}. Każdy szczegół pokazuje pełną nazwę zapytania DNS, strefę listy, resolver i TTL, jeśli były dostępne. Domenę bazową wyznaczono heurystycznie (${hostname ? baseDomainOf(hostname) : "—"}); przy nietypowych sufiksach sprawdź ją ręcznie. SORBS pominięto — usługa została wyłączona w 2024 r.` });
   out.push({ title: "🛡️ DNSBL — blacklisty IP / domeny", rows });
 }
 async function addStopForumSpamIntel(ip: string, facts: Facts, out: Card[]): Promise<void> {
