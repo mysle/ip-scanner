@@ -59,8 +59,20 @@
     .http-header-card .row { display:grid; grid-template-columns:minmax(190px, 0.3fr) minmax(0, 1fr); align-items:start; gap:14px; }
     .http-header-card .val { text-align:left; line-height:1.55; white-space:pre-wrap; overflow-wrap:anywhere; }
     .http-header-card .key { white-space:normal; }
+    .wide-card .row { display:grid; grid-template-columns:minmax(220px, 0.3fr) minmax(0, 1fr); align-items:start; gap:14px; }
+    .wide-card .val { text-align:left; line-height:1.58; white-space:pre-wrap; overflow-wrap:anywhere; }
+    .wide-card .key { white-space:normal; }
+    .priority-card .key { color:#fbbf24; }
+    .priority-card .row { border-bottom-color:#2a3a1a; }
+    .surface-card .key { color:#7dd3fc; }
+    .badge { display:inline-block; padding:0 6px; border-radius:4px; font-size:11px; line-height:1.7; font-weight:700; letter-spacing:.04em; border:1px solid currentColor; vertical-align:middle; }
+    .badge.critical { color:#f87171; background:rgba(248,113,113,.14); }
+    .badge.high { color:#fb923c; background:rgba(251,146,60,.14); }
+    .badge.medium { color:#facc15; background:rgba(250,204,21,.14); }
+    .badge.low { color:#4ade80; background:rgba(74,222,128,.14); }
+    .badge.info { color:#93c5fd; background:rgba(147,197,253,.14); }
     @media (max-width: 600px) {
-      .dns-card .row, .dnsbl-card .row, .robots-card .row, .tech-card .row, .http-header-card .row { grid-template-columns:1fr; gap:2px; }
+      .dns-card .row, .dnsbl-card .row, .robots-card .row, .tech-card .row, .http-header-card .row, .wide-card .row { grid-template-columns:1fr; gap:2px; }
     }
   </style>
 </head>
