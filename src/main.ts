@@ -3621,7 +3621,17 @@ async function addVerifiedExploits(facts: Facts): Promise<void> {
       });
     }
     const rank = (src: string) => src.startsWith("Exploit-DB") ? 0 : src.startsWith("Metasploit") ? 1 : src.startsWith("GitHub PoC") ? 2 : src.startsWith("GitHub Advisory") ? 3 : 4;
-    return [...byUrl.values()].sort((a, b) => rank(a.source) - rank(b.source)).slice(0, 10);
+    const sortedLinks = [...byUrl.values()].sort((a, b) => rank(a.source) - rank(b.source));
+    const seenMod = new Set<string>(); const deduped: ExploitLink[] = [];
+    for (const l of sortedLinks) {
+      if (l.source.startsWith("Metasploit")) {
+        const modKey = (l.label.toLowerCase().split("/").pop() || l.url).replace(/\/$/, "");
+        if (seenMod.has(modKey)) continue;
+        seenMod.add(modKey);
+      }
+      deduped.push(l);
+    }
+    return deduped.slice(0, 10);
   };
   facts.exploitPoCs = {};
   await mapLimit(targets, 2, async (cve, idx) => { facts.exploitPoCs![cve.id.toUpperCase()] = await collectForCve(cve, idx).catch(() => []); return null; });
@@ -3631,7 +3641,8 @@ function msfUseHint(url: string, target?: string): string {
   const gh = url.match(/metasploit-framework\/blob\/[^/]+\/modules\/(.*)\.rb$/);
   const r7 = url.match(/rapid7\.com\/db\/modules\/((?:exploit|auxiliary)\/[^\s"'&]+?)\/?$/);
   const mod = gh ? gh[1].replace(/^exploits\//, "exploit/") : r7 ? r7[1].replace(/\/$/, "") : "";
-  return mod ? ` · msfconsole: use ${esc(mod)}${target ? ` ; set RHOSTS ${esc(target)}` : ""}` : "";
+  const action = mod.startsWith("exploit/") ? " ; check" : mod.startsWith("auxiliary/") ? " ; run" : "";
+  return mod ? ` · msfconsole: use ${esc(mod)}${target ? ` ; set RHOSTS ${esc(target)}` : ""}${action}` : "";
 }
 /** Bezpośrednie, zweryfikowane linki exploitów dla CVE (HTML) — pierwszeństwo przed wyszukiwarkami. */
 function verifiedLinksHtml(f: Facts, ids: string[], perCve = 3): string {
@@ -5954,7 +5965,7 @@ function addTechnologiesCard(facts: Facts, out: Card[]): void {
     const cpe = TECH_TO_CPE[tech.name.toLowerCase()];
     if (!cpe) continue;
     const query = `${tech.name} ${tech.version}`;
-    cpeMappings.push(`${tech.name} ${tech.version} → ${cpe}\n   ${linkHtml(`https://nvd.nist.gov/vuln/search/results?query=${encodeURIComponent(query)}&search_type=all`, "NVD — szukaj CVE")} · ${linkHtml(`https://www.cve.org/CVERecord/SearchResults?query=${encodeURIComponent(query)}`, "CVE.org")}`);
+    cpeMappings.push(`${tech.name} ${tech.version} → ${cpe}`);
   }
   if (cpeMappings.length) rows.push({ k: "CPE → NVD (weryfikacja CVE)", v: `${uniq(cpeMappings).join("\n")}\nMapowanie CPE jest heurystyczne (nazwa → vendor:product); wersję trzeba potwierdzić, zanim uznasz CVE za dotyczące celu.`, html: true });
   const techCveLines: string[] = [];
@@ -6203,16 +6214,6 @@ function computeSurfaceScore(f: Facts): void {
   f.surfaceScore = score;
   f.surfaceGrade = surfaceGradeOf(score).grade;
 }
-/** Linki do exploitów dla wykrytych produktów+wersji (gdy nie ma jeszcze konkretnego CVE). */
-function techExploitLinksHtml(techs: Tech[], limit = 6): string {
-  const versioned = uniq(techs.filter(t => t.version).map(t => `${t.name} ${t.version}`)).slice(0, limit);
-  if (!versioned.length) return "";
-  const parts = versioned.map(t => `${esc(t)}: ${linkHtml(`https://www.exploit-db.com/search?q=${encodeURIComponent(t)}`, "Exploit-DB (produkt + wersja)")} · ${linkHtml(`https://html.duckduckgo.com/html/?q=${encodeURIComponent("site:packetstormsecurity.com " + t)}`, "Packet Storm")} · ${linkHtml(`https://github.com/search?q=${encodeURIComponent(t + " exploit PoC")}&type=repositories`, "GitHub PoC")} · ${linkHtml(`https://html.duckduckgo.com/html/?q=${encodeURIComponent("site:rapid7.com/db/modules " + t)}`, "Rapid7/MSF (przez DDG)")} · ${linkHtml(`https://duckduckgo.com/?q=${encodeURIComponent(t + " vulnerability exploit PoC")}`, "DuckDuckGo PoC")}<br>terminal: <code>searchsploit ${esc(t.split(" ")[0])} ${esc(t.split(" ").slice(1).join(" "))}</code>`);
-  const noVer = uniq(techs.filter(t => !t.version).map(t => t.name)).slice(0, 3);
-  const noVerParts = noVer.map(n => `${esc(n)} (bez wersji): ${linkHtml(`https://www.exploit-db.com/search?q=${encodeURIComponent(n)}`, "Exploit-DB")} · ${linkHtml(`https://duckduckgo.com/?q=${encodeURIComponent(n + " vulnerability exploit PoC")}`, "DuckDuckGo PoC")}`);
-  if (noVerParts.length) parts.push(`<i>Produkty bez wykrytej wersji — najpierw ustal wersję bannerem/plikiem, potem dobierz exploit:</i><br>${noVerParts.join("<br>")}`);
-  return `<br>🎯 <b>Exploity dla wykrytych wersji:</b><br>${parts.join("<br>")}`;
-}
 
 /** Sygnatura poprzedniego skanu tego samego celu (localStorage) — do sekcji "zmiany od poprzedniego skanu". */
 type ScanSig = { ts: string; score?: number; ports: string[]; cves: string[]; kev: string[]; takeoverHosts: string[]; adminPanels: string[]; eol: string[]; wpStale: string[] };
@@ -6386,7 +6387,7 @@ function buildPriorities(f: Facts): Card | null {
   if (f.announcedPrefixCount) add("info", "Prefiksy ASN", `${f.announcedPrefixCount} prefiksów ogłaszanych przez ${f.asn ? `AS${asnNumber(f.asn)}` : "operatora"}`, "Porównaj zakres z faktycznie używanymi adresami i sprawdź, czy nie ma nieoczekiwanych ogłoszeń.");
   if (f.technologies?.length) {
     const withVersion = f.technologies.filter(t => t.version);
-    if (withVersion.length) add("info", "Wersje aplikacji do weryfikacji", uniq(withVersion.map(t => `${t.name} ${t.version}`)).slice(0, 15).join(", "), "Porównaj z endoflife.date i NVD; wersja ujawniona w bannerze bywa nieaktualna lub celowo zmieniona. Burp Suite: nagłówki Server/X-Powered-By przechwyć w Proxy → HTTP history i porównaj z exploitami dla wersji.", techExploitLinksHtml(f.technologies || []));
+    if (withVersion.length) add("info", "Wersje aplikacji do weryfikacji", uniq(withVersion.map(t => `${t.name} ${t.version}`)).slice(0, 15).join(", "), "Porównaj z endoflife.date i NVD; wersja ujawniona w bannerze bywa nieaktualna lub celowo zmieniona. Burp Suite: nagłówki Server/X-Powered-By przechwyć w Proxy → HTTP history i porównaj z exploitami dla wersji.", verifiedLinksHtml(f, Object.values(f.cpeCves || {}).flat()));
   }
   if (!items.length) return null;
   items.sort((a, b) => SEVERITY_RANK[a.severity] - SEVERITY_RANK[b.severity] || a.label.localeCompare(b.label));
@@ -6658,7 +6659,7 @@ function buildAttackSurface(f: Facts): Card | null {
     {
       const verifiedLines = top.slice(0, 6).map(c => {
         const links = f.exploitPoCs?.[c.id.toUpperCase()] || [];
-        if (!links.length) return `${esc(c.id)}: brak zweryfikowanego bezpośredniego PoC w tym biegu — fallback: wyszukiwarki poniżej.`;
+        if (!links.length) return `${esc(c.id)}: brak zweryfikowanego bezpośredniego PoC w tym biegu (opis podatności powyżej; ręcznie: searchsploit / msfconsole search cve:).`;
         return `${esc(c.id)} (✅ ${links.length} bezpośrednich, istniejących stron):\n${links.slice(0, 6).map(l => `  • [${esc(l.source)}] ${linkHtml(l.url, l.label)}${l.note ? ` — ${esc(l.note)}` : ""}${l.versionMatch ? " · 🎯 prawdopodobnie dla tej wersji" : ""}${msfUseHint(l.url, f.hostname || f.ip)}`).join("\n")}`;
       }).join("\n");
       const srcCounts = new Map<string, number>();
