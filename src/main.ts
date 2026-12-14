@@ -3500,7 +3500,8 @@ async function addVerifiedExploits(facts: Facts): Promise<void> {
   let msfTreePromise: Promise<string[]> | null = null;
   const msfModulePaths = () => {
     if (!msfTreePromise) msfTreePromise = (async () => {
-      const tree = await getJson("https://api.github.com/repos/rapid7/metasploit-framework/git/trees/master?recursive=1", { headers: ghHeaders }).catch(() => null);
+      const rawTree = await getText("https://api.github.com/repos/rapid7/metasploit-framework/git/trees/master?recursive=1", 30_000).catch(() => null);
+      let tree: any = null; try { tree = rawTree ? JSON.parse(rawTree) : null; } catch { tree = null; }
       return ((tree?.tree || []) as Array<{ path?: string }>).map(t => t.path || "").filter(path => (path.startsWith("modules/exploits/") || path.startsWith("modules/auxiliary/")) && path.endsWith(".rb"));
     })();
     return msfTreePromise;
@@ -3513,7 +3514,7 @@ async function addVerifiedExploits(facts: Facts): Promise<void> {
     for (const r of cve.refs || []) if (/github|exploit-db|packetstorm|vulncheck|rapid7|zeroday|exploit|poc/i.test(r)) { let host = r; try { host = new URL(r).hostname; } catch {} push({ source: "referencje CVE", label: host, url: r }); }
     const [advResp, repoResp, osvResp, edbText, msfText, r7vulnText, r7Html, msfPaths] = await Promise.all([
       getJson(`https://api.github.com/advisories?cve_id=${encodeURIComponent(id)}`, { headers: ghHeaders }).catch(() => null),
-      getJson(`https://api.github.com/search/repositories?q=${encodeURIComponent(id + " exploit")}&per_page=3&sort=stars&order=desc`, { headers: ghHeaders }).catch(() => null),
+      getJson(`https://api.github.com/search/repositories?q=${encodeURIComponent(id + " exploit")}&per_page=10&sort=stars&order=desc`, { headers: ghHeaders }).catch(() => null),
       getJson(`https://api.osv.dev/v1/vulns/${encodeURIComponent(id)}`).catch(() => null),
       jinaText(`https://www.exploit-db.com/search?cve=${encodeURIComponent(id)}`).catch(() => null),
       jinaText(`https://html.duckduckgo.com/html/?q=${encodeURIComponent(`site:rapid7.com/db/modules "${id}"`)}`).catch(() => null),
@@ -3524,10 +3525,19 @@ async function addVerifiedExploits(facts: Facts): Promise<void> {
     const adv = Array.isArray(advResp) ? advResp[0] : null;
     if (adv?.html_url) push({ source: "GitHub Advisory", label: adv.ghsa_id || "GHSA advisory", url: adv.html_url, note: adv.severity ? `severity: ${adv.severity}` : undefined });
     for (const r of adv?.references || []) if (/github\.com\/(?!advisories)|exploit-db|packetstorm|rapid7/i.test(r)) { let host = r; try { host = new URL(r).hostname.replace(/^www\./, ""); } catch {} push({ source: "GHSA refs", label: host, url: r, versionMatch: exploitVersionMatch(facts, r) }); }
-    for (const item of (repoResp?.items || []).slice(0, 3)) {
-      if (!item?.html_url) continue;
-      const text = `${item.full_name || ""} ${item.description || ""}`;
-      push({ source: "GitHub PoC", label: item.full_name || item.html_url, url: item.html_url, note: `★ ${item.stargazers_count ?? 0}`, versionMatch: exploitVersionMatch(facts, text) });
+    {
+      let pushedRepos = 0;
+      const idPartLow = id.slice(4).toLowerCase(); const slugLow = id.toLowerCase().replace(/-/g, "_");
+      for (const item of (repoResp?.items || []).slice(0, 10)) {
+        if (!item?.html_url || pushedRepos >= 3) continue;
+        const text = `${item.full_name || ""} ${item.description || ""} ${(item.topics || []).join(" ")}`;
+        const lt = text.toLowerCase();
+        const cveHit = lt.includes(id.toLowerCase()) || lt.includes(idPartLow) || lt.includes(slugLow);
+        const prodHit = (facts.technologies || []).some(t => t.name.toLowerCase().split(/[^a-z0-9]+/).filter(w => w.length > 3).some(w => lt.includes(w)));
+        if (!cveHit && !prodHit) continue;
+        push({ source: "GitHub PoC", label: item.full_name || item.html_url, url: item.html_url, note: `★ ${item.stargazers_count ?? 0}${cveHit ? "" : " · bez CVE w nazwie/opisie — sprawdź ręcznie"}`, versionMatch: exploitVersionMatch(facts, text) });
+        pushedRepos++;
+      }
     }
     for (const ref of osvResp?.references || []) {
       const url = ref?.url; if (!url) continue;
@@ -3584,9 +3594,9 @@ async function addVerifiedExploits(facts: Facts): Promise<void> {
       const tokens = uniq(`${cve.title || ""} ${(cve.description || "").slice(0, 800)} ${adv?.summary || ""} ${(adv?.description || "").slice(0, 800)} ${(facts.technologies || []).map(t => t.name).join(" ")}`.toLowerCase().split(/[^a-z0-9_]+/).filter(w => w.length >= 5 && !stopWords.has(w)).flatMap(w => [w, w.replace(/\d+$/, "")]).filter(w => w.length >= 5));
       const cveSlug = id.toLowerCase().replace(/-/g, "_");
       const idPart = id.slice(4);
-      const scorePath = (path: string) => { const lp = path.toLowerCase(); let sc = lp.includes(cveSlug) ? 100 : 0; for (const t of tokens) if (lp.includes(t)) sc += 10; return sc; };
-      const candidates = msfPaths.filter(path => scorePath(path) > 0).sort((a, b) => scorePath(b) - scorePath(a)).slice(0, 6);
-      await mapLimit(candidates, 3, async path => {
+      const scorePath = (path: string) => { const lp = path.toLowerCase(); let sc = (lp.includes(cveSlug) ? 100 : 0) + (path.startsWith("modules/exploits/") ? 5 : 0); for (const t of tokens) if (lp.includes(t)) sc += 10; return sc; };
+      const candidates = msfPaths.filter(path => scorePath(path) > 0).sort((a, b) => scorePath(b) - scorePath(a)).slice(0, 8);
+      await mapLimit(candidates, 4, async path => {
         const rawContent = await getText(`https://raw.githubusercontent.com/rapid7/metasploit-framework/master/${path}`).catch(() => null);
         if (rawContent && (rawContent.includes(id) || rawContent.includes(idPart))) {
           push({ source: "Metasploit (GitHub)", label: path.split("/").pop()?.replace(/\.rb$/, "") || path, url: `https://github.com/rapid7/metasploit-framework/blob/master/${path}`, note: path.startsWith("modules/auxiliary/") ? "moduł pomocniczy MSF — CVE potwierdzone w pliku modułu" : "moduł MSF — CVE potwierdzone w pliku modułu", versionMatch: exploitVersionMatch(facts, path) });
@@ -6826,13 +6836,13 @@ function buildCveLinks(f: Facts): Card | null {
   for (const id of ids.slice(0, 12)) {
     const meta = f.cveDetails?.find(c => c.id === id);
     const isKev = meta?.kev;
+    for (const l of f.exploitPoCs?.[id] || []) add(`${id} ✅ (${l.source}: ${l.label.slice(0, 44)})`, l.url);
     add(`${id}${isKev ? " 🔥" : ""} (NVD)`, `https://nvd.nist.gov/vuln/detail/${id}`);
     add(`${id} (CVE.org)`, `https://www.cve.org/CVERecord?id=${id}`);
     add(`${id} (Exploit-DB)`, `https://www.exploit-db.com/search?cve=${encodeURIComponent(id)}`);
     add(`${id} (GitHub PoC)`, `https://github.com/search?q=${encodeURIComponent(id + " PoC exploit")}&type=repositories`);
     add(`${id} (Packet Storm)`, `https://packetstormsecurity.com/search/?q=${encodeURIComponent(id)}`);
     add(`${id} (Rapid7 DB)`, `https://www.rapid7.com/db/vulnerabilities/${id.toLowerCase()}/`);
-    for (const l of f.exploitPoCs?.[id] || []) add(`${id} ✅ (${l.source}: ${l.label.slice(0, 44)})`, l.url);
   }
   if (f.cveDetails?.some(c => c.refs?.length)) {
     const interesting = f.cveDetails
