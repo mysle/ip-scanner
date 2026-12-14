@@ -3512,13 +3512,11 @@ async function addVerifiedExploits(facts: Facts): Promise<void> {
     const push = (l: ExploitLink) => { if (!l.url || !/^https?:\/\//i.test(l.url)) return; const key = l.url.replace(/^https?:\/\//i, "").replace(/^www\./i, "").replace(/\/$/, "").toLowerCase(); if (!byUrl.has(key)) byUrl.set(key, l); };
     // referencje z rekordu CVE wskazujace PoC/exploity
     for (const r of cve.refs || []) if (/github|exploit-db|packetstorm|vulncheck|rapid7|zeroday|exploit|poc/i.test(r)) { let host = r; try { host = new URL(r).hostname; } catch {} push({ source: "referencje CVE", label: host, url: r }); }
-    const [advResp, repoResp, osvResp, edbText, edbDdgText, msfText, r7vulnText, msfPaths] = await Promise.all([
+    const [advResp, repoResp, osvResp, edbText, r7vulnText, msfPaths] = await Promise.all([
       getJson(`https://api.github.com/advisories?cve_id=${encodeURIComponent(id)}`, { headers: ghHeaders }).catch(() => null),
       idx < 3 ? getJson(`https://api.github.com/search/repositories?q=${encodeURIComponent(id + " exploit")}&per_page=10&sort=stars&order=desc`, { headers: ghHeaders }).catch(() => null) : Promise.resolve(null),
       getJson(`https://api.osv.dev/v1/vulns/${encodeURIComponent(id)}`).catch(() => null),
       jinaText(`https://www.exploit-db.com/search?cve=${encodeURIComponent(id)}`).catch(() => null),
-      jinaText(`https://html.duckduckgo.com/html/?q=${encodeURIComponent(`site:exploit-db.com/exploits "${id}"`)}`).catch(() => null),
-      jinaText(`https://html.duckduckgo.com/html/?q=${encodeURIComponent(`site:rapid7.com/db/modules "${id}"`)}`).catch(() => null),
       jinaText(`https://www.rapid7.com/db/vulnerabilities/${id.toLowerCase()}/`).catch(() => null),
       msfModulePaths().catch(() => [] as string[]),
     ]);
@@ -3560,14 +3558,13 @@ async function addVerifiedExploits(facts: Facts): Promise<void> {
         push({ source: /metasploit/i.test(m[1]) ? "Exploit-DB (MSF)" : "Exploit-DB", label: m[1].trim().slice(0, 90), url: `https://www.exploit-db.com${m[2]}`, note: `EDB-ID ${m[3]}`, versionMatch: exploitVersionMatch(facts, m[1]) });
       }
     }
+    const edbDdgText = [...byUrl.values()].some(l => l.source.startsWith("Exploit-DB")) ? null : await jinaText(`https://html.duckduckgo.com/html/?q=${encodeURIComponent(`site:exploit-db.com/exploits "${id}"`)}`).catch(() => null);
     if (edbDdgText) {
       const seenDdg = new Set<string>();
       for (const m of edbDdgText.matchAll(/\[([^\]]{3,140})\]\(https:\/\/duckduckgo\.com\/l\/\?uddg=([^&)\s]+)[^)]*\)/g)) {
         let decoded = ""; try { decoded = decodeURIComponent(m[2]); } catch { continue; }
         const mm = decoded.match(/https:\/\/www\.exploit-db\.com\/exploits\/(\d+)/);
         if (!mm || seenDdg.has(mm[1])) continue;
-        const win = edbDdgText.slice(m.index || 0, (m.index || 0) + 500);
-        if (!win.includes(id)) continue;
         seenDdg.add(mm[1]);
         push({ source: /metasploit/i.test(m[1]) ? "Exploit-DB (MSF)" : "Exploit-DB", label: m[1].trim().slice(0, 90), url: `https://www.exploit-db.com/exploits/${mm[1]}`, note: `EDB-ID ${mm[1]} (via DDG)`, versionMatch: exploitVersionMatch(facts, m[1]) });
         if (seenDdg.size >= 4) break;
@@ -3592,6 +3589,7 @@ async function addVerifiedExploits(facts: Facts): Promise<void> {
         push({ source: "Metasploit (Rapid7 DB)", label: m[1].replace("/db/modules/", ""), url: direct, note: "moduł MSF", versionMatch: exploitVersionMatch(facts, m[1]) });
       }
     }
+    const msfText = [...byUrl.values()].some(l => l.source.startsWith("Metasploit")) ? null : await jinaText(`https://html.duckduckgo.com/html/?q=${encodeURIComponent(`site:rapid7.com/db/modules "${id}"`)}`).catch(() => null);
     if (msfText) {
       const seen = new Set<string>();
       for (const m of msfText.matchAll(/\[([^\]]{3,140})\]\(https:\/\/duckduckgo\.com\/l\/\?uddg=([^&)\s]+)[^)]*\)/g)) {
