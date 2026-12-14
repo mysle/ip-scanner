@@ -125,6 +125,7 @@ type Facts = {
   bgpOriginHolders?: Array<{ origin: string; holder?: string }>;
   portActions?: string[];
   surfaceScore?: number; surfaceGrade?: string;
+  scanDelta?: string;
   dnsblScore?: number;
   _countryVotes?: Record<string, number>;
   _asnVotes?: Record<string, number>;
@@ -6041,6 +6042,41 @@ function techExploitLinksHtml(techs: Tech[], limit = 6): string {
   if (noVerParts.length) parts.push(`<i>Produkty bez wykrytej wersji — najpierw ustal wersję bannerem/plikiem, potem dobierz exploit:</i><br>${noVerParts.join("<br>")}`);
   return `<br>🎯 <b>Exploity dla wykrytych wersji:</b><br>${parts.join("<br>")}`;
 }
+
+/** Sygnatura poprzedniego skanu tego samego celu (localStorage) — do sekcji "zmiany od poprzedniego skanu". */
+type ScanSig = { ts: string; score?: number; ports: string[]; cves: string[]; kev: string[]; takeoverHosts: string[]; adminPanels: string[]; eol: string[]; wpStale: string[] };
+function scanSignature(f: Facts): ScanSig {
+  return {
+    ts: new Date().toISOString(), score: f.surfaceScore,
+    ports: (f.openPorts || []).map(String).sort(),
+    cves: uniq([...(f.cveDetails || []).map(c => c.id), ...(f.cves || [])]).sort(),
+    kev: [...(f.kevCves || [])].sort(),
+    takeoverHosts: uniq((f.takeoverDetails || []).filter(d => d.state === "dangling" || d.state === "confirmed").map(d => d.host)).sort(),
+    adminPanels: [...(f.openAdminPanels || [])].sort(),
+    eol: uniq((f.eolStatus || []).filter(e => !e.supported).map(e => `${e.name} ${e.version}`)).sort(),
+    wpStale: uniq((f.wpChecks || []).filter(c => c.outdated).map(c => c.slug)).sort(),
+  };
+}
+const SIG_PREFIX = "ipscanner:sig:v1:";
+function loadScanSignature(key: string): ScanSig | null {
+  try { const raw = localStorage.getItem(SIG_PREFIX + key); if (!raw) return null; const parsed = JSON.parse(raw) as ScanSig; return parsed && Array.isArray(parsed.ports) && Array.isArray(parsed.cves) ? parsed : null; } catch { return null; }
+}
+function saveScanSignature(key: string, sig: ScanSig): void {
+  try { localStorage.setItem(SIG_PREFIX + key, JSON.stringify(sig)); } catch {}
+}
+function sigDelta(prev: ScanSig, cur: ScanSig): string {
+  const diff = (a: string[], b: string[]) => ({ added: b.filter(x => !a.includes(x)), removed: a.filter(x => !b.includes(x)) });
+  const lines: string[] = [];
+  const pd = diff(prev.ports, cur.ports); if (pd.added.length) lines.push(`Nowe otwarte porty: ${pd.added.join(", ")}`); if (pd.removed.length) lines.push(`Zamknięte porty: ${pd.removed.join(", ")}`);
+  const cd = diff(prev.cves, cur.cves); if (cd.added.length) lines.push(`Nowe CVE: ${cd.added.slice(0, 12).join(", ")}${cd.added.length > 12 ? ` … (+${cd.added.length - 12})` : ""}`); if (cd.removed.length) lines.push(`CVE już nie raportowane: ${cd.removed.slice(0, 8).join(", ")}${cd.removed.length > 8 ? " …" : ""}`);
+  const kd = diff(prev.kev, cur.kev); if (kd.added.length) lines.push(`🆕 Nowe KEV: ${kd.added.join(", ")}`);
+  const td = diff(prev.takeoverHosts, cur.takeoverHosts); if (td.added.length) lines.push(`Nowe dangling/takeover: ${td.added.slice(0, 10).join(", ")}`); if (td.removed.length) lines.push(`Takeover wyjaśnione: ${td.removed.slice(0, 10).join(", ")}`);
+  const ad = diff(prev.adminPanels, cur.adminPanels); if (ad.added.length) lines.push(`Nowe panele admin: ${ad.added.slice(0, 8).join(", ")}`);
+  const ed = diff(prev.eol, cur.eol); if (ed.added.length) lines.push(`Nowe wersje po EOL: ${ed.added.slice(0, 8).join(", ")}`);
+  const wd = diff(prev.wpStale, cur.wpStale); if (wd.added.length) lines.push(`Nowo nieaktualne komponenty WP: ${wd.added.slice(0, 8).join(", ")}`);
+  const scoreLine = `Poprzedni skan: ${(prev.ts || "").slice(0, 19).replace("T", " ")} UTC · ocena powierzchni ${prev.score ?? "?"} → ${cur.score ?? "?"}${prev.score !== undefined && cur.score !== undefined ? ` (${cur.score >= prev.score ? "+" : ""}${cur.score - prev.score})` : ""}`;
+  return lines.length ? `${scoreLine}\n${lines.join("\n")}` : `${scoreLine}\nBrak istotnych zmian: porty, CVE/KEV, takeover, panele, EOL i WP bez zmian.`;
+}
 /** Wiek publikacji CVE w czytelnym formacie (np. "3,2 r." / "5 mies."). */
 function cveAge(published?: string): string {
   if (!published) return "";
@@ -6103,7 +6139,8 @@ function buildPriorities(f: Facts): Card | null {
   if (f.dnsblListed?.length) {
     const detailLines = (f.dnsblListedDetails || []).slice(0, 8).map(d => `${d.kind} ${d.target} — ${d.name}${d.codes.length ? ` (kody: ${d.codes.join(", ")}${d.meanings.length ? ` — ${d.meanings.join("; ")}` : ""})` : ""}`);
     const detail = detailLines.length ? detailLines.join("\n") : `${f.dnsblListed.length} list: ${f.dnsblListed.slice(0, 8).join(", ")}`;
-    add("high", "Obecność na blacklistach", `${detail}${f.dnsblScore !== undefined ? `\nIndeks DNSBL: ${f.dnsblScore}/100` : ""}`, f.dnsblAdvice?.length ? f.dnsblAdvice.slice(0, 4).join(" ") : "Sprawdź reputację nadawcy i skrzynki; po naprawie przyczyny złóż wniosek o usunięcie.");
+    const delistLinks = uniq((f.dnsblListedDetails || []).map(d => { const z = [...DNSBL_IP_ZONES, ...DNSBL_DOMAIN_ZONES].find(z2 => z2.zone === d.zone); return z?.removal ? `${esc(d.name)}: ${linkHtml(z.removal, "delista")}` : null; }).filter(Boolean) as string[]).slice(0, 6);
+    add("high", "Obecność na blacklistach", `${detail}${f.dnsblScore !== undefined ? `\nIndeks DNSBL: ${f.dnsblScore}/100` : ""}`, f.dnsblAdvice?.length ? f.dnsblAdvice.slice(0, 4).join(" ") : "Sprawdź reputację nadawcy i skrzynki; po naprawie przyczyny złóż wniosek o usunięcie.", delistLinks.length ? `<br>🧹 <b>Linki delisty:</b> ${delistLinks.join(" · ")}` : undefined);
   }
   else if ((f.dnsblScore || 0) >= 30) add("medium", "Wysoki indeks DNSBL", `${f.dnsblScore}/100 mimo braku wpisów w zwróconym zestawie`, "Niektóre listy blokują publiczne resolvery — zweryfikuj reputację przez własny resolver lub panel operatora.");
   if (f.corsIssues?.length) add("high", "Problemy CORS", f.corsIssues.slice(0, 6).join("\n"), "Ogranicz Access-Control-Allow-Origin do zaufanych źródeł; nie łącz wildcard z credentials. Burp Suite: w Repeaterze zmień Origin na obcy host i sprawdź, czy odpowiedź zwraca ACAO/ACAC — to potwierdza podatność.");
@@ -6266,6 +6303,7 @@ function buildAttackSurface(f: Facts): Card | null {
     if (f.discoveredSubdomains?.length) inv.push(`Subdomeny z CT/OSINT: ${f.discoveredSubdomains.length}`);
     if (f.httpFinalUrl) inv.push(`Final URL aplikacji: ${f.httpFinalUrl}`);
     if (inv.length > 1) add("🗂️ Inwentarz celu (hosty i usługi)", inv.join("\n"));
+    if (f.scanDelta) add("🔄 Zmiany od poprzedniego skanu (porównanie lokalne)", f.scanDelta);
   }
 
   const infra: string[] = [];
@@ -6324,6 +6362,7 @@ function buildAttackSurface(f: Facts): Card | null {
     if (f.securityHeaderIssues?.length) web.push(`Uwagi: ${f.securityHeaderIssues.slice(0, 6).join(" · ")}`);
   }
   if (f.cookieIssues?.length) web.push(`Cookies: ${f.cookieIssues.join(" · ")}`);
+  { const setCookieKey = Object.keys(f.httpHeaders || {}).find(k => k.toLowerCase() === "set-cookie"); const cookieNames = setCookieKey ? uniq((f.httpHeaders![setCookieKey] || []).map(hv => hv.split("=")[0].trim()).filter(Boolean)) : []; if (cookieNames.length) web.push(`Nazwy cookies z odpowiedzi: ${cookieNames.slice(0, 15).join(", ")}`); }
   if (f.sriIssues?.length) web.push(`SRI: ⚠️ ${f.sriIssues.length} hostów bez integrity — ${f.sriIssues.slice(0, 10).join(", ")}`);
   if (f.mixedContent?.length) web.push(`Mixed content: ⚠️ ${f.mixedContent.length} — ${f.mixedContent.slice(0, 8).join(", ")}`);
   if (f.formFindings?.length) web.push(`Formularze:\n${f.formFindings.slice(0, 10).join("\n")}`);
@@ -6409,7 +6448,7 @@ function buildAttackSurface(f: Facts): Card | null {
   if (f.securityTxt?.length) dns.push(`security.txt: ${f.securityTxt.slice(0, 5).join(", ")}`);
   if (f.zoneTransfer?.length) dns.push(`🔴 AXFR: ${f.zoneTransfer.length} rekordów — ${f.zoneTransfer.slice(0, 15).join(", ")}${f.zoneTransfer.length > 15 ? " …" : ""}`);
   if (f.certCount !== undefined) dns.push(`Certyfikaty CT: ${f.certCount}${f.certExpired ? ` · wygasłe: ${f.certExpired}` : ""}${f.certWildcard ? ` · wildcard: ${f.certWildcard}` : ""}`);
-  if (f.tlsLatest) dns.push(`TLS: ${[f.tlsLatest.issuer && `wystawca ${f.tlsLatest.issuer}`, f.tlsLatest.notAfter && `do ${f.tlsLatest.notAfter}`].filter(Boolean).join(" · ")}`);
+  if (f.tlsLatest) dns.push(`TLS: ${[f.tlsLatest.issuer && `wystawca ${f.tlsLatest.issuer}`, f.tlsLatest.notAfter && `do ${f.tlsLatest.notAfter}`, f.tlsLatest.names?.length ? `SAN: ${f.tlsLatest.names.slice(0, 8).join(", ")}` : ""].filter(Boolean).join(" · ")}`);
   if (f.tlsLatest?.notAfter) { const tlsDays = Math.ceil((new Date(f.tlsLatest.notAfter).getTime() - Date.now()) / 864e5); if (Number.isFinite(tlsDays)) dns.push(tlsDays < 0 ? `⚠️ Certyfikat TLS wygasł ${-tlsDays} dni temu` : `Certyfikat TLS wygasa za ${tlsDays} dni`); }
   if (dns.length) add("DNS, subdomeny i TLS", dns.join("\n"));
 
@@ -6433,7 +6472,7 @@ function buildAttackSurface(f: Facts): Card | null {
   if (f.kevCves?.length) vulns.push(`CISA KEV: ${f.kevCves.join(", ")}`);
   if (f.cves?.length || f.cpeCveCount) {
     const versionedTechs = uniq((f.technologies || []).filter(t => t.version).map(t => `${t.name} ${t.version}`));
-    if (versionedTechs.length) vulns.push(`\n🎯 Wersje aplikacji → sprawdź exploity dla konkretnej wersji:\n${versionedTechs.slice(0, 12).map(t => `${esc(t)} → ${linkHtml(`https://www.exploit-db.com/search?q=${encodeURIComponent(t)}`, "Exploit-DB (produkt + wersja)")} · ${linkHtml(`https://packetstormsecurity.com/search/?q=${encodeURIComponent(t)}`, "Packet Storm")} · ${linkHtml(`https://github.com/search?q=${encodeURIComponent(t + " exploit PoC")}&type=repositories`, "GitHub PoC")}`).join("\n")}\n\nJak szukać exploitów offline: searchsploit strona lub wersja (np. searchsploit apache 2.4.49) — Kali ma bazę Exploit-DB lokalnie.`);
+    if (versionedTechs.length) vulns.push(`\n🎯 Wersje aplikacji → sprawdź exploity dla konkretnej wersji:\n${versionedTechs.slice(0, 12).map(t => `${esc(t)} → ${linkHtml(`https://www.exploit-db.com/search?q=${encodeURIComponent(t)}`, "Exploit-DB (produkt + wersja)")} · ${linkHtml(`https://packetstormsecurity.com/search/?q=${encodeURIComponent(t)}`, "Packet Storm")} · ${linkHtml(`https://www.shodan.io/search?query=${encodeURIComponent(t)}`, "Shodan (ta wersja w sieci)")} · ${linkHtml(`https://github.com/search?q=${encodeURIComponent(t + " exploit PoC")}&type=repositories`, "GitHub PoC")}`).join("\n")}\n\nJak szukać exploitów offline: searchsploit strona lub wersja (np. searchsploit apache 2.4.49) — Kali ma bazę Exploit-DB lokalnie.`);
   }
   if (vulns.length) vulns.push(`\n📖 Jak czytać CVE: CVSS = ciężkość błędu (nie = podatność celu); EPSS = prawdopodobieństwo eksploatacji w ciągu 30 dni (+ percentyl względem wszystkich CVE); KEV = potwierdzenie aktywnej eksploatacji w sieci — zawsze najwyższy priorytet; CWE = klasa błędu (MITRE) do grupowania poprawek; "PoC: TAK" oznacza exploit/PoC wskazany w referencjach CVE — nadal dopasuj go do wersji produktu na celu.`);
   if (vulns.length) add("Podatności i exploity", vulns.join("\n"), true);
@@ -6474,7 +6513,7 @@ function buildAttackSurface(f: Facts): Card | null {
   if (f.bgpOriginTimeline?.length) osint.push(`BGP okresy ogłaszania (chronologia):\n${f.bgpOriginTimeline.slice(0, 15).map(e => `${e.prefix} → ${e.origin} · ${e.start?.slice(0, 10) || "?"} → ${e.end?.slice(0, 10) || "obecnie"}`).join("\n")}`);
   if (f.bgpLgPeers?.length) osint.push(`BGP peerzy LG: ${f.bgpLgPeers.slice(0, 15).join(", ")}`);
   if (f.announcedPrefixCount) osint.push(`Prefiksy ASN: ${f.announcedPrefixCount}`);
-  if (f.waybackUrls?.length) osint.push(`Wayback: ${f.waybackUrls.length} historycznych URL`);
+  if (f.waybackUrls?.length) { const wbYears = f.waybackUrls.map(u => { const m = u.match(/\/web\/(\d{4})/); return m ? Number(m[1]) : 0; }).filter(Boolean); osint.push(`Wayback: ${f.waybackUrls.length} historycznych URL${wbYears.length ? ` (lata ${Math.min(...wbYears)}–${Math.max(...wbYears)})` : ""}`); }
   if (osint.length) add("OSINT i reputacja", osint.join("\n"));
 
   const next: string[] = [];
@@ -6813,6 +6852,12 @@ async function scan(raw: string) {
   addTechnologiesCard(facts, cards);
   step(96, "Podsumowanie…");
   computeSurfaceScore(facts);
+  try {
+    const sigKey = (facts.hostname || facts.ip || ip).toLowerCase();
+    const prevSig = loadScanSignature(sigKey);
+    if (prevSig) facts.scanDelta = sigDelta(prevSig, scanSignature(facts));
+    saveScanSignature(sigKey, scanSignature(facts));
+  } catch {}
   const summary = buildSummary(facts);
   const attackSurface = buildAttackSurface(facts);
   const priorities = buildPriorities(facts);
