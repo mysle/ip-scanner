@@ -3535,7 +3535,13 @@ async function addVerifiedExploits(facts: Facts): Promise<void> {
         const cveHit = lt.includes(id.toLowerCase()) || lt.includes(idPartLow) || lt.includes(slugLow);
         const prodHit = (facts.technologies || []).some(t => t.name.toLowerCase().split(/[^a-z0-9]+/).filter(w => w.length > 3).some(w => lt.includes(w)));
         if (!cveHit && !prodHit) continue;
-        push({ source: "GitHub PoC", label: item.full_name || item.html_url, url: item.html_url, note: `★ ${item.stargazers_count ?? 0}${cveHit ? "" : " · bez CVE w nazwie/opisie — sprawdź ręcznie"}`, versionMatch: exploitVersionMatch(facts, text) });
+        let linkUrl = item.html_url; let linkNote = `★ ${item.stargazers_count ?? 0}`;
+        if (pushedRepos === 0 && item.full_name) {
+          const contents = await getJson(`https://api.github.com/repos/${item.full_name}/contents/`, { headers: ghHeaders }).catch(() => null);
+          const pocFile = (Array.isArray(contents) ? contents : []).find((x: any) => x?.type === "file" && x?.html_url && new RegExp(`poc|exploit|payload|${idPartLow}|${slugLow}`, "i").test(x.name || ""));
+          if (pocFile?.html_url) { linkUrl = pocFile.html_url; linkNote = `★ ${item.stargazers_count ?? 0} · plik PoC: ${pocFile.name}`; }
+        }
+        push({ source: "GitHub PoC", label: item.full_name || item.html_url, url: linkUrl, note: `${linkNote}${cveHit ? "" : " · bez CVE w nazwie/opisie — sprawdź ręcznie"}`, versionMatch: exploitVersionMatch(facts, text) });
         pushedRepos++;
       }
     }
@@ -3657,6 +3663,7 @@ function burpTipFor(l: ExploitLink, cveContext = ""): string {
   if (/auth|bypass|login|credential|token/.test(t)) return "Burp: Intercept/Repeater — podmieniaj cookies/tokeny między kontami testowymi i testuj wymuszenie uwierzytelnienia";
   if (/rce|remote code|command|deserial|jndi|log4shell|code execution/.test(t)) return "Burp: Repeater — nagłówek/parametr/body dokładnie jak w PoC (1:1), obserwuj odpowiedź i czasy";
   if (/information disclosure|info disclosure|exposed|leak/.test(t)) return "Burp: pasywnie — obejrzyj odpowiedź z ujawnionymi danymi w HTTP history, bez aktywnych payloadów";
+  if (l.source.startsWith("OSV EXPLOIT")) return "Burp: otwórz referencję EXPLOIT z OSV i odwzoruj jej żądanie 1:1 w Repeaterze (payload dokładnie jak w źródle)";
   if (l.source.startsWith("Exploit-DB")) return "Burp: skopiuj body/parametry z wpisu Exploit-DB do Repeatera; Intruder tylko na parametrze wskazanym w PoC";
   if (l.source.startsWith("GitHub PoC")) return "Burp: pobierz payload z repozytorium i wklej go do Repeatera/Intrudera w miejsce wskazane w README PoC";
   return "Burp: odwzoruj żądanie z PoC 1:1 w Repeaterze, potem ewentualnie Intruder na parametrze z PoC";
@@ -6676,7 +6683,7 @@ function buildAttackSurface(f: Facts): Card | null {
     {
       const verifiedLines = top.slice(0, 6).map(c => {
         const links = f.exploitPoCs?.[c.id.toUpperCase()] || [];
-        if (!links.length) return `${esc(c.id)}: brak zweryfikowanego bezpośredniego PoC w tym biegu (opis podatności powyżej; ręcznie: searchsploit / msfconsole search cve:).`;
+        if (!links.length) return `${esc(c.id)}: brak zweryfikowanego bezpośredniego PoC w tym biegu (opis podatności powyżej; ręcznie: searchsploit ${esc(c.id)} · msfconsole: search cve:${esc(c.id.toLowerCase())} · use <moduł> ; set RHOSTS ${esc(f.hostname || f.ip || "<cel>")} ; check).`;
         return `${esc(c.id)} (✅ ${links.length} bezpośrednich, istniejących stron):\n${links.slice(0, 6).map(l => `  • [${esc(l.source)}] ${linkHtml(l.url, l.label)}${l.note ? ` — ${esc(l.note)}` : ""}${l.versionMatch ? " · 🎯 prawdopodobnie dla tej wersji" : ""}${msfUseHint(l.url, f.hostname || f.ip)} · ${esc(burpTipFor(l, `${c.title || ""} ${(c.description || "").slice(0, 300)}`))}`).join("\n")}`;
       }).join("\n");
       const srcCounts = new Map<string, number>();
