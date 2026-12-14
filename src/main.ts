@@ -3511,7 +3511,7 @@ async function addVerifiedExploits(facts: Facts): Promise<void> {
     const byUrl = new Map<string, ExploitLink>();
     const push = (l: ExploitLink) => { if (!l.url || !/^https?:\/\//i.test(l.url)) return; const key = l.url.replace(/^https?:\/\//i, "").replace(/^www\./i, "").replace(/\/$/, "").toLowerCase(); if (!byUrl.has(key)) byUrl.set(key, l); };
     // referencje z rekordu CVE wskazujace PoC/exploity
-    for (const r of cve.refs || []) if (/github|exploit-db|packetstorm|vulncheck|rapid7|zeroday|exploit|poc/i.test(r)) { let host = r; try { host = new URL(r).hostname; } catch {} push({ source: "referencje CVE", label: host, url: r }); }
+    for (const r of cve.refs || []) if (isDirectExploitRef(r)) { let host = r; try { host = new URL(r).hostname; } catch {} push({ source: "referencje CVE", label: host, url: r }); }
     const [advResp, repoResp, osvResp, edbText, r7vulnText, msfPaths] = await Promise.all([
       getJson(`https://api.github.com/advisories?cve_id=${encodeURIComponent(id)}`, { headers: ghHeaders }).catch(() => null),
       idx < 3 ? getJson(`https://api.github.com/search/repositories?q=${encodeURIComponent(id + " exploit")}&per_page=10&sort=stars&order=desc`, { headers: ghHeaders }).catch(() => null) : Promise.resolve(null),
@@ -3522,7 +3522,7 @@ async function addVerifiedExploits(facts: Facts): Promise<void> {
     ]);
     const adv = Array.isArray(advResp) ? advResp[0] : null;
     if (adv?.html_url) push({ source: "GitHub Advisory", label: adv.ghsa_id || "GHSA advisory", url: adv.html_url, note: adv.severity ? `severity: ${adv.severity}` : undefined });
-    for (const r of adv?.references || []) if (/github\.com\/(?!advisories)|exploit-db|packetstorm|rapid7/i.test(r)) { let host = r; try { host = new URL(r).hostname.replace(/^www\./, ""); } catch {} push({ source: "GHSA refs", label: host, url: r, versionMatch: exploitVersionMatch(facts, r) }); }
+    for (const r of adv?.references || []) if (isDirectExploitRef(r)) { let host = r; try { host = new URL(r).hostname.replace(/^www\./, ""); } catch {} push({ source: "GHSA refs", label: host, url: r, versionMatch: exploitVersionMatch(facts, r) }); }
     {
       let pushedRepos = 0;
       const idPartLow = id.slice(4).toLowerCase(); const slugLow = id.toLowerCase().replace(/-/g, "_");
@@ -3546,7 +3546,7 @@ async function addVerifiedExploits(facts: Facts): Promise<void> {
     for (const ref of osvResp?.references || []) {
       const url = ref?.url; if (!url) continue;
       const type = String(ref.type || "").toUpperCase();
-      if (type === "ADVISORY" && !/exploit|github\.com\/(?!advisories)/i.test(url)) continue;
+      if (type !== "EXPLOIT" && !isDirectExploitRef(url)) continue;
       let host = url; try { host = new URL(url).hostname.replace(/^www\./, ""); } catch {}
       push({ source: type === "EXPLOIT" ? "OSV EXPLOIT" : "OSV refs", label: host, url, versionMatch: exploitVersionMatch(facts, url) });
     }
@@ -3660,6 +3660,10 @@ function msfUseHint(url: string, target?: string): string {
   const mod = gh ? gh[1].replace(/^exploits\//, "exploit/") : r7 ? r7[1].replace(/\/$/, "") : "";
   const action = mod.startsWith("exploit/") ? " ; check" : mod.startsWith("auxiliary/") ? " ; run" : "";
   return mod ? ` · msfconsole: use ${esc(mod)}${target ? ` ; set RHOSTS ${esc(target)}` : ""}${action}` : "";
+}
+/** Czy URL to bezpośredni cel exploita/PoC (strona exploitu EDB, plik Packet Storm, moduł Rapid7/MSF, repo/plik GitHub) — nie advisory/blog/wyszukiwarka. */
+function isDirectExploitRef(r: string): boolean {
+  return /exploit-db\.com\/exploits\/\d+/.test(r) || /packetstorm(?:security\.com|\.news)\/files\/\d+\//.test(r) || /rapid7\.com\/db\/modules\/(?:exploit|auxiliary)\//.test(r) || (/github\.com\/[^/\s]+\/[^/\s]+/.test(r) && !/advisories|topics|search|issues|pulls|commit/.test(r));
 }
 /** Komentarz Burp Suite dopasowany do typu zweryfikowanego exploita: co dokładnie zrobić w Burpie z tym PoC/modułem. */
 function burpTipFor(l: ExploitLink, cveContext = ""): string {
@@ -6686,7 +6690,6 @@ function buildAttackSurface(f: Facts): Card | null {
     vulns.push(`CVE (top ${Math.min(top.length, 20)}):\n${top.slice(0, 20).map(c => { const hasPoc = (c.refs || []).some(r => /github|exploit-db|packetstorm|vulncheck|rapid7|exploit|poc/i.test(r)) || (f.exploitPoCs?.[c.id.toUpperCase()]?.length || 0) > 0; return `${esc(c.id)}${c.kev ? ` 🔥KEV${c.kevDue ? `(due ${esc(c.kevDue.slice(0, 10))})` : ""}` : ""}${c.cvss ? ` · CVSS ${c.cvss}` : ""}${c.severity ? ` (${c.severity})` : ""}${c.epss !== undefined ? ` · EPSS ${(c.epss * 100).toFixed(1)}%${c.percentile !== undefined ? ` (p${(c.percentile * 100).toFixed(0)})` : ""}` : ""}${c.cwe ? ` · ${cweLinkHtml(c.cwe)}` : ""}${c.published ? ` · ${esc(c.published.slice(0, 10))} (wiek ${cveAge(c.published)})` : ""} · PoC: ${hasPoc ? "TAK (w referencjach CVE)" : "brak w refs — szukaj w bazach poniżej"}${c.title ? ` · ${esc(c.title.slice(0, 120))}` : ""}`; }).join("\n")}`);
     const descLines = top.slice(0, 5).filter(c => c.description).map(c => `${esc(c.id)}: ${esc((c.description || "").slice(0, 220))}`);
     if (descLines.length) vulns.push(`\n📝 Opisy CVE (skrót, NVD/CIRCL):\n${descLines.join("\n")}`);
-    const isDirectExploitRef = (r: string) => /exploit-db\.com\/exploits\/\d+/.test(r) || /packetstorm(?:security\.com|\.news)\/files\/\d+\//.test(r) || /rapid7\.com\/db\/modules\/(?:exploit|auxiliary)\//.test(r) || (/github\.com\/[^/\s]+\/[^/\s]+/.test(r) && !/advisories|topics|search|issues|pulls|commit/.test(r));
     const pocRefs = top.flatMap(c => (c.refs || []).filter(isDirectExploitRef).map(r => ({ cve: c.id, url: r }))).filter((r, idx, arr) => arr.findIndex(x => x.url.replace(/^https?:\/\//i, "").replace(/^www\./i, "").replace(/\/$/, "").toLowerCase() === r.url.replace(/^https?:\/\//i, "").replace(/^www\./i, "").replace(/\/$/, "").toLowerCase()) === idx).slice(0, 6);
     if (pocRefs.length) vulns.push(`\n🧩 Bezpośrednie PoC w referencjach CVE (tylko linki do gotowych exploitów):\n${pocRefs.map(r => { let label = r.url; try { const u = new URL(r.url); if (u.hostname.includes("github.com")) label = u.pathname.split("/").slice(1, 3).join("/"); else if (u.hostname.includes("exploit-db")) label = `Exploit-DB #${u.pathname.split("/").pop()}`; else if (u.hostname.includes("rapid7")) label = u.pathname.replace("/db/modules/", ""); else if (u.hostname.includes("packetstorm")) label = `Packet Storm ${u.pathname.split("/")[2] || ""}`.trim(); else label = u.hostname; } catch {} return `${esc(r.cve)} → ${linkHtml(r.url, label)}`; }).join("\n")}`);
     const classify = (c: CveMeta) => { const sv = (c.severity || "").toUpperCase(); if (sv.includes("CRIT") || (c.cvss || 0) >= 9) return "critical"; if (sv.includes("HIGH") || (c.cvss || 0) >= 7) return "high"; if (sv.includes("MED") || (c.cvss || 0) >= 4) return "medium"; if (sv.includes("LOW")) return "low"; return "info"; };
@@ -6900,7 +6903,7 @@ function buildCveLinks(f: Facts): Card | null {
   }
   if (f.cveDetails?.some(c => c.refs?.length)) {
     const interesting = f.cveDetails
-      .flatMap(c => (c.refs || []).filter(r => /github|exploit-db|packetstorm|vulncheck|rapid7|tenable|zerodayinitiative|securityfocus|advisories|poc|exploit/i.test(r)).map(r => ({ cve: c.id, url: r })))
+      .flatMap(c => (c.refs || []).filter(r => isDirectExploitRef(r)).map(r => ({ cve: c.id, url: r })))
       .slice(0, 10);
     for (const ref of interesting) {
       let host = ref.url;
