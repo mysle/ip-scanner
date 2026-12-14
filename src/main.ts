@@ -3614,21 +3614,35 @@ async function addVerifiedExploits(facts: Facts): Promise<void> {
       const idNum = id.split("-").pop() || "";
       const productTokens = uniq([...(facts.cpes || []).flatMap(cpe => { const parsed = parseCpe(cpe); return parsed ? [parsed.product, parsed.vendor] : []; }), ...(facts.technologies || []).map(t => t.name)].map(x => x.toLowerCase().replace(/[^a-z0-9_]+/g, "")).filter(w => w.length >= 4));
       const scorePath = (path: string) => { const lp = path.toLowerCase(); let sc = (lp.includes(cveSlug) ? 100 : 0) + (path.startsWith("modules/exploits/") ? 5 : 0); for (const t of tokens) if (lp.includes(t)) sc += 10; for (const t of productTokens) if (lp.includes(t)) sc += 15; if (idNum.length >= 4 && lp.includes(idNum)) sc += 3; return sc; };
+      const checkedPaths = new Set<string>();
+      const pushMsfModule = (path: string, viaTitle = false) => {
+        push({ source: "Metasploit (GitHub)", label: path.split("/").pop()?.replace(/\.rb$/, "") || path, url: `https://github.com/rapid7/metasploit-framework/blob/master/${path}`, note: path.startsWith("modules/auxiliary/") ? "moduł pomocniczy MSF — CVE potwierdzone w pliku modułu" : viaTitle ? "moduł MSF dopasowany po znalezionym PoC — CVE potwierdzone w pliku modułu" : "moduł MSF — CVE potwierdzone w pliku modułu", versionMatch: exploitVersionMatch(facts, path) });
+        const r7Path = path.replace(/^modules\/exploits\//, "exploit/").replace(/^modules\/auxiliary\//, "auxiliary/");
+        if (r7Path !== path) push({ source: "Metasploit (Rapid7 DB)", label: r7Path, url: `https://www.rapid7.com/db/modules/${r7Path.replace(/\.rb$/, "")}/`, note: "ten sam moduł MSF w Rapid7 DB", versionMatch: exploitVersionMatch(facts, path) });
+      };
+      const verifyMsfCandidates = async (cands: string[], viaTitle = false) => {
+        await mapLimit(cands, 4, async path => {
+          checkedPaths.add(path);
+          const rawContent = await getText(`https://raw.githubusercontent.com/rapid7/metasploit-framework/master/${path}`).catch(() => null);
+          if (rawContent && (rawContent.includes(id) || rawContent.includes(idPart))) pushMsfModule(path, viaTitle);
+          return null;
+        });
+      };
       const candidates = msfPaths.filter(path => scorePath(path) > 0).sort((a, b) => scorePath(b) - scorePath(a)).slice(0, 8);
-      await mapLimit(candidates, 4, async path => {
-        const rawContent = await getText(`https://raw.githubusercontent.com/rapid7/metasploit-framework/master/${path}`).catch(() => null);
-        if (rawContent && (rawContent.includes(id) || rawContent.includes(idPart))) {
-          push({ source: "Metasploit (GitHub)", label: path.split("/").pop()?.replace(/\.rb$/, "") || path, url: `https://github.com/rapid7/metasploit-framework/blob/master/${path}`, note: path.startsWith("modules/auxiliary/") ? "moduł pomocniczy MSF — CVE potwierdzone w pliku modułu" : "moduł MSF — CVE potwierdzone w pliku modułu", versionMatch: exploitVersionMatch(facts, path) });
-        }
-        return null;
-      });
+      await verifyMsfCandidates(candidates);
+      if (![...byUrl.values()].some(l => l.source.startsWith("Metasploit"))) {
+        const extraTokens = uniq([...byUrl.values()].flatMap(l => l.label.toLowerCase().split(/[^a-z0-9_]+/)).filter(w => w.length >= 4 && !stopWords.has(w)));
+        const score2 = (path: string) => { const lp = path.toLowerCase(); let sc = path.startsWith("modules/exploits/") ? 5 : 0; for (const t of extraTokens) if (lp.includes(t)) sc += 10; for (const t of productTokens) if (lp.includes(t)) sc += 15; return sc; };
+        const cands2 = msfPaths.filter(path => !checkedPaths.has(path) && score2(path) >= 15).sort((a, b) => score2(b) - score2(a)).slice(0, 6);
+        if (cands2.length) await verifyMsfCandidates(cands2, true);
+      }
     }
     const rank = (src: string) => src.startsWith("Exploit-DB") ? 0 : src.startsWith("Metasploit") ? 1 : src.startsWith("OSV EXPLOIT") ? 2 : src.startsWith("GitHub PoC") ? 3 : src.startsWith("GitHub Advisory") ? 4 : 5;
     const sortedLinks = [...byUrl.values()].sort((a, b) => rank(a.source) - rank(b.source) || Number(b.versionMatch || false) - Number(a.versionMatch || false));
     const seenMod = new Set<string>(); const deduped: ExploitLink[] = [];
     for (const l of sortedLinks) {
       if (l.source.startsWith("Metasploit")) {
-        const modKey = (l.label.toLowerCase().split("/").pop() || l.url).replace(/\/$/, "");
+        const modKey = `${l.source}|${(l.label.toLowerCase().split("/").pop() || l.url).replace(/\/$/, "")}`;
         if (seenMod.has(modKey)) continue;
         seenMod.add(modKey);
       }
@@ -6672,8 +6686,9 @@ function buildAttackSurface(f: Facts): Card | null {
     vulns.push(`CVE (top ${Math.min(top.length, 20)}):\n${top.slice(0, 20).map(c => { const hasPoc = (c.refs || []).some(r => /github|exploit-db|packetstorm|vulncheck|rapid7|exploit|poc/i.test(r)) || (f.exploitPoCs?.[c.id.toUpperCase()]?.length || 0) > 0; return `${esc(c.id)}${c.kev ? ` 🔥KEV${c.kevDue ? `(due ${esc(c.kevDue.slice(0, 10))})` : ""}` : ""}${c.cvss ? ` · CVSS ${c.cvss}` : ""}${c.severity ? ` (${c.severity})` : ""}${c.epss !== undefined ? ` · EPSS ${(c.epss * 100).toFixed(1)}%${c.percentile !== undefined ? ` (p${(c.percentile * 100).toFixed(0)})` : ""}` : ""}${c.cwe ? ` · ${cweLinkHtml(c.cwe)}` : ""}${c.published ? ` · ${esc(c.published.slice(0, 10))} (wiek ${cveAge(c.published)})` : ""} · PoC: ${hasPoc ? "TAK (w referencjach CVE)" : "brak w refs — szukaj w bazach poniżej"}${c.title ? ` · ${esc(c.title.slice(0, 120))}` : ""}`; }).join("\n")}`);
     const descLines = top.slice(0, 5).filter(c => c.description).map(c => `${esc(c.id)}: ${esc((c.description || "").slice(0, 220))}`);
     if (descLines.length) vulns.push(`\n📝 Opisy CVE (skrót, NVD/CIRCL):\n${descLines.join("\n")}`);
-    const pocRefs = top.flatMap(c => (c.refs || []).filter(r => /github|exploit-db|packetstorm|vulncheck|rapid7|tenable|zerodayinitiative|securityfocus|advisories|poc|exploit/i.test(r)).map(r => ({ cve: c.id, url: r }))).slice(0, 8);
-    if (pocRefs.length) vulns.push(`\n🧩 PoC wskazane w referencjach CVE:\n${pocRefs.map(r => { let host = r.url; try { host = new URL(r.url).hostname; } catch {} return `${esc(r.cve)} → ${linkHtml(r.url, host)}`; }).join("\n")}`);
+    const isDirectExploitRef = (r: string) => /exploit-db\.com\/exploits\/\d+/.test(r) || /packetstorm(?:security\.com|\.news)\/files\/\d+\//.test(r) || /rapid7\.com\/db\/modules\/(?:exploit|auxiliary)\//.test(r) || (/github\.com\/[^/\s]+\/[^/\s]+/.test(r) && !/advisories|topics|search|issues|pulls|commit/.test(r));
+    const pocRefs = top.flatMap(c => (c.refs || []).filter(isDirectExploitRef).map(r => ({ cve: c.id, url: r }))).filter((r, idx, arr) => arr.findIndex(x => x.url.replace(/^https?:\/\//i, "").replace(/^www\./i, "").replace(/\/$/, "").toLowerCase() === r.url.replace(/^https?:\/\//i, "").replace(/^www\./i, "").replace(/\/$/, "").toLowerCase()) === idx).slice(0, 6);
+    if (pocRefs.length) vulns.push(`\n🧩 Bezpośrednie PoC w referencjach CVE (tylko linki do gotowych exploitów):\n${pocRefs.map(r => { let label = r.url; try { const u = new URL(r.url); if (u.hostname.includes("github.com")) label = u.pathname.split("/").slice(1, 3).join("/"); else if (u.hostname.includes("exploit-db")) label = `Exploit-DB #${u.pathname.split("/").pop()}`; else if (u.hostname.includes("rapid7")) label = u.pathname.replace("/db/modules/", ""); else if (u.hostname.includes("packetstorm")) label = `Packet Storm ${u.pathname.split("/")[2] || ""}`.trim(); else label = u.hostname; } catch {} return `${esc(r.cve)} → ${linkHtml(r.url, label)}`; }).join("\n")}`);
     const classify = (c: CveMeta) => { const sv = (c.severity || "").toUpperCase(); if (sv.includes("CRIT") || (c.cvss || 0) >= 9) return "critical"; if (sv.includes("HIGH") || (c.cvss || 0) >= 7) return "high"; if (sv.includes("MED") || (c.cvss || 0) >= 4) return "medium"; if (sv.includes("LOW")) return "low"; return "info"; };
     const dist = ["critical", "high", "medium", "low", "info"].map(lvl => ({ lvl, n: top.filter(c => classify(c) === lvl).length })).filter(d => d.n);
     if (dist.length) vulns.push(`\n📊 Rozkład severity (top ${Math.min(top.length, 20)} CVE): ${dist.map(d => `${d.lvl}: ${d.n}`).join(" · ")}`);
