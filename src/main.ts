@@ -3620,7 +3620,7 @@ async function addVerifiedExploits(facts: Facts): Promise<void> {
       });
     }
     const rank = (src: string) => src.startsWith("Exploit-DB") ? 0 : src.startsWith("Metasploit") ? 1 : src.startsWith("OSV EXPLOIT") ? 2 : src.startsWith("GitHub PoC") ? 3 : src.startsWith("GitHub Advisory") ? 4 : 5;
-    const sortedLinks = [...byUrl.values()].sort((a, b) => rank(a.source) - rank(b.source));
+    const sortedLinks = [...byUrl.values()].sort((a, b) => rank(a.source) - rank(b.source) || Number(b.versionMatch || false) - Number(a.versionMatch || false));
     const seenMod = new Set<string>(); const deduped: ExploitLink[] = [];
     for (const l of sortedLinks) {
       if (l.source.startsWith("Metasploit")) {
@@ -3644,15 +3644,19 @@ function msfUseHint(url: string, target?: string): string {
   return mod ? ` · msfconsole: use ${esc(mod)}${target ? ` ; set RHOSTS ${esc(target)}` : ""}${action}` : "";
 }
 /** Komentarz Burp Suite dopasowany do typu zweryfikowanego exploita: co dokładnie zrobić w Burpie z tym PoC/modułem. */
-function burpTipFor(l: ExploitLink): string {
-  const t = `${l.label} ${l.note || ""}`.toLowerCase();
+function burpTipFor(l: ExploitLink, cveContext = ""): string {
+  const t = `${l.label} ${l.note || ""} ${cveContext}`.toLowerCase();
   if (l.source.startsWith("Metasploit")) return "Burp: ruch z msfconsole przepuść przez proxy Burpa (opcje proxy w module), aby podejrzeć dokładne żądania modułu w HTTP history";
   if (/sql/.test(t)) return "Burp: Intruder (Sniper) — payload SQLi z PoC w podatny parametr, porównaj czasy/treści odpowiedzi";
   if (/xss|cross-site|reflected/.test(t)) return "Burp: Repeater — sprawdź odbicie payloadu w odpowiedzi; Intruder do fuzzingu kontekstu ujawnionego w PoC";
   if (/ssrf|server-side request|request forgery/.test(t)) return "Burp: Repeater + Collaborator — jako wartość wywołującą URL podstaw adres z Collaboratora";
   if (/upload|file inclusion|lfi|rfi|path traversal|directory traversal/.test(t)) return "Burp: Repeater/Intruder — ścieżka lub multipart z PoC jako parametr/plik, obserwuj odpowiedź serwera";
+  if (/xxe|xml external/.test(t)) return "Burp: Repeater — payload XML z PoC 1:1; przy blind XXE podstaw adres DTD z Collaboratora";
+  if (/ssti|template injection|twig|jinja|freemarker|velocity/.test(t)) return "Burp: Repeater/Intruder — marker SSTI z PoC w parametr, szukaj obliczonej wartości w odpowiedzi";
+  if (/default credential|hardcoded|weak password|default password/.test(t)) return "Burp: Repeater — ręczne sprawdzenie domyślnych danych tylko na kontach testowych, bez brute-force, w uzgodnionym zakresie";
   if (/auth|bypass|login|credential|token/.test(t)) return "Burp: Intercept/Repeater — podmieniaj cookies/tokeny między kontami testowymi i testuj wymuszenie uwierzytelnienia";
   if (/rce|remote code|command|deserial|jndi|log4shell|code execution/.test(t)) return "Burp: Repeater — nagłówek/parametr/body dokładnie jak w PoC (1:1), obserwuj odpowiedź i czasy";
+  if (/information disclosure|info disclosure|exposed|leak/.test(t)) return "Burp: pasywnie — obejrzyj odpowiedź z ujawnionymi danymi w HTTP history, bez aktywnych payloadów";
   if (l.source.startsWith("Exploit-DB")) return "Burp: skopiuj body/parametry z wpisu Exploit-DB do Repeatera; Intruder tylko na parametrze wskazanym w PoC";
   if (l.source.startsWith("GitHub PoC")) return "Burp: pobierz payload z repozytorium i wklej go do Repeatera/Intrudera w miejsce wskazane w README PoC";
   return "Burp: odwzoruj żądanie z PoC 1:1 w Repeaterze, potem ewentualnie Intruder na parametrze z PoC";
@@ -3661,7 +3665,7 @@ function burpTipFor(l: ExploitLink): string {
 function verifiedLinksHtml(f: Facts, ids: string[], perCve = 3): string {
   const parts: string[] = [];
   for (const id of uniq(ids.filter(x => /^CVE-\d{4}-\d+$/i.test(x)).map(x => x.toUpperCase())).slice(0, 4)) {
-    for (const l of (f.exploitPoCs?.[id] || []).slice(0, perCve)) parts.push(`${esc(id)} [${esc(l.source)}] ${linkHtml(l.url, l.label)}${l.note ? ` (${esc(l.note)})` : ""}${l.versionMatch ? " 🎯 wersja zgodna?" : ""}${msfUseHint(l.url, f.hostname || f.ip)} · ${esc(burpTipFor(l))}`);
+    for (const l of (f.exploitPoCs?.[id] || []).slice(0, perCve)) { const meta = (f.cveDetails || []).find(c => c.id.toUpperCase() === id); parts.push(`${esc(id)} [${esc(l.source)}] ${linkHtml(l.url, l.label)}${l.note ? ` (${esc(l.note)})` : ""}${l.versionMatch ? " 🎯 wersja zgodna?" : ""}${msfUseHint(l.url, f.hostname || f.ip)} · ${esc(burpTipFor(l, `${meta?.title || ""} ${(meta?.description || "").slice(0, 300)}`))}`); }
   }
   return parts.length ? `<br>✅ <b>Zweryfikowane bezpośrednie linki do exploitów (działające strony PoC/modułów MSF):</b><br>${parts.join("<br>")}` : "";
 }
@@ -6673,7 +6677,7 @@ function buildAttackSurface(f: Facts): Card | null {
       const verifiedLines = top.slice(0, 6).map(c => {
         const links = f.exploitPoCs?.[c.id.toUpperCase()] || [];
         if (!links.length) return `${esc(c.id)}: brak zweryfikowanego bezpośredniego PoC w tym biegu (opis podatności powyżej; ręcznie: searchsploit / msfconsole search cve:).`;
-        return `${esc(c.id)} (✅ ${links.length} bezpośrednich, istniejących stron):\n${links.slice(0, 6).map(l => `  • [${esc(l.source)}] ${linkHtml(l.url, l.label)}${l.note ? ` — ${esc(l.note)}` : ""}${l.versionMatch ? " · 🎯 prawdopodobnie dla tej wersji" : ""}${msfUseHint(l.url, f.hostname || f.ip)} · ${esc(burpTipFor(l))}`).join("\n")}`;
+        return `${esc(c.id)} (✅ ${links.length} bezpośrednich, istniejących stron):\n${links.slice(0, 6).map(l => `  • [${esc(l.source)}] ${linkHtml(l.url, l.label)}${l.note ? ` — ${esc(l.note)}` : ""}${l.versionMatch ? " · 🎯 prawdopodobnie dla tej wersji" : ""}${msfUseHint(l.url, f.hostname || f.ip)} · ${esc(burpTipFor(l, `${c.title || ""} ${(c.description || "").slice(0, 300)}`))}`).join("\n")}`;
       }).join("\n");
       const srcCounts = new Map<string, number>();
       for (const links of Object.values(f.exploitPoCs || {})) for (const l of links) srcCounts.set(l.source, (srcCounts.get(l.source) || 0) + 1);
@@ -6884,7 +6888,7 @@ function buildCveLinks(f: Facts): Card | null {
       add(`${ref.cve} (${host})`, ref.url);
     }
   }
-  return { title: "🔗 CVE — źródła i PoC", rows: [{ k: "Otwórz", v: links.join(" · "), html: true }, { k: "Offline (Kali / msfconsole)", v: "searchsploit <CVE> — lokalna baza Exploit-DB. W msfconsole: search cve:<rrrr-nnnn> (np. search cve:2021-44228), potem use <moduł> i set RHOSTS <cel>. Po pobraniu exploitu sprawdź wersję docelową w nagłówku pliku i przetestuj najpierw w labie/stagingu." }] };
+  return { title: "🔗 CVE — źródła i PoC", rows: [{ k: "Otwórz", v: links.join(" · "), html: true }, { k: "Offline (Kali / msfconsole)", v: "searchsploit <CVE> — lokalna baza Exploit-DB. W msfconsole: search cve:<rrrr-nnnn> (np. search cve:2021-44228), potem use <moduł> i set RHOSTS <cel>. Po pobraniu exploitu sprawdź wersję docelową w nagłówku pliku i przetestuj najpierw w labie/stagingu. W Burp Suite: payload z PoC do Repeatera (1:1), Intruder tylko na parametrze wskazanym w PoC." }] };
 }
 function buildLinks(f: Facts): Card {
   const links: string[] = [];
