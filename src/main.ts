@@ -3544,7 +3544,7 @@ async function addVerifiedExploits(facts: Facts): Promise<void> {
       const type = String(ref.type || "").toUpperCase();
       if (type === "ADVISORY" && !/exploit|github\.com\/(?!advisories)/i.test(url)) continue;
       let host = url; try { host = new URL(url).hostname.replace(/^www\./, ""); } catch {}
-      push({ source: "OSV refs", label: host, url, versionMatch: exploitVersionMatch(facts, url) });
+      push({ source: type === "EXPLOIT" ? "OSV EXPLOIT" : "OSV refs", label: host, url, versionMatch: exploitVersionMatch(facts, url) });
     }
     for (const alias of osvResp?.aliases || []) if (/^GHSA-[A-Z0-9]+$/i.test(String(alias))) push({ source: "OSV/GHSA", label: String(alias), url: `https://github.com/advisories/${alias}` });
     if (edbText) {
@@ -3607,7 +3607,9 @@ async function addVerifiedExploits(facts: Facts): Promise<void> {
       const tokens = uniq(`${cve.title || ""} ${(cve.description || "").slice(0, 800)} ${adv?.summary || ""} ${(adv?.description || "").slice(0, 800)} ${(facts.technologies || []).map(t => t.name).join(" ")} ${[...byUrl.values()].map(l => l.label).join(" ")}`.toLowerCase().split(/[^a-z0-9_]+/).filter(w => w.length >= 5 && !stopWords.has(w)).flatMap(w => [w, w.replace(/\d+$/, "")]).filter(w => w.length >= 5));
       const cveSlug = id.toLowerCase().replace(/-/g, "_");
       const idPart = id.slice(4);
-      const scorePath = (path: string) => { const lp = path.toLowerCase(); let sc = (lp.includes(cveSlug) ? 100 : 0) + (path.startsWith("modules/exploits/") ? 5 : 0); for (const t of tokens) if (lp.includes(t)) sc += 10; return sc; };
+      const idNum = id.split("-").pop() || "";
+      const productTokens = uniq([...(facts.cpes || []).flatMap(cpe => { const parsed = parseCpe(cpe); return parsed ? [parsed.product, parsed.vendor] : []; }), ...(facts.technologies || []).map(t => t.name)].map(x => x.toLowerCase().replace(/[^a-z0-9_]+/g, "")).filter(w => w.length >= 4));
+      const scorePath = (path: string) => { const lp = path.toLowerCase(); let sc = (lp.includes(cveSlug) ? 100 : 0) + (path.startsWith("modules/exploits/") ? 5 : 0); for (const t of tokens) if (lp.includes(t)) sc += 10; for (const t of productTokens) if (lp.includes(t)) sc += 15; if (idNum.length >= 4 && lp.includes(idNum)) sc += 3; return sc; };
       const candidates = msfPaths.filter(path => scorePath(path) > 0).sort((a, b) => scorePath(b) - scorePath(a)).slice(0, 8);
       await mapLimit(candidates, 4, async path => {
         const rawContent = await getText(`https://raw.githubusercontent.com/rapid7/metasploit-framework/master/${path}`).catch(() => null);
@@ -3617,7 +3619,7 @@ async function addVerifiedExploits(facts: Facts): Promise<void> {
         return null;
       });
     }
-    const rank = (src: string) => src.startsWith("Exploit-DB") ? 0 : src.startsWith("Metasploit") ? 1 : src.startsWith("GitHub PoC") ? 2 : src.startsWith("GitHub Advisory") ? 3 : 4;
+    const rank = (src: string) => src.startsWith("Exploit-DB") ? 0 : src.startsWith("Metasploit") ? 1 : src.startsWith("OSV EXPLOIT") ? 2 : src.startsWith("GitHub PoC") ? 3 : src.startsWith("GitHub Advisory") ? 4 : 5;
     const sortedLinks = [...byUrl.values()].sort((a, b) => rank(a.source) - rank(b.source));
     const seenMod = new Set<string>(); const deduped: ExploitLink[] = [];
     for (const l of sortedLinks) {
