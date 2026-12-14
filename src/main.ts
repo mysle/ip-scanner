@@ -1519,8 +1519,7 @@ async function probeShodan(ip: string, facts: Facts, out: Card[]) {
   const cpeLinks = cpes.slice(0, 20).map(cpe => {
     const parsed = parseCpe(cpe);
     const label = parsed ? `${parsed.product}${parsed.version ? ` ${parsed.version}` : ""}` : cpe;
-    const query = parsed ? `${parsed.product}${parsed.version ? ` ${parsed.version}` : ""}` : cpe;
-    return `${esc(label)}: ${linkHtml(`https://nvd.nist.gov/vuln/search/results?query=${encodeURIComponent(query)}&search_type=all`, "NVD")} · ${linkHtml(`https://www.shodan.io/search?query=${encodeURIComponent(`product:"${parsed?.product || cpe}"`)}`, "Shodan produkt")}`;
+    return `${esc(label)} (${esc(cpe)})`;
   });
   const unknownPorts = ports.filter(p => !PORT_SERVICES[p]);
   const hostLinks = hosts.slice(0, 30).map(h => linkHtml(`https://www.shodan.io/search?query=${encodeURIComponent(`hostname:"${h}"`)}`, h));
