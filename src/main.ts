@@ -19,6 +19,9 @@ type PageInfo = {
   generator?: string; viewport?: string; theme?: string; ogTitle?: string; ogImage?: string; icon?: string;
   forms: number; passwordForms: number; scripts: number; iframes: number;
   comments: string[]; emails: string[]; endpoints: string[]; assets: string[]; internalLinks: string[]; externalLinks: string[];
+  headings?: string[]; jsonLdTypes?: string[]; inlineScripts?: number; eventHandlers?: number;
+  inputs?: number; hiddenInputs?: string[]; manifest?: string; sourceMaps?: string[];
+  externalScriptHosts?: string[]; metaAuthor?: string; metaRefresh?: string;
 };
 type TakeoverInfo = {
   host: string; cname?: string; cnameChain?: string[]; service?: string;
@@ -94,6 +97,12 @@ type Facts = {
   baseDomain?: string;
   shodanTags?: string[]; shodanRisks?: string[]; shodanTagDetails?: string[];
   otxHttp?: OtxHttpEntry[]; otxHttpCount?: number; otxFalsePositive?: string[]; otxPopularity?: string;
+  otxPassiveCount?: number; otxUrlCount?: number; otxMalwareCount?: number;
+  otxCountries?: string[]; otxIndustries?: string[]; otxAuthors?: string[];
+  bgpLgOrigins?: string[];
+  bgpOriginTimeline?: Array<{ prefix: string; origin: string; start?: string; end?: string }>;
+  dnsblListedDetails?: Array<{ target: string; kind: "IP" | "Domena"; name: string; zone: string; severity: string; codes: string[]; meanings: string[] }>;
+  dnsblAdvice?: string[];
   bgpPaths?: Array<{ path: string; rrcs: number }>;
   bgpUpstreams?: string[];
   bgpRecent?: { announce: number; withdraw: number; total: number; last?: string; topPaths?: string[]; peers?: number; prefixes?: number; communities?: string[] };
@@ -108,6 +117,7 @@ type Facts = {
   subdomainRisk?: { score: number; label: string };
   headerFindings?: string[]; infoDisclosure?: string[]; corsIssues?: string[]; uncommonHeaders?: string[]; corsEnabled?: boolean;
   sriIssues?: string[]; mixedContent?: string[]; formFindings?: string[]; cacheControl?: string;
+  htmlSecrets?: string[]; htmlMetaExtra?: string[];
   xRobotsTag?: string; reportingHeaders?: string[]; charset?: string; compression?: string; passwordFormCacheIssue?: string;
   portActions?: string[];
   surfaceScore?: number; surfaceGrade?: string;
@@ -1416,15 +1426,55 @@ async function probeShodan(ip: string, facts: Facts, out: Card[]) {
   if (tags.includes("database") || tags.includes("devops")) recommendations.push("Eksponowana baza/DevOps — sprawdź uwierzytelnianie i ogranicz dostęp do VPN/allowlisty.");
   if (tags.includes("honeypot")) recommendations.push("Możliwy honeypot — wyniki mogą być celowo fałszywe; nie wyciągaj wniosków bez weryfikacji.");
   if (!recommendations.length) recommendations.push("Brak krytycznych tagów. Potwierdź porty własnym skanem i sprawdź, czy każda usługa musi być publiczna.");
+  const riskCounts: Record<PortRisk, number> = { critical: 0, high: 0, medium: 0, low: 0, info: 0 };
+  const detailedPorts = ports.map(p => {
+    const meta = portInfo(p);
+    riskCounts[meta.risk]++;
+    return { p, meta };
+  }).sort((a, b) => PORT_RISK_ORDER.indexOf(a.meta.risk) - PORT_RISK_ORDER.indexOf(b.meta.risk) || a.p - b.p);
+  const riskSummary = `${ports.length} portów · ${PORT_RISK_LABEL.critical}: ${riskCounts.critical} · ${PORT_RISK_LABEL.high}: ${riskCounts.high} · ${PORT_RISK_LABEL.medium}: ${riskCounts.medium} · ${PORT_RISK_LABEL.low}: ${riskCounts.low} · ${PORT_RISK_LABEL.info}: ${riskCounts.info}`;
+  const detailedPortText = detailedPorts.map(e =>
+    `${e.p}/tcp · ${e.meta.service} · ${e.meta.category} · ${PORT_RISK_LABEL[e.meta.risk]}\n   ${e.meta.note}`
+  ).join("\n");
+  const categories = new Set(ports.map(p => portInfo(p).category));
+  const profile: string[] = [];
+  if ([...categories].some(c => ["Web / aplikacja", "Aplikacja / Java", "Aplikacja / IoT", "Proxy / VPN"].includes(c)) || tags.includes("http") || tags.includes("ssl")) profile.push("web / aplikacja");
+  if (categories.has("Bazy danych / cache")) profile.push("ekspozycja bazy danych / cache");
+  if (categories.has("Zdalny dostęp") || categories.has("Windows / Active Directory")) profile.push("zdalny dostęp / administracja");
+  if (categories.has("Poczta")) profile.push("serwer poczty");
+  if (categories.has("DevOps / orkiestracja")) profile.push("DevOps / kontenery / orkiestracja");
+  if (categories.has("Pliki / udostępnianie")) profile.push("udostępnianie plików");
+  if (categories.has("Monitoring")) profile.push("monitoring / metryki");
+  if (tags.includes("iot") || categories.has("Aplikacja / IoT")) profile.push("IoT / urządzenie embedded");
+  if (tags.includes("ics")) profile.push("system przemysłowy ICS/SCADA");
+  if (tags.includes("mail")) profile.push("usługa pocztowa (tag)");
+  if (tags.includes("dns")) profile.push("usługa DNS (tag)");
+  if (tags.includes("vpn")) profile.push("VPN (tag)");
+  const shodanHost = facts.hostname || (ip.includes(":") ? `[${ip}]` : ip);
+  const shodanWebUrls = detailedPorts.filter(e => isHttpPort(e.p)).map(e => {
+    const scheme = isTlsPort(e.p) ? "https" : "http";
+    const defaultPort = (scheme === "https" && e.p === 443) || (scheme === "http" && e.p === 80);
+    return `${scheme}://${shodanHost}${defaultPort ? "" : `:${e.p}`}`;
+  });
+  const adminExposure = detailedPorts.filter(e => ["Zdalny dostęp", "Windows / Active Directory", "DevOps / orkiestracja"].includes(e.meta.category));
+  const dataExposure = detailedPorts.filter(e => ["Bazy danych / cache", "Pliki / udostępnianie"].includes(e.meta.category));
+  const relatedHosts = facts.hostname && facts.baseDomain ? hosts.filter(h => h === facts.hostname || h.endsWith(`.${facts.baseDomain}`)) : [];
   const rows: Row[] = [
     { k: "Adres", v: ip },
     { k: "Porty", v: ports.length ? `${ports.length}: ${ports.map(portLabel).join(", ")}` : "Brak portów w odpowiedzi InternetDB." },
   ];
+  if (ports.length) rows.push({ k: "Ryzyko portów", v: riskSummary });
+  if (profile.length) rows.push({ k: "Profil hosta (na podstawie portów/tagów)", v: profile.join(" · ") });
+  if (detailedPortText) rows.push({ k: "Porty szczegółowo (usa/funkcja/ryzyko)", v: detailedPortText });
+  if (shodanWebUrls.length) rows.push({ k: "Adresy web", v: shodanWebUrls.map(u => linkHtml(u, u)).join(" · "), html: true });
+  if (adminExposure.length) rows.push({ k: "Ekspozycja administracyjna", v: adminExposure.map(e => `${e.p}/tcp ${e.meta.service} — ${e.meta.note}`).join("\n") });
+  if (dataExposure.length) rows.push({ k: "Ekspozycja danych / plików", v: dataExposure.map(e => `${e.p}/tcp ${e.meta.service} — ${e.meta.note}`).join("\n") });
   if (categoryText) rows.push({ k: "Porty wg kategorii", v: categoryText });
   if (riskyText) rows.push({ k: "Ekspozycja krytyczna / wysoka", v: riskyText });
-  rows.push({ k: "Hostnames", v: hosts.length ? `${hosts.length} nazw:\n${hosts.map(h => `• ${h}`).join("\n")}${hostLinks.length ? `\nShodan: ${hostLinks.join(" · ")}` : ""}` : "—", html: hosts.length > 0 });
+  rows.push({ k: "Hostnames", v: hosts.length ? `${hosts.length} nazw${relatedHosts.length ? ` (powiązane z domeną celu: ${relatedHosts.length})` : ""}:\n${hosts.map(h => `• ${h}${relatedHosts.includes(h) ? " · powiązana" : ""}`).join("\n")}${hostLinks.length ? `\nShodan: ${hostLinks.join(" · ")}` : ""}` : "—", html: hosts.length > 0 });
   rows.push({ k: "Tagi Shodan", v: tagText, html: tagLines.length > 0 });
   rows.push({ k: "Ryzyko z tagów", v: tagRiskText, html: true });
+  if (tags.length) rows.push({ k: "Tagi — wyszukiwanie Shodan", v: tags.map(t => linkHtml(`https://www.shodan.io/search?query=${encodeURIComponent(`ip:${ip} tag:${t}`)}`, `tag:${t}`)).join(" · "), html: true });
   rows.push({ k: "CVE (Shodan)", v: vulns.length ? `${vulns.length} CVE · ${cveLinks}` : "Brak CVE w InternetDB.", html: vulns.length > 0 });
   rows.push({ k: "CPE / produkty", v: parsedCpes.join("\n") || "—" });
   if (cpeVendors.size || cpeProducts.size) rows.push({ k: "CPE — vendor / product", v: `vendor: ${Array.from(cpeVendors.entries()).sort((a, b) => b[1] - a[1]).map(([v, n]) => `${v} (${n})`).join(", ") || "—"}\nproduct: ${Array.from(cpeProducts.entries()).sort((a, b) => b[1] - a[1]).map(([v, n]) => `${v} (${n})`).join(", ") || "—"}` });
@@ -1757,6 +1807,23 @@ async function addRipeHierarchyIntel(ip: string, facts: Facts, out: Card[]): Pro
   }
   if (rows.length) out.push({ title: "🛰️ RIPE — hierarchia / alokacja adresów", rows });
 }
+function bgpCommunityMeaning(community: string): string | undefined {
+  const known: Record<string, string> = {
+    "65535:666": "BLACKHOLE — RTBH / null route (często celowe wyciszenie ataku)",
+    "65535:0": "GRACEFUL_SHUTDOWN — wycofanie/planowane wyłączenie",
+    "65535:65281": "NO_EXPORT — nie ogłaszaj poza AS",
+    "65535:65282": "NO_ADVERTISE — nie ogłaszaj wcale",
+    "65535:65283": "NO_EXPORT_SUBCONFED — nie ogłaszaj poza konfederację",
+    "0:0": "brak/domyślna wspólnota",
+  };
+  if (known[community]) return known[community];
+  const m = /^(\d+):(\d+)$/.exec(community);
+  if (!m) return undefined;
+  const asn = m[1], value = m[2];
+  if (asn === "65535") return `wspólnota well-known/operatora (${value})`;
+  if (asn === "0") return `wspólnota globalna (${value})`;
+  return `wspólnota AS${asn} (wartość ${value}) — polityka/prepending/tag operatora`;
+}
 async function addRoutingHistoryIntel(ip: string, facts: Facts, out: Card[]): Promise<void> {
   let resource = facts.prefix || facts.networkCidr || "";
   if (!resource) {
@@ -1765,12 +1832,15 @@ async function addRoutingHistoryIntel(ip: string, facts: Facts, out: Card[]): Pr
   }
   if (!resource) resource = ip;
   const enc = encodeURIComponent(resource);
-  const [histResp, stateResp] = await Promise.all([
+  const [histResp, stateResp, statusResp, overviewResp] = await Promise.all([
     getJson(`https://stat.ripe.net/data/routing-history/data.json?resource=${enc}&max_rows=50`),
     getJson(`https://stat.ripe.net/data/bgp-state/data.json?resource=${enc}&max_rows=500`),
+    getJson(`https://stat.ripe.net/data/routing-status/data.json?resource=${enc}`),
+    getJson(`https://stat.ripe.net/data/prefix-overview/data.json?resource=${enc}`),
   ]);
   const hd = histResp?.data;
   const byOrigin: any[] = Array.isArray(hd?.by_origin) ? hd.by_origin : [];
+  const originTimeline: Array<{ prefix: string; origin: string; start?: string; end?: string }> = [];
   const originStats = byOrigin.map((origin: any) => {
     const prefixes = Array.isArray(origin.prefixes) ? origin.prefixes : [];
     let firstSeen = "", lastSeen = "", events = 0;
@@ -1779,12 +1849,15 @@ async function addRoutingHistoryIntel(ip: string, facts: Facts, out: Card[]): Pr
       if (prefix.prefix) prefixSet.add(String(prefix.prefix));
       for (const timeline of prefix.timelines || []) {
         events++;
-        if (timeline.starttime && (!firstSeen || timeline.starttime < firstSeen)) firstSeen = timeline.starttime;
-        if (timeline.endtime && (!lastSeen || timeline.endtime > lastSeen)) lastSeen = timeline.endtime;
+        const start = asStr(timeline.starttime), end = asStr(timeline.endtime);
+        if (start && (!firstSeen || start < firstSeen)) firstSeen = start;
+        if (end && (!lastSeen || end > lastSeen)) lastSeen = end;
+        if (originTimeline.length < 400) originTimeline.push({ prefix: String(prefix.prefix || resource), origin: `AS${origin.origin}`, start, end });
       }
     }
     return { origin: `AS${origin.origin}`, prefixCount: prefixSet.size, prefixes: Array.from(prefixSet), firstSeen, lastSeen, events };
   }).sort((a, b) => b.prefixCount - a.prefixCount || a.origin.localeCompare(b.origin));
+  const chronoTimeline = originTimeline.slice().sort((a, b) => String(a.start || "").localeCompare(String(b.start || "")));
   const origins = uniq(originStats.map(o => o.origin));
   const totalFirst = originStats.map(o => o.firstSeen).filter(Boolean).sort()[0] || "";
   const totalLast = originStats.map(o => o.lastSeen).filter(Boolean).sort().slice(-1)[0] || "";
@@ -1792,6 +1865,7 @@ async function addRoutingHistoryIntel(ip: string, facts: Facts, out: Card[]): Pr
   facts.bgpMoas = origins.length > 1;
   facts.bgpOriginChanges = Math.max(0, origins.length - 1);
   facts.bgpTimeline = originStats.slice(0, 15).map(o => ({ origin: o.origin, prefixCount: o.prefixCount, first: o.firstSeen || undefined, last: o.lastSeen || undefined, events: o.events }));
+  facts.bgpOriginTimeline = chronoTimeline;
   const stateList: any[] = Array.isArray(stateResp?.data?.bgp_state) ? stateResp.data.bgp_state : [];
   const announced = stateList.filter(s => String(s.state || "").toUpperCase() === "A").length;
   const withdrawn = stateList.filter(s => String(s.state || "").toUpperCase() === "W").length;
@@ -1808,6 +1882,52 @@ async function addRoutingHistoryIntel(ip: string, facts: Facts, out: Card[]): Pr
     const changes = originStats.flatMap(o => o.prefixes.map(p => `${p} @ ${o.origin}${o.firstSeen ? ` (od ${o.firstSeen})` : ""}`));
     rows.push({ k: "Trasy (top)", v: changes.slice(0, 20).join(" · ") || "—" });
     rows.push({ k: "Timeline originów", v: originStats.slice(0, 12).map(o => `${o.origin}: ${o.firstSeen ? o.firstSeen.slice(0, 10) : "?"} → ${o.lastSeen ? o.lastSeen.slice(0, 10) : "?"} · ${o.events} zdarzeń · ${o.prefixCount} prefiksów`).join("\n") });
+    const perPrefix = new Map<string, Array<{ origin: string; start?: string; end?: string }>>();
+    for (const t of chronoTimeline) {
+      if (!perPrefix.has(t.prefix)) perPrefix.set(t.prefix, []);
+      perPrefix.get(t.prefix)!.push({ origin: t.origin, start: t.start, end: t.end });
+    }
+    const transitions: string[] = [];
+    for (const [prefix, list] of perPrefix) {
+      let prevOrigin = "";
+      for (const item of list.slice(0, 20)) {
+        if (item.origin !== prevOrigin) {
+          transitions.push(`${prefix}: ${item.origin} od ${item.start?.slice(0, 10) || "?"}${item.end ? ` do ${item.end.slice(0, 10)}` : " (nadal)"}${prevOrigin ? ` · zmiana z ${prevOrigin}` : ""}`);
+          prevOrigin = item.origin;
+        }
+      }
+    }
+    if (transitions.length) rows.push({ k: "Historia zmian originu (chronologicznie)", v: transitions.slice(0, 30).join("\n") + (transitions.length > 30 ? `\n… (+${transitions.length - 30})` : "") });
+    if (chronoTimeline.length) rows.push({ k: "Os czasu ogłaszania (najstarsze)", v: chronoTimeline.slice(0, 12).map(t => `${t.start?.slice(0, 10) || "?"} → ${t.end?.slice(0, 10) || "nadal"} · ${t.prefix} @ ${t.origin}`).join("\n") });
+  }
+  const statusData = statusResp?.data;
+  if (statusData) {
+    const vis4 = statusData.visibility?.v4;
+    const vis6 = statusData.visibility?.v6;
+    const statusRows: string[] = [];
+    if (statusData.first_seen) statusRows.push(`pierwsze ogłoszenie: ${statusData.first_seen.prefix} / AS${statusData.first_seen.origin} / ${statusData.first_seen.time}`);
+    if (statusData.last_seen) statusRows.push(`ostatnio widziany: ${statusData.last_seen.prefix} / AS${statusData.last_seen.origin} / ${statusData.last_seen.time}`);
+    if (vis4) statusRows.push(`widoczność v4: ${vis4.ris_peers_seeing}/${vis4.total_ris_peers} peerów RIS`);
+    if (vis6) statusRows.push(`widoczność v6: ${vis6.ris_peers_seeing}/${vis6.total_ris_peers} peerów RIS`);
+    const stOrigins: any[] = Array.isArray(statusData.origins) ? statusData.origins : [];
+    if (stOrigins.length) statusRows.push(`aktualne originy: ${stOrigins.map(o => `AS${o.origin}${o.rib_entries != null ? ` (${o.rib_entries} RIB)` : ""}`).join(", ")}`);
+    const moreSpec: any[] = Array.isArray(statusData.more_specifics) ? statusData.more_specifics : [];
+    const lessSpec: any[] = Array.isArray(statusData.less_specifics) ? statusData.less_specifics : [];
+    if (moreSpec.length) statusRows.push(`more specifics: ${moreSpec.map(p => `${p.prefix} (AS${p.origin})`).join(", ")}`);
+    if (lessSpec.length) statusRows.push(`less specifics: ${lessSpec.map(p => `${p.prefix} (AS${p.origin})`).join(", ")}`);
+    if (statusRows.length) rows.push({ k: "Aktualny status routingu (RIPEstat)", v: statusRows.join("\n") });
+  }
+  const pd = overviewResp?.data;
+  if (pd) {
+    const pAsns: any[] = Array.isArray(pd.asns) ? pd.asns : [];
+    const overviewBits = [
+      `prefix: ${pd.resource || resource}`,
+      `ogłoszony: ${pd.announced ?? "?"}`,
+      pAsns.length ? `ASN: ${pAsns.map(a => `AS${a.asn}${a.holder ? ` ${a.holder}` : ""}`).join(", ")}` : "",
+      pd.block ? `blok RIR: ${pd.block.resource || ""} ${pd.block.desc || pd.block.name || ""}`.trim() : "",
+      pd.actual_num_related != null ? `powiązane prefiksy: ${pd.actual_num_related}` : "",
+    ].filter(Boolean);
+    rows.push({ k: "Prefix — przegląd (RIPEstat)", v: overviewBits.join("\n") });
   }
   if (stateList.length) {
     const byPrefix = new Map<string, { a: number; w: number }>();
@@ -1878,7 +1998,16 @@ async function addRoutingHistoryIntel(ip: string, facts: Facts, out: Card[]): Pr
       facts.bgpUpstreams = upstreams;
       rows.push({ k: "Upstream / sąsiedzi (AS)", v: upstreams.map(a => linkHtml(`https://bgp.tools/as/${a.replace(/^AS/, "")}`, a)).join(" · "), html: true });
     }
-    if (lgOrigins.size) rows.push({ k: "Origin w looking-glass", v: Array.from(lgOrigins).join(", ") });
+    if (lgOrigins.size) {
+      facts.bgpLgOrigins = Array.from(lgOrigins).sort();
+      rows.push({ k: "Origin w looking-glass", v: Array.from(lgOrigins).join(", ") });
+    }
+    const historyOriginSet = new Set(origins);
+    const lgMismatch = Array.from(lgOrigins).filter(o => !historyOriginSet.has(o));
+    const historyNotInLg = origins.filter(o => !lgOrigins.has(o));
+    if (lgOrigins.size && (lgMismatch.length || historyNotInLg.length)) {
+      rows.push({ k: "⚠️ Origin: looking-glass vs historia", v: `LG widzi: ${Array.from(lgOrigins).join(", ")}\nHistoria: ${origins.join(", ") || "—"}${lgMismatch.length ? `\nRóżnica (LG, brak w historii): ${lgMismatch.join(", ")}` : ""}${historyNotInLg.length ? `\nRóżnica (historia, brak w LG): ${historyNotInLg.join(", ")}` : ""}\nRozbieżność może być normalna (anycast, zmiana operatora, różne punkty obserwacji) lub wskazywać na błąd routingu/przejęcie trasy.` });
+    }
     if (lgNextHops.size) rows.push({ k: "Next-hop (LG)", v: Array.from(lgNextHops).sort().slice(0, 20).join(", ") + (lgNextHops.size > 20 ? " …" : "") });
   }
   const updates: any[] = Array.isArray(updResp?.data?.updates) ? updResp.data.updates : [];
@@ -1913,11 +2042,26 @@ async function addRoutingHistoryIntel(ip: string, facts: Facts, out: Card[]): Pr
       }
     }
     const topPaths = Array.from(pathCount.entries()).sort((a, b) => b[1] - a[1]).slice(0, 5).map(([p, n]) => `${p} (${n}×)`);
-    const communities = Array.from(communityCount.entries()).sort((a, b) => b[1] - a[1]).slice(0, 12).map(([c, n]) => `${c} (${n}×)`);
+    const communities = Array.from(communityCount.entries()).sort((a, b) => b[1] - a[1]).slice(0, 12).map(([c, n]) => `${c} (${n}×)${bgpCommunityMeaning(c) ? ` — ${bgpCommunityMeaning(c)}` : ""}`);
+    const prefixEvents = new Map<string, { a: number; w: number }>();
+    const recentEvents: string[] = [];
+    for (const u of updates) {
+      const tp = asStr(u.attrs?.target_prefix) || resource;
+      const e = prefixEvents.get(tp) || { a: 0, w: 0 };
+      if (String(u.type || "").toUpperCase() === "A") e.a++; else if (String(u.type || "").toUpperCase() === "W") e.w++;
+      prefixEvents.set(tp, e);
+    }
+    const lastUpdates = updates.slice().sort((a, b) => String(b.timestamp || "").localeCompare(String(a.timestamp || ""))).slice(0, 8);
+    for (const u of lastUpdates) {
+      const hops = Array.isArray(u.attrs?.path) ? u.attrs.path.map((h: any) => `AS${h}`).join(" → ") : "";
+      recentEvents.push(`${String(u.timestamp || "").slice(0, 19).replace("T", " ")} · ${String(u.type || "").toUpperCase() === "A" ? "ANNOUNCE" : String(u.type || "").toUpperCase() === "W" ? "WITHDRAW" : String(u.type || "")} ${asStr(u.attrs?.target_prefix) || resource}${hops ? ` · ${hops}` : ""}${asStr(u.attrs?.source_id) ? ` · ${asStr(u.attrs?.source_id)}` : ""}`);
+    }
+    const prefixEventText = Array.from(prefixEvents.entries()).sort((a, b) => (b[1].a + b[1].w) - (a[1].a + a[1].w)).slice(0, 12).map(([p, c]) => `${p}: A=${c.a}, W=${c.w}`).join("\n");
     facts.bgpRecent = { announce, withdraw, total: updates.length, last: last || undefined, topPaths, peers: sourceIds.size, prefixes: targetPrefixes.size, communities };
-    rows.push({ k: "Ostatnie zmiany BGP (~2 dni)", v: `Ogłoszenia: ${announce} · wycofania: ${withdraw} · łącznie: ${updates.length}${last ? `\nOstatnia zmiana: ${last}` : ""}${firstUpd ? ` · od ${firstUpd}` : ""}${topPaths.length ? `\nNajczęstsze ścieżki: ${topPaths.join(" · ")}` : ""}` });
+    rows.push({ k: "Ostatnie zmiany BGP (~2 dni)", v: `Ogłoszenia: ${announce} · wycofania: ${withdraw} · łącznie: ${updates.length}${last ? `\nOstatnia zmiana: ${last}` : ""}${firstUpd ? ` · od ${firstUpd}` : ""}${announce + withdraw ? `\nProporcja A/W: ${announce}:${withdraw}` : ""}${topPaths.length ? `\nNajczęstsze ścieżki: ${topPaths.join(" · ")}` : ""}${prefixEventText ? `\nZdarzenia wg prefiksu:\n${prefixEventText}` : ""}` });
+    if (recentEvents.length) rows.push({ k: "Najnowsze zdarzenia BGP (ostatnie)", v: recentEvents.join("\n") });
     if (sourceIds.size || targetPrefixes.size) rows.push({ k: "Zmiany — źródła / prefiksy", v: `${sourceIds.size} peerów źródłowych · ${targetPrefixes.size} dotkniętych prefiksów${targetPrefixes.size ? `\n${Array.from(targetPrefixes).slice(0, 12).join(", ")}${targetPrefixes.size > 12 ? " …" : ""}` : ""}` });
-    if (communities.length) rows.push({ k: "Wspólnoty BGP (top)", v: `${communities.join(" · ")}\nWspólnoty mogą ujawniać politykę operatora (blackhole, no-export, prepending) — interpretuj razem z ASN.` });
+    if (communities.length) rows.push({ k: "Wspólnoty BGP (top)", v: `${communities.join("\n")}\nWspólnoty mogą ujawniać politykę operatora (blackhole, no-export, prepending) — interpretuj razem z ASN.` });
   }
   const visibilities: any[] = Array.isArray(visResp?.data?.visibilities) ? visResp.data.visibilities : [];
   if (visibilities.length) {
@@ -2116,6 +2260,89 @@ function otxPassiveRows(entries: any[], limit = 20): Row[] {
   });
   return [{ k: "Passive DNS (OTX)", v: lines.join("\n") + (entries.length > limit ? `\n… (+${entries.length - limit})` : "") }];
 }
+function otxPassiveSummary(entries: any[], hostSuffix?: string): { total: number; hosts: number; addresses: number; types: Record<string, number>; first?: string; last?: string; topHosts: string[]; topIps: string[]; relatedHosts: string[] } {
+  const typeCounts: Record<string, number> = {};
+  const hostCounts = new Map<string, number>();
+  const ipCounts = new Map<string, number>();
+  let first = "", last = "";
+  const suffix = hostSuffix?.toLowerCase();
+  for (const e of entries) {
+    const host = asStr(e.hostname)?.toLowerCase().replace(/\.$/, "");
+    const addr = asStr(e.address)?.trim();
+    const type = asStr(e.record_type)?.toUpperCase() || "?";
+    typeCounts[type] = (typeCounts[type] || 0) + 1;
+    if (host) hostCounts.set(host, (hostCounts.get(host) || 0) + 1);
+    if (addr) ipCounts.set(addr, (ipCounts.get(addr) || 0) + 1);
+    const start = asStr(e.first), end = asStr(e.last);
+    if (start && (!first || start < first)) first = start;
+    if (end && (!last || end > last)) last = end;
+  }
+  const related = suffix ? Array.from(hostCounts.keys()).filter(h => h === suffix || h.endsWith(`.${suffix}`)) : [];
+  return {
+    total: entries.length,
+    hosts: hostCounts.size,
+    addresses: ipCounts.size,
+    types: typeCounts,
+    first: first || undefined,
+    last: last || undefined,
+    topHosts: Array.from(hostCounts.entries()).sort((a, b) => b[1] - a[1]).slice(0, 12).map(([h, n]) => `${h} (${n}×)`),
+    topIps: Array.from(ipCounts.entries()).sort((a, b) => b[1] - a[1]).slice(0, 12).map(([h, n]) => `${h} (${n}×)`),
+    relatedHosts: related.sort(),
+  };
+}
+function otxUrlInsights(urlList: any[]): { total: number; hosts: string[]; schemes: Record<string, number>; statuses: Record<string, number>; suspicious: string[]; extensions: Record<string, number>; earliest?: string; latest?: string } {
+  const hosts = new Set<string>();
+  const schemes: Record<string, number> = {};
+  const statuses: Record<string, number> = {};
+  const extensions: Record<string, number> = {};
+  const suspicious: string[] = [];
+  let earliest = "", latest = "";
+  const riskyPath = /(?:login|signin|admin|wp-login|phpmyadmin|\.env|\.git|backup|config|upload|shell|cmd|passwd|token|api[-_]?key|base64|\.exe|\.dll|\.scr|\.bat|\.ps1|\.zip|\.rar|\.7z|\.apk|\.jar|\.docm|\.xlsm)/i;
+  for (const u of urlList) {
+    const raw = asStr(u.url) || "";
+    const date = asStr(u.date) || "";
+    if (date && (!earliest || date < earliest)) earliest = date;
+    if (date && (!latest || date > latest)) latest = date;
+    let url: URL | undefined;
+    try { if (raw) url = new URL(raw); } catch { /* ignore malformed */ }
+    if (url) {
+      hosts.add(url.hostname.toLowerCase());
+      schemes[url.protocol.replace(":", "")] = (schemes[url.protocol.replace(":", "")] || 0) + 1;
+      const ext = /\.([a-z0-9]{2,8})$/i.exec(url.pathname)?.[1]?.toLowerCase();
+      if (ext) extensions[ext] = (extensions[ext] || 0) + 1;
+      if (riskyPath.test(url.pathname + url.search) && suspicious.length < 25) suspicious.push(raw.slice(0, 240));
+    }
+    const code = String(u.httpcode ?? u.http_code ?? "").trim();
+    if (code) statuses[code] = (statuses[code] || 0) + 1;
+    const result = asStr(u.result);
+    if (result && result !== "-" && suspicious.length < 25 && /malware|phish|exploit|scan|attack|compromis/i.test(result)) suspicious.push(`${raw.slice(0, 200)} — ${result}`);
+  }
+  return { total: urlList.length, hosts: Array.from(hosts), schemes, statuses, suspicious: uniq(suspicious), extensions, earliest: earliest || undefined, latest: latest || undefined };
+}
+function otxMalwareLines(data: any[], limit = 15): string[] {
+  return data.slice(0, limit).map((r: any) => {
+    const hash = String(r.hash || "").trim();
+    const detections = Array.isArray(r.detections) ? r.detections.map(String).filter(Boolean) : [];
+    const fileType = asStr(r.file_type) || asStr(r.filetype) || asStr(r.type);
+    const firstSeen = asStr(r.first_seen) || asStr(r.date);
+    const size = asNum(r.file_size) ?? asNum(r.size);
+    const bits = [
+      hash ? `${hash.slice(0, 32)}${hash.length > 32 ? "…" : ""}` : "(brak hash)",
+      fileType && `typ: ${fileType}`,
+      size !== undefined && `rozmiar: ${size} B`,
+      detections.length && `detekcje: ${detections.slice(0, 5).join(", ")}${detections.length > 5 ? ` (+${detections.length - 5})` : ""}`,
+      firstSeen && `pierwsze: ${firstSeen.slice(0, 10)}`,
+    ].filter(Boolean);
+    return bits.join(" · ");
+  });
+}
+function otxPulseAggregates(meta: OtxPulseMeta[]): { authors: string[]; countries: string[]; industries: string[]; tlps: string[] } {
+  const authors = uniq(meta.map(p => p.author).filter(Boolean) as string[]);
+  const countries = uniq(meta.flatMap(p => p.countries));
+  const industries = uniq(meta.flatMap((p: any) => Array.isArray(p.industries) ? p.industries.map(String) : p.industry ? [String(p.industry)] : []));
+  const tlps = uniq(meta.map(p => p.tlp).filter(Boolean) as string[]);
+  return { authors, countries, industries, tlps };
+}
 function parseOtxHttpScans(raw: any): OtxHttpEntry[] {
   const data = Array.isArray(raw?.data) ? raw.data : [];
   const map = new Map<string, OtxHttpEntry>();
@@ -2221,11 +2448,18 @@ async function addOtxIntel(ip: string, facts: Facts, out: Card[]): Promise<void>
   const malwareFamilies = uniq([...summary.malware, ...(related.malware_families || []).map(String)]);
   const adversaries = uniq([...summary.adversaries, ...(related.adversary || []).map(String)]);
   const industries = (related.industries || []).map(String);
+  const agg = otxPulseAggregates(summary.meta);
+  const countries = uniq([...agg.countries, ...((related.targeted_countries || []).map(String) as string[]), ...((related.countries || []).map(String) as string[])]);
+  const allAuthors = uniq([...agg.authors, ...((related.authors || []).map(String) as string[])]);
+  const mergedIndustries = uniq([...agg.industries, ...industries]);
   facts.otxTags = tags.slice(0, 40);
   facts.otxMalware = malwareFamilies;
   facts.otxAdversaries = adversaries;
   facts.otxPulseDetails = summary.meta;
   facts.otxTypeCounts = summary.typeCounts;
+  facts.otxAuthors = uniq([...(facts.otxAuthors || []), ...allAuthors]);
+  facts.otxCountries = uniq([...(facts.otxCountries || []), ...countries]);
+  facts.otxIndustries = uniq([...(facts.otxIndustries || []), ...mergedIndustries]);
   facts.otxPulseRange = [summary.firstSeen && `od ${summary.firstSeen.slice(0, 10)}`, summary.lastSeen && `do ${summary.lastSeen.slice(0, 10)}`].filter(Boolean).join(" ") || undefined;
   const reputationText = typeof d.reputation === "number"
     ? `${d.reputation} · skala OTX (wartość dodatnia/ujemna zależy od społeczności, nie jest werdyktem)`
@@ -2237,7 +2471,10 @@ async function addOtxIntel(ip: string, facts: Facts, out: Card[]): Promise<void>
     { k: "Walidacja OTX", v: validation.join(" · ") || "brak dodatkowych komunikatów walidacji" },
     { k: "Malware", v: malwareFamilies.join(", ") || "—" },
     { k: "Adwersarze", v: adversaries.join(", ") || "—" },
-    { k: "Branże", v: industries.join(", ") || "—" },
+    { k: "Branże", v: mergedIndustries.join(", ") || "—" },
+    { k: "Kraje docelowe (pulsy)", v: countries.join(", ") || "—" },
+    { k: "Autorzy pulsów", v: allAuthors.slice(0, 25).join(", ") || "—" },
+    { k: "TLP w pulsach", v: agg.tlps.join(", ") || "—" },
     { k: "Tagi", v: tags.slice(0, 40).join(", ") || "—" },
     { k: "Pulsy (najnowsze)", v: summary.lines.join("\n") || "Brak pulse’ów w zwróconym zestawie." },
   ];
@@ -2260,19 +2497,26 @@ async function addOtxIntel(ip: string, facts: Facts, out: Card[]): Promise<void>
     getJson(`${base}/geo`),
   ]);
   if (malware && Array.isArray(malware.data) && malware.data.length) {
-    const m = malware.data.slice(0, 12).map((r: any) => {
-      const hash = String(r.hash || "").slice(0, 20);
-      const det = Array.isArray(r.detections) ? r.detections.slice(0, 4).join("/") : "";
-      return `${hash}${det ? ` [${det}]` : ""}`;
-    });
-    rows.push({ k: "Malware samples", v: m.join("\n") });
+    facts.otxMalwareCount = malware.data.length;
+    rows.push({ k: "Malware samples", v: `${malware.data.length} próbek\n${otxMalwareLines(malware.data, 15).join("\n")}` });
   }
-  if (passive && Array.isArray(passive.passive_dns)) {
+  if (passive && Array.isArray(passive.passive_dns) && passive.passive_dns.length) {
+    const ps = otxPassiveSummary(passive.passive_dns);
+    facts.otxPassiveCount = passive.passive_dns.length;
+    rows.push({ k: "Passive DNS — podsumowanie", v: `${ps.total} wpisów · ${ps.hosts} hostów · ${ps.addresses} adresów IP\nTypy rekordów: ${Object.entries(ps.types).sort((a, b) => b[1] - a[1]).map(([t, n]) => `${t}: ${n}`).join(" · ") || "—"}${ps.first || ps.last ? `\nZakres czasu: ${ps.first?.slice(0, 10) || "?"} → ${ps.last?.slice(0, 10) || "?"}` : ""}\nNajczęstsze hosty: ${ps.topHosts.join(", ") || "—"}\nNajczęstsze IP: ${ps.topIps.join(", ") || "—"}` });
     rows.push(...otxPassiveRows(passive.passive_dns, 25));
     const hostnames = uniq(passive.passive_dns.map((e: any) => asStr(e.hostname)).filter(Boolean) as string[]);
     if (hostnames.length) facts.hostnames = uniq([...(facts.hostnames || []), ...hostnames]);
+  } else {
+    rows.push({ k: "Passive DNS (OTX)", v: "Brak danych passive DNS w odpowiedzi (endpoint może wymagać klucza API lub nie mieć historii)." });
   }
-  if (urls && Array.isArray(urls.url_list)) rows.push(...otxUrlRows(urls.url_list, 15));
+  if (urls && Array.isArray(urls.url_list) && urls.url_list.length) {
+    const ui = otxUrlInsights(urls.url_list);
+    facts.otxUrlCount = urls.url_list.length;
+    rows.push({ k: "URL-e — podsumowanie", v: `${ui.total} URL-i · ${ui.hosts.length} hostów\nSchematy: ${Object.entries(ui.schemes).map(([k, n]) => `${k}: ${n}`).join(" · ") || "—"} · kody HTTP: ${Object.entries(ui.statuses).sort((a, b) => b[1] - a[1]).map(([k, n]) => `${k}: ${n}`).join(" · ") || "—"}${ui.earliest || ui.latest ? `\nZakres czasu: ${ui.earliest?.slice(0, 10) || "?"} → ${ui.latest?.slice(0, 10) || "?"}` : ""}${Object.keys(ui.extensions).length ? `\nRozszerzenia: ${Object.entries(ui.extensions).sort((a, b) => b[1] - a[1]).slice(0, 10).map(([k, n]) => `.${k}: ${n}`).join(" · ")}` : ""}\nHosty: ${ui.hosts.slice(0, 20).join(", ") || "—"}` });
+    if (ui.suspicious.length) rows.push({ k: "⚠️ URL-e wymagające uwagi", v: ui.suspicious.join("\n") });
+    rows.push(...otxUrlRows(urls.url_list, 15));
+  }
   const httpEntries = parseOtxHttpScans(httpScans);
   if (httpEntries.length) {
     rows.push(...otxHttpRows(httpEntries, 15));
@@ -2292,7 +2536,14 @@ async function addOtxIntel(ip: string, facts: Facts, out: Card[]): Promise<void>
   }
   const whoisRows = parseOtxWhois((d as any).whois);
   if (whoisRows.length) rows.push({ k: "WHOIS (OTX)", v: whoisRows.map(r => `${r.k}: ${r.v}`).join("\n") });
-  rows.push({ k: "Linki", v: linkHtml(`https://otx.alienvault.com/indicator/ip/${ip}`, "OTX — pełny raport IP"), html: true });
+  const advice: string[] = [];
+  if (count >= 10 || malwareFamilies.length || adversaries.length || summary.tags.some(t => /c2|botnet|malware|ransom|phish|scanner|brute/i.test(t))) advice.push("Silne sygnały threat intel — potraktuj host jako podejrzany: sprawdź logi połączeń, reputację w innych źródłach i ogranicz zaufanie do ruchu z/do tego IP.");
+  if (malwareFamilies.length) advice.push(`Rodziny malware wskazane w pulsach: ${malwareFamilies.slice(0, 8).join(", ")} — skoreluj z EDR/AV i ruchem sieciowym.`);
+  if (httpEntries.some(e => (e.bodyHints || []).length)) advice.push("Historyczne skany HTTP ujawniły ciekawe endpointy/błędy (phpinfo, panele, listingi) — sprawdź, czy nadal są wystawione, i zabezpiecz je.");
+  if (passive && Array.isArray(passive.passive_dns) && passive.passive_dns.length) advice.push("Passive DNS pokazuje historyczne powiązania hostów z tym IP — zweryfikuj, czy wszystkie nadal należą do celu i czy nie ma porzuconych usług.");
+  if (!advice.length) advice.push("Brak wyraźnych sygnałów zagrożenia w OTX. Pamiętaj, że brak pulse’ów nie oznacza bezpieczeństwa — zweryfikuj porty i usługi własnym skanem.");
+  rows.push({ k: "Wnioski / działania", v: advice.join("\n") });
+  rows.push({ k: "Linki", v: [linkHtml(`https://otx.alienvault.com/indicator/ip/${encodeURIComponent(ip)}`, "OTX — pełny raport IP"), linkHtml(`https://otx.alienvault.com/browse/pulses/?q=${encodeURIComponent(ip)}`, "OTX — pulsy z tym IP"), linkHtml(`https://www.virustotal.com/gui/ip-address/${encodeURIComponent(ip)}`, "VirusTotal"), linkHtml(`https://www.abuseipdb.com/check/${encodeURIComponent(ip)}`, "AbuseIPDB")].join(" · "), html: true });
   rows.push({ k: "Interpretacja", v: "Pulse to publiczna kolekcja IOC utworzona przez społeczność. Liczba pulse’ów i ich treść są sygnałami do weryfikacji; nie dowodzą, że host jest obecnie przejęty. Passive DNS, URL-e i historia HTTP pokazują historyczne obserwacje OTX, a nie bieżący stan usług. Endpointy passive_dns/url_list często wymagają klucza API — skaner pomija je, jeśli zwrócą 403." });
   out.push({ title: "🛡️ AlienVault OTX — reputacja IP", rows });
 }
@@ -2306,11 +2557,21 @@ async function addOtxDomainIntel(hostname: string, facts: Facts, out: Card[]): P
   facts.otxPulses = Math.max(facts.otxPulses || 0, count);
   const summary = otxPulseSummary(pulses, 10);
   const related = pi.related?.other || {};
-  const tags = uniq([...summary.tags, ...(related.tags || []).map(String)]);
+  const tags = uniq([...summary.tags, ...(related.tags || []).map(String), ...((related.malware_families || []).map(String) as string[])]);
+  const agg = otxPulseAggregates(summary.meta);
+  const countries = uniq([...agg.countries, ...((related.targeted_countries || []).map(String) as string[]), ...((related.countries || []).map(String) as string[])]);
+  const industries = uniq([...agg.industries, ...((related.industries || []).map(String) as string[])]);
+  const authors = uniq([...agg.authors, ...((related.authors || []).map(String) as string[])]);
+  const malFamilies = uniq([...summary.malware, ...((related.malware_families || []).map(String) as string[])]);
+  const adversaries = uniq([...summary.adversaries, ...((related.adversary || []).map(String) as string[])]);
   facts.otxTags = uniq([...(facts.otxTags || []), ...tags]).slice(0, 40);
   facts.otxPulseDetails = [...(facts.otxPulseDetails || []), ...summary.meta];
-  facts.otxMalware = uniq([...(facts.otxMalware || []), ...summary.malware]);
-  facts.otxAdversaries = uniq([...(facts.otxAdversaries || []), ...summary.adversaries]);
+  facts.otxMalware = uniq([...(facts.otxMalware || []), ...malFamilies]);
+  facts.otxAdversaries = uniq([...(facts.otxAdversaries || []), ...adversaries]);
+  facts.otxAuthors = uniq([...(facts.otxAuthors || []), ...authors]);
+  facts.otxCountries = uniq([...(facts.otxCountries || []), ...countries]);
+  facts.otxIndustries = uniq([...(facts.otxIndustries || []), ...industries]);
+  facts.otxPulses = Math.max(facts.otxPulses || 0, count);
   const mergedTypes: Record<string, number> = { ...(facts.otxTypeCounts || {}) };
   for (const [type, n] of Object.entries(summary.typeCounts)) mergedTypes[type] = (mergedTypes[type] || 0) + n;
   facts.otxTypeCounts = mergedTypes;
@@ -2343,6 +2604,12 @@ async function addOtxDomainIntel(hostname: string, facts: Facts, out: Card[]): P
     { k: "Reputacja OTX", v: typeof d.reputation === "number" ? `${d.reputation} · ocena społeczności OTX, nie werdykt` : "brak wyniku" },
     { k: "Powiązane pulsy", v: `${count} · liczba kolekcji OTX, które wymieniają domenę` },
     { k: "Tagi", v: tags.slice(0, 40).join(", ") || "—" },
+    { k: "Malware (pulsy)", v: malFamilies.join(", ") || "—" },
+    { k: "Adwersarze (pulsy)", v: adversaries.join(", ") || "—" },
+    { k: "Branże", v: industries.join(", ") || "—" },
+    { k: "Kraje docelowe (pulsy)", v: countries.join(", ") || "—" },
+    { k: "Autorzy pulsów", v: authors.slice(0, 25).join(", ") || "—" },
+    { k: "TLP w pulsach", v: agg.tlps.join(", ") || "—" },
     { k: "Pulsy (najnowsze)", v: summary.lines.join("\n") || "Brak pulse’ów w zwróconym zestawie." },
   ];
   const typeEntries = Object.entries(summary.typeCounts).sort((a, b) => b[1] - a[1]);
@@ -2355,14 +2622,21 @@ async function addOtxDomainIntel(hostname: string, facts: Facts, out: Card[]): P
   }
   const pulseLinksDomain = otxPulseLinks(summary.meta);
   if (pulseLinksDomain) rows.push(pulseLinksDomain);
-  if (summary.malware.length) rows.push({ k: "Malware (pulsy)", v: summary.malware.join(", ") });
-  if (summary.adversaries.length) rows.push({ k: "Adwersarze (pulsy)", v: summary.adversaries.join(", ") });
   if (popularityBits.length) {
     const popularity = popularityBits.join(" · ");
     facts.otxPopularity = popularity;
     rows.push({ k: "Popularność (OTX)", v: `${popularity} · im wyższy rank, tym mniej popularna domena; popularne domeny są częściej celem phishingu` });
   }
-  if (whoisRows.length) rows.push({ k: "WHOIS (OTX)", v: whoisRows.map(r => `${r.k}: ${r.v}`).join("\n") });
+  if (whoisRows.length) {
+    if (!facts.domainRegistrar) facts.domainRegistrar = whoisRows.find(r => r.k === "Rejestrator")?.v;
+    if (!facts.domainCreated) facts.domainCreated = whoisRows.find(r => r.k === "Utworzona")?.v;
+    if (!facts.domainExpires) facts.domainExpires = whoisRows.find(r => r.k === "Wygasa")?.v;
+    if (!facts.nameservers?.length) {
+      const ns = whoisRows.find(r => r.k === "Nameserver")?.v;
+      if (ns) facts.nameservers = ns.split(/\s*,\s*/).filter(Boolean);
+    }
+    rows.push({ k: "WHOIS (OTX)", v: whoisRows.map(r => `${r.k}: ${r.v}`).join("\n") });
+  }
   if (validation.length) rows.push({ k: "Walidacja OTX", v: validation.join(" · ") });
   if (falsePositive.length) {
     facts.otxFalsePositive = falsePositive;
@@ -2374,14 +2648,28 @@ async function addOtxDomainIntel(hostname: string, facts: Facts, out: Card[]): P
     getJson(`${base}/malware`),
     getJson(`${base}/http_scans`),
   ]);
-  if (passive && Array.isArray(passive.passive_dns)) {
+  if (passive && Array.isArray(passive.passive_dns) && passive.passive_dns.length) {
+    const ps = otxPassiveSummary(passive.passive_dns, hostname);
+    facts.otxPassiveCount = passive.passive_dns.length;
+    rows.push({ k: "Passive DNS — podsumowanie", v: `${ps.total} wpisów · ${ps.hosts} hostów · ${ps.addresses} adresów IP\nTypy rekordów: ${Object.entries(ps.types).sort((a, b) => b[1] - a[1]).map(([t, n]) => `${t}: ${n}`).join(" · ") || "—"}${ps.first || ps.last ? `\nZakres czasu: ${ps.first?.slice(0, 10) || "?"} → ${ps.last?.slice(0, 10) || "?"}` : ""}\nHosty w domenie: ${ps.relatedHosts.slice(0, 30).join(", ") || "—"}\nNajczęstsze IP: ${ps.topIps.join(", ") || "—"}` });
     rows.push(...otxPassiveRows(passive.passive_dns, 25));
     const names: string[] = uniq<string>((passive.passive_dns as any[])
       .map((e: any) => asStr(e.hostname))
       .filter((h: string | undefined): h is string => !!h && (h === hostname || h.endsWith(`.${hostname}`))));
-    if (names.length) facts.discoveredSubdomains = pushUnique(facts.discoveredSubdomains, names);
+    if (names.length) {
+      facts.discoveredSubdomains = pushUnique(facts.discoveredSubdomains, names);
+      facts.subdomainCount = Math.max(facts.subdomainCount || 0, names.length);
+    }
+  } else {
+    rows.push({ k: "Passive DNS (OTX)", v: "Brak danych passive DNS w odpowiedzi (endpoint może wymagać klucza API lub nie mieć historii)." });
   }
-  if (urls && Array.isArray(urls.url_list)) rows.push(...otxUrlRows(urls.url_list, 15));
+  if (urls && Array.isArray(urls.url_list) && urls.url_list.length) {
+    const ui = otxUrlInsights(urls.url_list);
+    facts.otxUrlCount = urls.url_list.length;
+    rows.push({ k: "URL-e — podsumowanie", v: `${ui.total} URL-i · ${ui.hosts.length} hostów\nSchematy: ${Object.entries(ui.schemes).map(([k, n]) => `${k}: ${n}`).join(" · ") || "—"} · kody HTTP: ${Object.entries(ui.statuses).sort((a, b) => b[1] - a[1]).map(([k, n]) => `${k}: ${n}`).join(" · ") || "—"}${ui.earliest || ui.latest ? `\nZakres czasu: ${ui.earliest?.slice(0, 10) || "?"} → ${ui.latest?.slice(0, 10) || "?"}` : ""}${Object.keys(ui.extensions).length ? `\nRozszerzenia: ${Object.entries(ui.extensions).sort((a, b) => b[1] - a[1]).slice(0, 10).map(([k, n]) => `.${k}: ${n}`).join(" · ")}` : ""}\nHosty: ${ui.hosts.slice(0, 20).join(", ") || "—"}` });
+    if (ui.suspicious.length) rows.push({ k: "⚠️ URL-e wymagające uwagi", v: ui.suspicious.join("\n") });
+    rows.push(...otxUrlRows(urls.url_list, 15));
+  }
   const httpEntries = parseOtxHttpScans(httpScans);
   if (httpEntries.length) {
     rows.push(...otxHttpRows(httpEntries, 12));
@@ -2392,9 +2680,20 @@ async function addOtxDomainIntel(hostname: string, facts: Facts, out: Card[]): P
     rows.push({ k: "Historia HTTP (OTX)", v: "Brak historycznych skanów HTTP dla tej domeny w publicznym OTX." });
   }
   if (malware && Array.isArray(malware.data) && malware.data.length) {
-    rows.push({ k: "Malware samples", v: malware.data.slice(0, 10).map((r: any) => String(r.hash || "").slice(0, 20)).join("\n") });
+    facts.otxMalwareCount = Math.max(facts.otxMalwareCount || 0, malware.data.length);
+    rows.push({ k: "Malware samples", v: `${malware.data.length} próbek\n${otxMalwareLines(malware.data, 12).join("\n")}` });
+  } else {
+    rows.push({ k: "Malware samples", v: "Brak powiązanych próbek malware w odpowiedzi OTX." });
   }
-  rows.push({ k: "Linki", v: linkHtml(`https://otx.alienvault.com/indicator/domain/${encodeURIComponent(hostname)}`, "OTX — pełny raport domeny"), html: true });
+  const adviceDomain: string[] = [];
+  const tagsLower = tags.map(t => t.toLowerCase());
+  if (count >= 10 || malFamilies.length || adversaries.length || tagsLower.some(t => /phish|malware|ransom|botnet|c2|phishing|scam|fraud/.test(t))) adviceDomain.push("Domena ma sygnały threat intel (pulsy/malware/adwersarze) — sprawdź, czy witryna nie została przejęta lub nie służy do phishingu/malware, i przejrzyj historię DNS/HTTP.");
+  if (falsePositive.length) adviceDomain.push("OTX oznaczył część obserwacji jako false positive — zweryfikuj kontekst, zanim uznasz domenę za złośliwą.");
+  if (httpEntries.length) adviceDomain.push("Historia HTTP OTX zawiera historyczne nagłówki/tytuły/certyfikaty — porównaj je z bieżącą konfiguracją (mogą ujawniać stare panele, hosty lub wygasłe usługi).");
+  if (rows.some(r => r.k.includes("URL-e wymagające uwagi"))) adviceDomain.push("Wśród historycznych URL-i są ścieżki/pliki wymagające uwagi (login, admin, archiwa, binaria) — sprawdź, czy nadal działają i czy nie są porzucone.");
+  if (!adviceDomain.length) adviceDomain.push("Brak wyraźnych sygnałów zagrożenia w OTX. Brak pulse’ów nie jest gwarancją bezpieczeństwa — oceń nagłówki, subdomeny i certyfikaty.");
+  rows.push({ k: "Wnioski / działania", v: adviceDomain.join("\n") });
+  rows.push({ k: "Linki", v: [linkHtml(`https://otx.alienvault.com/indicator/domain/${encodeURIComponent(hostname)}`, "OTX — pełny raport domeny"), linkHtml(`https://otx.alienvault.com/browse/pulses/?q=${encodeURIComponent(hostname)}`, "OTX — pulsy z domeną"), linkHtml(`https://www.virustotal.com/gui/domain/${encodeURIComponent(hostname)}`, "VirusTotal"), linkHtml(`https://urlscan.io/domain/${encodeURIComponent(hostname)}`, "URLScan")].join(" · "), html: true });
   rows.push({ k: "Interpretacja", v: "Pulse to publiczna kolekcja IOC utworzona przez społeczność. Wpis może dotyczyć tylko konkretnego URL-a lub historycznej aktywności, a nie całej domeny obecnie. Dane WHOIS/passive DNS z OTX mają charakter historyczny." });
   out.push({ title: "🛡️ AlienVault OTX — domena", rows });
 }
@@ -2530,6 +2829,31 @@ function dnsblCodeMeaning(zone: string, code: string): string {
     return meanings[code] || "domena na URIBL Abuse.ro";
   }
   if (zone === "dbl.nordspam.com" && code === "127.0.0.2") return "domena na NordSpam Domain Blocklist";
+  if (zone === "bl.spamcop.net" && /^127\.0\.0\.2$/.test(code)) return "adres zgłoszony jako źródło spamu (SpamCop)";
+  if (zone === "dnsbl-1.uceprotect.net" && /^127\.0\.0\.\d+$/.test(code)) return "UCEPROTECT Level 1 — adres na liście spamu/nadużyć";
+  if (zone === "psbl.surriel.com" && code === "127.0.0.2") return "adres na Passive Spam Block List (spam/botnet)";
+  if (zone === "all.s5h.net" && /^127\.0\.0\.\d+$/.test(code)) return "adres na liście S5H (spam/nadużycia)";
+  if (zone === "rbl.efnetrbl.org") {
+    const meanings: Record<string, string> = { "127.0.0.2": "otwarty proxy", "127.0.0.3": "serwer IRC zły/porzucony", "127.0.0.4": "adres wstrzykujący spam do IRC", "127.0.0.5": "otwarty SOCKS/HTTP proxy", "127.0.0.6": "bot/robak IRC", "127.0.0.7": "adres nadużywany w IRC" };
+    return meanings[code] || "wpis EFnet RBL";
+  }
+  if (zone === "bl.mailspike.net" && /^127\.0\.0\.\d+$/.test(code)) return "adres na Mailspike BL (reputacja poczty)";
+  if (zone === "ips.backscatterer.org" && /^127\.0\.0\.\d+$/.test(code)) return "adres wysyła backscatter (błędne odbicia poczty)";
+  if (zone === "dnsbl.spfbl.net" && /^127\.0\.0\.\d+$/.test(code)) return "adres na SPFBL — reputacja/SPF poczty";
+  if (zone === "ubl.lashback.com" && /^127\.0\.0\.\d+$/.test(code)) return "adres na Lashback UBL (wypisana poczta masowa)";
+  if (zone === "rbl.interserver.net" && /^127\.0\.0\.\d+$/.test(code)) return "adres na liście InterServer — spam lub nadużycia";
+  if (zone === "dnsbl.justspam.org" && /^127\.0\.0\.\d+$/.test(code)) return "adres zgłoszony jako źródło spamu (JustSpam)";
+  if (zone === "truncate.gbudb.net" && /^127\.0\.0\.\d+$/.test(code)) return "adres o bardzo niskiej reputacji w GBUdb";
+  if (zone === "bl.nordspam.com" && /^127\.0\.0\.\d+$/.test(code)) return "adres na NordSpam Blocklist";
+  if (zone === "dbl.spameatingmonkey.net" && /^127\.0\.0\.\d+$/.test(code)) return "domena na SpamEatingMonkey DBL";
+  if (zone === "uribl.spameatingmonkey.net" && /^127\.0\.0\.\d+$/.test(code)) return "domena/URI w treści spamu (SpamEatingMonkey URIBL)";
+  if (zone === "dnsbl.spamrats.com" && /^127\.0\.0\.\d+$/.test(code)) return "domena zgłoszona w SpamRats";
+  if (zone === "rhsbl.ryms.net" && /^127\.0\.0\.\d+$/.test(code)) return "domena o złej reputacji pocztowej (RYMS RHSBL)";
+  if (zone === "uribl.abuse.ro") {
+    const meanings: Record<string, string> = { "127.0.0.2": "domena w treści spamu", "127.0.0.3": "domena phishingowa / malware", "127.0.0.4": "domena w kampanii botnetowej" };
+    return meanings[code] || "domena na URIBL Abuse.ro";
+  }
+  if (zone === "dbl.nordspam.com" && /^127\.0\.0\.\d+$/.test(code)) return "domena na NordSpam Domain Blocklist";
   if (code === "127.0.0.2") return "adres/domena znajduje się na tej liście";
   if (/^127\.255\.255\./.test(code)) return "specjalny kod błędu DNSBL — nie interpretuj go jako wpisu";
   return "odpowiedź DNSBL; szczegółowe znaczenie kodu nie jest znane";
@@ -2629,6 +2953,62 @@ async function addDnsblIntel(ip: string, hostname: string | undefined, facts: Fa
   if (catRows.length) rows.push({ k: "Listy wg kategorii", v: `${catRows.join("\n")}\nKategorie zawierają zarówno listy IP, jak i domenowe; „wpis” oznacza odpowiedź listy, nie potwierdzone nadużycie.` });
   rows.splice(1, 0, { k: "Sprawdzono", v: `${checks.length} zapytań · ${new Intl.DateTimeFormat("pl-PL", { dateStyle: "medium", timeStyle: "short" }).format(new Date())}` });
   if (listed.length) rows.push({ k: "Wpisy — priorytet", v: listed.join("\n") });
+  facts.dnsblListedDetails = listedChecks.map(c => ({
+    target: c.target, kind: c.kind, name: c.name, zone: c.zone, severity: c.meta.severity,
+    codes: c.result.codes.slice(), meanings: c.result.codes.map(code => dnsblCodeMeaning(c.zone, code)),
+  }));
+  if (listedChecks.length) {
+    const meaningLines = listedChecks.map(c => `${c.kind === "IP" ? "IP" : `domena ${c.target}`} · ${c.name} [${c.meta.severity.toUpperCase()}]\n   ${c.result.codes.map(code => `${code} — ${dnsblCodeMeaning(c.zone, code)}`).join("\n   ")}`);
+    rows.push({ k: "Wpisy — dekodowanie kodów", v: meaningLines.join("\n") });
+  }
+  const targetStats = new Map<string, { listed: number; clear: number; unavailable: number; total: number; severity: number }>();
+  for (const c of checks) {
+    const key = c.kind === "IP" ? "IP" : `domena ${c.target}`;
+    const s = targetStats.get(key) || { listed: 0, clear: 0, unavailable: 0, total: 0, severity: 0 };
+    s.total++;
+    if (c.result.state === "listed") { s.listed++; s.severity = Math.min(100, s.severity + DNSBL_SEVERITY_WEIGHT[c.meta.severity]); }
+    else if (c.result.state === "clear") s.clear++;
+    else s.unavailable++;
+    targetStats.set(key, s);
+  }
+  if (targetStats.size > 1) {
+    rows.push({ k: "Wynik wg celu", v: Array.from(targetStats.entries()).map(([key, s]) => `${key}: 🔴 ${s.listed} wpisów · ✅ ${s.clear} czystych · ⚠️ ${s.unavailable} nierozstrzygniętych · ${s.total} list · indeks ${s.severity}/100`).join("\n") });
+  }
+  const clearedNames = checks.filter(c => c.result.state === "clear");
+  if (clearedNames.length) {
+    const byKind = new Map<string, string[]>();
+    for (const c of clearedNames) {
+      const key = `${c.kind === "IP" ? "IP" : `domena ${c.target}`}`;
+      if (!byKind.has(key)) byKind.set(key, []);
+      byKind.get(key)!.push(c.name);
+    }
+    rows.push({ k: "Listy bez wpisu (czyste)", v: Array.from(byKind.entries()).map(([key, names]) => `${key}: ${names.join(", ")}`).join("\n") });
+  }
+  const unresolved = checks.filter(c => c.result.state === "unavailable");
+  if (unresolved.length) {
+    rows.push({ k: "Nierozstrzygnięte — przyczyny", v: unresolved.map(c => `${c.kind === "IP" ? "IP" : `domena ${c.target}`} · ${c.name}: ${c.result.reason || "brak poprawnej odpowiedzi"}${c.result.codes.length ? ` (kody: ${c.result.codes.join(", ")})` : ""}`).join("\n") });
+  }
+  const weightBreakdown = sevOrder.map(sev => {
+    const list = listedChecks.filter(c => c.meta.severity === sev);
+    return list.length ? `${sev}: ${list.length} × ${DNSBL_SEVERITY_WEIGHT[sev]} pkt = ${Math.min(100, list.length * DNSBL_SEVERITY_WEIGHT[sev])}` : "";
+  }).filter(Boolean);
+  if (weightBreakdown.length) rows.push({ k: "Indeks DNSBL — rozbicie", v: `${weightBreakdown.join(" · ")} → suma ograniczona do 100: ${dnsblScore}/100` });
+  const advice: string[] = [];
+  const listedZones = new Set(listedChecks.map(c => c.zone));
+  const listedMeanings = listedChecks.flatMap(c => c.result.codes.map(code => dnsblCodeMeaning(c.zone, code))).join(" ");
+  if (listedZones.has("zen.spamhaus.org")) {
+    if (/PBL/.test(listedMeanings)) advice.push("Spamhaus PBL (127.0.0.10/11): adres należy do puli, z której nie powinno się wysyłać poczty bezpośrednio — to zwykle konfiguracja ISP/klienta, nie dowód spamu. Sprawdź, czy poczta wychodzi przez relay operatora.");
+    if (/SBL|CSS|XBL|BCL|DROP/.test(listedMeanings)) advice.push("Spamhaus SBL/XBL/BCL: poważny sygnał nadużyć lub przejętego hosta — sprawdź logi, oprogramowanie i zabezpiecz usługi pocztowe.");
+  }
+  if (listedZones.has("dbl.spamhaus.org") || listedZones.has("multi.surbl.org") || listedZones.has("black.uribl.com")) advice.push("Listy domenowe (DBL/SURBL/URIBL): sprawdź, czy domena nie hostuje phishingu/malware lub czy nie została zhakowana; przejrzyj treść strony i formularze, a po naprawie złóż removal.");
+  if (listedZones.has("dnsbl.dronebl.org") || listedZones.has("bl.blocklist.de") || listedZones.has("rbl.abuse.ro")) advice.push("Listy nadużyć (DroneBL/Blocklist.de/Abuse.ro): adres był widziany w atakach, brute force lub botnecie — sprawdź, czy host nie jest przejęty, i ogranicz eksponowane usługi (SSH/RDP/poczta).");
+  if (listedZones.has("psbl.surriel.com") || listedZones.has("bl.spamcop.net") || listedZones.has("b.barracudacentral.org") || listedZones.has("dnsbl-1.uceprotect.net")) advice.push("Listy spamu (PSBL/SpamCop/Barracuda/UCEPROTECT): zweryfikuj, czy z adresu nie jest wysyłany spam lub czy nie ma otwartego relay; skonfiguruj SPF/DKIM/DMARC i rate limiting.");
+  if (listedChecks.some(c => c.kind === "Domena")) advice.push("Wpis domenowy dotyczy reputacji domeny/URI (często w kontekście e-maila) — nie musi oznaczać, że cała witryna jest złośliwa, ale wymaga wyjaśnienia i removal.");
+  if (unresolved.length && !listedChecks.length) advice.push("Część list nie odpowiedziała lub zablokowała publiczny resolver — zweryfikuj reputację bezpośrednio u operatorów list (np. przez własny resolver/panel), zanim uznasz adres za czysty.");
+  if (listedChecks.length) advice.push("Po usunięciu przyczyny złóż wniosek o delisting u operatorów list z sekcji „Delisting / removal” i odczekaj na propagację TTL.");
+  if (!advice.length) advice.push("Brak wpisów w zwróconych odpowiedziach. To wynik chwilowy — listy aktualizują się z opóźnieniem, a publiczne resolvery mogą być blokowane.");
+  facts.dnsblAdvice = advice;
+  rows.push({ k: "Rekomendacje / next steps", v: advice.join("\n") });
   const order = (c: DnsblCheck) => c.result.state === "listed" ? 0 : c.result.state === "unavailable" ? 1 : 2;
   const sorted = checks.slice().sort((a, b) => order(a) - order(b) || a.name.localeCompare(b.name));
   for (const check of sorted) rows.push({ k: `${check.kind} · ${check.name}${check.kind === "Domena" ? ` (${check.target})` : ""}`, v: dnsblValue(check) });
@@ -2746,8 +3126,12 @@ function addPortIntel(facts: Facts, out: Card[]): void {
   if (critical.some(e => e.category === "Windows / Active Directory")) actions.push("SMB/RPC/LDAP powinny być widoczne tylko w sieci wewnętrznej — sprawdź firewalling.");
   if (urls.length) actions.push("Dla portów web sprawdź wersje aplikacji, nagłówki bezpieczeństwa i panel administracyjny.");
   actions.push("Porty pochodzą z pasywnego Shodana — potwierdź je własnym skanem, zanim wyciągniesz wnioski.");
+  const criticalCount = entries.filter(e => e.risk === "critical").length;
+  const highCount = entries.filter(e => e.risk === "high").length;
+  const mediumCount = entries.filter(e => e.risk === "medium").length;
+  const riskPct = entries.length ? Math.round(((criticalCount + highCount) / entries.length) * 100) : 0;
   const rows: Row[] = [
-    { k: "Podsumowanie", v: `${entries.length} portów · 🔴 ${entries.filter(e => e.risk === "critical").length} krytycznych · 🟠 ${entries.filter(e => e.risk === "high").length} wysokich · 🟡 ${entries.filter(e => e.risk === "medium").length} średnich` },
+    { k: "Podsumowanie", v: `${entries.length} portów · 🔴 ${criticalCount} krytycznych · 🟠 ${highCount} wysokich · 🟡 ${mediumCount} średnich · ${riskPct}% portów o podwyższonym ryzyku` },
     { k: "Według ryzyka", v: riskText || "—" },
     { k: "Według kategorii", v: categoryText || "—" },
     { k: "Porty szczegółowo", v: detailText },
@@ -2772,6 +3156,14 @@ function addPortIntel(facts: Facts, out: Card[]): void {
     });
     if (matched.length) rows.push({ k: "Produkty wskazane przez źródło portów", v: matched.join("\n") });
   }
+  const correlations: string[] = [];
+  if (facts.openAdminPanels?.length) correlations.push(`Panele administracyjne: ${facts.openAdminPanels.slice(0, 8).join(", ")} — sprawdź je pod kątem uwierzytelniania i domyślnych haseł.`);
+  if (facts.cves?.length) correlations.push(`CVE z pasywnych źródeł: ${facts.cves.length}${facts.kevCves?.length ? ` (KEV: ${facts.kevCves.length})` : ""} — potwierdź powiązanie z usługami na portach.`);
+  if (facts.edgeProvider || facts.waf) correlations.push(`Warstwa ochronna: ${[facts.edgeProvider, facts.waf].filter(Boolean).join(" / ")} — porty mogą być filtrowane przez CDN/WAF, a nie faktycznie zamknięte.`);
+  if (facts.takeoverDetails?.some(d => d.state === "confirmed" || d.state === "dangling")) correlations.push("Sygnały takeover na subdomenach — sprawdź, czy nie kierują na te same usługi/porty.");
+  if (facts.dnsblListed?.length) correlations.push(`Reputacja: ${facts.dnsblListed.length} wpisów DNSBL — może wskazywać na wcześniejsze nadużycia hostingu.`);
+  if (facts.securityScore !== undefined && facts.securityScore < 50) correlations.push(`Słabe nagłówki bezpieczeństwa (${facts.securityScore}%) — usługi web na tych portach mogą być podatne na clickjacking/MITM.`);
+  if (correlations.length) rows.push({ k: "Korelacja z innymi sygnałami", v: correlations.join("\n") });
   rows.push({ k: "Co sprawdzić najpierw", v: actions.join("\n") });
   rows.push({ k: "Metodyka", v: "Mapowanie numer port → usługa jest typowe (IANA/common), a nie potwierdzeniem produktu. Ryzyko wynika z klasy usługi i typowych błędów konfiguracji, nie z aktywnego testu." });
   out.push({ title: "🚪 Otwarte porty — interpretacja", rows });
@@ -3469,6 +3861,13 @@ const TAKEOVER_HTTP_SIGNATURES: Array<[RegExp, string]> = [
   [/The S3 bucket does not exist|InvalidBucketName/i, "AWS S3 — nieprawidłowy kosz"],
   [/This Heroku app is not available|Application error/i, "Heroku — aplikacja niedostępna"],
   [/There is no such app|Unknown domain/i, "PaaS — aplikacja/domena nieznana"],
+  [/NoSuchBucket|The specified bucket does not exist|Bucket not found/i, "obiekt storage — kosz nie istnieje"],
+  [/Project not found|Deployment not found|The project does not exist|404: NOT_FOUND/i, "PaaS — projekt/wdrożenie nie istnieje"],
+  [/This site can['’]t be reached|Domain is not configured|domain is not verified|No such domain/i, "hosting — domena niepodłączona/niezweryfikowana"],
+  [/Sorry, this shop is currently unavailable|This shop is unavailable/i, "e-commerce — sklep niedostępny"],
+  [/This account has been suspended|Account suspended|site is suspended/i, "hosting — konto zawieszone"],
+  [/Invalid URL|This domain is not served here|domain has not been configured/i, "hosting — domena nieobsługiwana"],
+  [/No website found|website not found|There isn['’]t a website here/i, "hosting — brak witryny"],
 ];
 async function verifyTakeoverHttp(host: string): Promise<{ evidence?: string; title?: string; status?: string }> {
   const text = await jinaText(`https://${host}/`);
@@ -3606,7 +4005,7 @@ async function addSubdomainTakeoverIntel(hostname: string, facts: Facts, out: Ca
     hit.httpTitle = v.title;
     hit.httpStatus = v.status;
     if (v.evidence) {
-      const strong = /NoSuchBucket|GitHub Pages site here|No such app|nothing here, yet|DEPLOYMENT_NOT_FOUND|deployment could not be found|This Heroku app is not available|There is no such app/i.test(v.evidence) || /^(?:404|410)$/.test(v.status || "");
+      const strong = /NoSuchBucket|GitHub Pages site here|No such app|nothing here, yet|DEPLOYMENT_NOT_FOUND|deployment could not be found|This Heroku app is not available|There is no such app|bucket does not exist|Project not found|Deployment not found|account has been suspended|shop is currently unavailable|domain is not verified/i.test(v.evidence);
       hit.takeover = strong ? "confirmed" : "suspected";
     } else if (hit.dangling) hit.takeover = "suspected";
   }
@@ -3697,6 +4096,32 @@ async function addSubdomainTakeoverIntel(hostname: string, facts: Facts, out: Ca
   ]);
   facts.subdomainCount = Math.max(facts.subdomainCount || 0, details.length);
   const cnameCount = details.filter(d => d.cname).length;
+  const chained = details.filter(d => (d.cnameChain || []).length > 1);
+  if (chained.length) rows.push({ k: "Łańcuchy CNAME", v: chained.slice(0, 20).map(d => `${d.host} → ${(d.cnameChain || []).join(" → ")}${d.service ? ` [${d.service}]` : ""}`).join("\n") });
+  const wildcardSuppressed = hits.filter(h => h.wildcard).length;
+  if (facts.wildcardDns || wildcardSuppressed) rows.push({ k: "Wildcard DNS — filtr", v: `Wildcard odpowiada na: ${facts.wildcardDns || "—"}\nOdfiltrowano ${wildcardSuppressed} nazw jako prawdopodobne wildcard (bez CNAME, wskazujące te same IP).` });
+  const candidatesForCheck = [...confirmed, ...dangling, ...serviceCnames].slice(0, 20);
+  if (candidatesForCheck.length) {
+    const cmdLines = candidatesForCheck.map(d => {
+      const target = d.cname || d.host;
+      const cmds = [
+        `dig +short CNAME ${d.host}`,
+        `dig +short A ${d.host}`,
+        `curl -sSIL --max-time 8 https://${d.host}/ | head -n 12`,
+      ];
+      if (d.service) cmds.push(`# sprawdź panel usługi "${d.service}" i czy zasób/nazwa jest zwolniona`);
+      return `${d.host}${d.cname ? ` → ${d.cname}` : ""} (${d.state})\n   ${cmds.join("\n   ")}`;
+    });
+    rows.push({ k: "Weryfikacja ręczna (komendy)", v: cmdLines.join("\n") + `\nCel CNAME do sprawdzenia: ${uniq(candidatesForCheck.map(d => d.cname).filter(Boolean)).slice(0, 10).join(", ") || "—"}` });
+  }
+  const takeoverNext: string[] = [];
+  if (confirmed.length) takeoverNext.push("POTWIERDZONY takeover: natychmiast odzyskaj nazwę/zasób w usłudze hostingowej lub usuń rekord CNAME/DNS; sprawdź logi i czy ktoś nie opublikował treści.");
+  if (dangling.length) takeoverNext.push("Dangling CNAME: zweryfikuj, czy usługa nadal pozwala zarejestrować wskazaną nazwę; jeśli tak — to realne ryzyko przejęcia, usuń rekord lub odzyskaj zasób.");
+  if (serviceCnames.length) takeoverNext.push(`CNAME do usług hostingowych (${serviceCnames.length}): sprawdź własność każdego zasobu w panelu usługi — martwe wpisy są kandydatami do takeover.`);
+  if (nsDelegated.length) takeoverNext.push("Delegacje NS: sprawdź, czy serwery nazw w subdomenie nadal należą do organizacji i nie wygasły; porzucona delegacja pozwala przejąć całą strefę.");
+  if (adminHits.length || nonProdHits.length) takeoverNext.push("Punkty wejścia: panele administracyjne i środowiska nieprodukcyjne powinny być za VPN/allowlistą i wymagać MFA — sprawdź też ich wersje i domyślne dane logowania.");
+  if (!takeoverNext.length) takeoverNext.push("Brak potwierdzonych sygnałów takeover. Regularnie monitoruj CNAME/NS i usuwaj nieużywane rekordy DNS.");
+  rows.push({ k: "Rekomendacje / next steps", v: takeoverNext.join("\n") });
   rows.push({ k: "Podsumowanie", v: `${details.length} realnych subdomen · ${cnameCount} z CNAME · ${serviceCnames.length} wskazuje usługę hostingową · ${dangling.length} dangling · ${confirmed.length} potwierdzonych takeover${facts.wildcardDns ? " · wildcard DNS aktywny" : ""}` });
   rows.push({ k: "Interpretacja", v: "Dangling CNAME to kandydat, nie potwierdzony takeover. Status „POTWIERDZONY” oznacza, że odpowiedź HTTP usługi zawiera sygnaturę braku zasobu (np. NoSuchBucket, brak strony GitHub Pages) — nadal sprawdź, czy nazwa jest zwolniona i czy przejęcie jest możliwe. Delegacja NS wymaga ręcznej weryfikacji." });
   out.push({ title: "⚠️ Subdomeny — takeover / punkty wejścia", rows });
@@ -3877,6 +4302,8 @@ async function addHttpHeadersIntel(hostname: string | undefined, ip: string, fac
   const sriIssues: string[] = [];
   const mixedContent: string[] = [];
   const formFindings: string[] = [];
+  const htmlSecrets: string[] = [];
+  const maskSecret = (s: string) => s.length <= 10 ? `${s.slice(0, 2)}…${s.slice(-2)}` : `${s.slice(0, 5)}…${s.slice(-4)}`;
   if (htmlDoc && pageBody) {
     const parsedHtml = new DOMParser().parseFromString(pageBody, "text/html");
     htmlTitle = parsedHtml.title.replace(/\s+/g, " ").trim().slice(0, 240);
@@ -3981,6 +4408,70 @@ async function addHttpHeadersIntel(hostname: string | undefined, ip: string, fac
     for (const m of pageBody.matchAll(/(?:fetch|axios\.(?:get|post|put|delete)|\.open)\s*\(\s*["'`]([^"'`\s]{2,200})["'`]/gi)) endpointSet.add(m[1]);
     for (const m of pageBody.matchAll(/["'`](\/(?:api|v\d|graphql|rest|admin|internal|auth|oauth|upload|download)\/[^"'`\s<>]{0,160})["'`]/gi)) endpointSet.add(m[1]);
     pageInfo.endpoints = Array.from(endpointSet).slice(0, 40);
+    pageInfo.headings = uniq(Array.from(parsedHtml.querySelectorAll("h1, h2, h3")).map(el => (el.textContent || "").replace(/\s+/g, " ").trim()).filter(Boolean)).slice(0, 20);
+    pageInfo.metaAuthor = metaMap.get("author") || metaMap.get("publisher");
+    pageInfo.metaRefresh = metaMap.get("refresh") || undefined;
+    pageInfo.manifest = parsedHtml.querySelector('link[rel="manifest"]')?.getAttribute("href") || undefined;
+    pageInfo.inlineScripts = Array.from(parsedHtml.querySelectorAll("script")).filter(s => !s.getAttribute("src") && (s.textContent || "").trim().length > 0).length;
+    pageInfo.eventHandlers = Array.from(parsedHtml.querySelectorAll("*")).filter(el => Array.from(el.attributes).some(a => /^on[a-z]+$/i.test(a.name))).length;
+    const allInputs = Array.from(parsedHtml.querySelectorAll("input, textarea, select"));
+    pageInfo.inputs = allInputs.length;
+    pageInfo.hiddenInputs = uniq(Array.from(parsedHtml.querySelectorAll('input[type="hidden"]')).map(i => i.getAttribute("name") || "").filter(Boolean)).slice(0, 30);
+    const jsonLdTypes: string[] = [];
+    for (const script of Array.from(parsedHtml.querySelectorAll('script[type="application/ld+json"]'))) {
+      try {
+        const parsed = JSON.parse(script.textContent || "");
+        const items = Array.isArray(parsed) ? parsed : [parsed];
+        for (const item of items) {
+          const t = item?.["@type"];
+          if (Array.isArray(t)) jsonLdTypes.push(...t.map(String));
+          else if (t) jsonLdTypes.push(String(t));
+        }
+      } catch { /* malformed JSON-LD */ }
+    }
+    pageInfo.jsonLdTypes = uniq(jsonLdTypes).slice(0, 20);
+    const extScriptHosts = new Set<string>();
+    for (const s of Array.from(parsedHtml.querySelectorAll("script[src]"))) {
+      const src = s.getAttribute("src") || "";
+      const abs = absolute(src);
+      if (!abs) continue;
+      try {
+        const u = new URL(abs);
+        if (!isInternalUrl(abs)) extScriptHosts.add(u.hostname.toLowerCase());
+      } catch { /* ignore */ }
+    }
+    pageInfo.externalScriptHosts = Array.from(extScriptHosts).sort().slice(0, 30);
+    const sourceMaps = uniq(pageBody.match(/sourceMappingURL=([^\s*"']+)/g) || []).slice(0, 15);
+    pageInfo.sourceMaps = sourceMaps;
+    const secretPatterns: Array<[RegExp, string]> = [
+      [/AKIA[0-9A-Z]{16}/g, "AWS Access Key ID"],
+      [/ASIA[0-9A-Z]{16}/g, "AWS STS Access Key ID"],
+      [/AIza[0-9A-Za-z_-]{35}/g, "Google API key"],
+      [/gh[pousr]_[A-Za-z0-9]{36,}/g, "GitHub token"],
+      [/xox[baprs]-[A-Za-z0-9-]{10,}/g, "Slack token"],
+      [/sk_live_[0-9A-Za-z]{16,}/g, "Stripe live secret key"],
+      [/sk_test_[0-9A-Za-z]{16,}/g, "Stripe test secret key"],
+      [/eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/g, "JWT token"],
+      [/-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----/g, "klucz prywatny"],
+      [/mongodb(?:\+srv)?:\/\/[^\s"'<>]{10,}/gi, "connection string MongoDB"],
+      [/postgres(?:ql)?:\/\/[^\s"'<>]{10,}/gi, "connection string PostgreSQL"],
+      [/mysql:\/\/[^\s"'<>]{10,}/gi, "connection string MySQL"],
+      [/redis:\/\/[^\s"'<>]{8,}/gi, "connection string Redis"],
+    ];
+    for (const [re, label] of secretPatterns) {
+      for (const match of pageBody.matchAll(re)) {
+        const value = String(match[0]);
+        if (htmlSecrets.length >= 20) break;
+        htmlSecrets.push(`${label}: ${maskSecret(value)}`);
+      }
+    }
+    const genericSecret = /(?:api[_-]?key|secret[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|password)\s*[:=]\s*["'`]([A-Za-z0-9_\-./+]{12,})["'`]/gi;
+    for (const match of pageBody.matchAll(genericSecret)) {
+      if (htmlSecrets.length >= 25) break;
+      const token = String(match[1] || "");
+      if (htmlSecrets.some(s => s.includes(maskSecret(token)))) continue;
+      htmlSecrets.push(`potencjalny sekret w kodzie (${match[0].split(/[:=]/)[0].trim()}): ${maskSecret(token)}`);
+    }
     const assetRefs = pageInfo.assets.join("\n");
     const fingerprintText = `${pageBody.slice(0, 65_536)}\n${assetRefs}`;
     const htmlFingerprints: Array<[RegExp, string, string, RegExp?]> = [
@@ -4039,6 +4530,16 @@ async function addHttpHeadersIntel(hostname: string | undefined, ip: string, fac
   facts.sriIssues = sriIssues.length ? sriIssues.slice(0, 20) : undefined;
   facts.mixedContent = mixedContent.length ? uniq(mixedContent) : undefined;
   facts.formFindings = formFindings.length ? formFindings : undefined;
+  facts.htmlSecrets = htmlSecrets.length ? uniq(htmlSecrets) : undefined;
+  const metaExtra = [
+    pageInfo.metaAuthor && `author: ${pageInfo.metaAuthor}`,
+    pageInfo.metaRefresh && `meta refresh: ${pageInfo.metaRefresh}`,
+    pageInfo.manifest && `manifest: ${pageInfo.manifest}`,
+    pageInfo.jsonLdTypes?.length && `JSON-LD: ${pageInfo.jsonLdTypes.join(", ")}`,
+    pageInfo.inlineScripts ? `skrypty inline: ${pageInfo.inlineScripts}` : "",
+    pageInfo.eventHandlers ? `atrybuty on* (inline event handlers): ${pageInfo.eventHandlers}` : "",
+  ].filter(Boolean) as string[];
+  facts.htmlMetaExtra = metaExtra.length ? metaExtra : undefined;
   const cacheControl = values("cache-control").join(" · ");
   facts.cacheControl = cacheControl || undefined;
   const xRobots = values("x-robots-tag").join(" · ");
@@ -4306,6 +4807,15 @@ async function addHttpHeadersIntel(hostname: string | undefined, ip: string, fac
       const linkHosts = uniq(pi.externalLinks.map(link => { try { return new URL(link).hostname; } catch { return ""; } }).filter(Boolean));
       rows.push({ k: "Linki zewnętrzne (hosty)", v: `${pi.externalLinks.length} linków · ${linkHosts.length} hostów\n${linkHosts.slice(0, 20).join(", ")}` });
     }
+    if (pi.headings?.length) rows.push({ k: "Nagłówki treści (H1–H3)", v: pi.headings.join(" · ") });
+    if (pi.jsonLdTypes?.length) rows.push({ k: "Dane strukturalne (JSON-LD)", v: `${pi.jsonLdTypes.join(", ")}\nTypy schema.org ujawniają charakter strony (organizacja, produkt, artykuł, aplikacja) i bywają źródłem nazw/domen.` });
+    if (pi.metaAuthor) rows.push({ k: "Autor / wydawca (meta)", v: pi.metaAuthor });
+    if (pi.metaRefresh) rows.push({ k: "Meta refresh", v: `${pi.metaRefresh}${/url=/i.test(pi.metaRefresh) ? " · przekierowanie po stronie klienta — sprawdź cel" : ""}` });
+    if (pi.manifest) rows.push({ k: "Manifest PWA", v: pi.manifest });
+    if (pi.inputs) rows.push({ k: "Pola formularzy", v: `${pi.inputs} pól${pi.hiddenInputs?.length ? ` · ukryte (${pi.hiddenInputs.length}): ${pi.hiddenInputs.slice(0, 20).join(", ")}` : ""}${pi.inlineScripts ? `\nskrypty inline: ${pi.inlineScripts}` : ""}${pi.eventHandlers ? ` · inline event handlers: ${pi.eventHandlers}` : ""}` });
+    if (pi.sourceMaps?.length) rows.push({ k: "Source maps / debug", v: `⚠️ Ujawnione sourceMappingURL (${pi.sourceMaps.length}):\n${pi.sourceMaps.join("\n")}\nMapy źródłowe mogą ujawniać oryginalny kod, nazwy plików i komentarze. Usuń je z produkcji.` });
+    if (pi.externalScriptHosts?.length) rows.push({ k: "Zewnętrzne hosty skryptów", v: `${pi.externalScriptHosts.length}: ${pi.externalScriptHosts.join(", ")}\nKażdy zewnętrzny host to zaufanie do dostawcy — wymagaj SRI lub hostuj skrypty lokalnie.` });
+    if (facts.htmlSecrets?.length) rows.push({ k: "🔑 Potencjalne sekrety / tokeny w HTML", v: `⚠️ Znaleziono ${facts.htmlSecrets.length} podejrzanych wartości (zredagowane):\n${facts.htmlSecrets.join("\n")}\nTraktuj jako trop do ręcznej weryfikacji — część może być publicznymi identyfikatorami. Jeśli to prawdziwe sekrety: natychmiast rotuj klucze i usuń je z kodu.` });
   }
   const headerTech = (facts.technologies || []).filter(tech => (tech.source || "").split(" · ").some(source => /^(?:server|x-|via|alt-svc|Nazwa cookie:|Banner HTTP|HTML)/i.test(source)));
   if (headerTech.length) rows.push({ k: "Wykryte aplikacje / komponenty", v: uniq(headerTech.map(tech => `${tech.name}${tech.version ? ` ${tech.version}` : " · wersji nie ujawniono"} · ${tech.source}`)).slice(0, 25).join("\n") });
@@ -4351,8 +4861,15 @@ async function addHttpHeadersIntel(hostname: string | undefined, ip: string, fac
     rows.push({ k: "HSTS — analiza", v: `${hstsValue}${!secureProbe ? " · odebrano po HTTP, ta odpowiedź nie ustanawia HSTS" : ""}${hstsDays !== undefined ? ` · ≈ ${hstsDays} dni` : ""} · ${/includeSubDomains/i.test(hstsValue) ? "obejmuje subdomeny" : "nie obejmuje subdomen"} · ${/preload/i.test(hstsValue) ? "preload" : "brak preload"}` });
   }
   if (permissionsFeatures.length) rows.push({ k: "Permissions-Policy — funkcje", v: permissionsFeatures.slice(0, 30).join("\n") });
-  if (cookies.length) rows.push({ k: "Cookies (wartości ukryte)", v: cookieSummaries.slice(0, 20).join("\n") });
-  else rows.push({ k: "Cookies", v: "cors.dev nie udostępnia nagłówka Set-Cookie, więc flag Secure / HttpOnly / SameSite nie można ocenić z tego źródła." });
+  if (cookies.length) {
+    const persistent = cookieSummaries.filter(line => /Max-Age=|Expires=/.test(line)).length;
+    const insecure = cookieSummaries.filter(line => !/Secure/.test(line)).length;
+    const noHttpOnly = cookieSummaries.filter(line => !/HttpOnly/.test(line)).length;
+    const noSameSite = cookieSummaries.filter(line => !/SameSite=/.test(line)).length;
+    const prefixes = cookieSummaries.filter(line => /__Secure-|__Host-|__Http-/i.test(line)).length;
+    rows.push({ k: "Cookies — przegląd", v: `${cookies.length} cookies · sesyjne: ${cookies.length - persistent} · trwałe: ${persistent}\nbez Secure: ${insecure} · bez HttpOnly: ${noHttpOnly} · bez SameSite: ${noSameSite} · z prefiksem bezpieczeństwa: ${prefixes}` });
+    rows.push({ k: "Cookies (wartości ukryte)", v: cookieSummaries.slice(0, 25).join("\n") });
+  } else rows.push({ k: "Cookies", v: "cors.dev nie udostępnia nagłówka Set-Cookie, więc flag Secure / HttpOnly / SameSite nie można ocenić z tego źródła." });
   if (cookieIssues.length) rows.push({ k: "Problemy cookie", v: cookieIssues.slice(0, 20).join("\n") });
   const displayHeaders = Object.keys(headers).sort().map(key => key === "set-cookie"
     ? cookies.map(cookie => {
@@ -4875,6 +5392,33 @@ function addTechnologiesCard(facts: Facts, out: Card[]): void {
     cpeMappings.push(`${tech.name} ${tech.version} → ${cpe}\n   ${linkHtml(`https://nvd.nist.gov/vuln/search/results?query=${encodeURIComponent(query)}&search_type=all`, "NVD — szukaj CVE")} · ${linkHtml(`https://www.cve.org/CVERecord/SearchResults?query=${encodeURIComponent(query)}`, "CVE.org")}`);
   }
   if (cpeMappings.length) rows.push({ k: "CPE → NVD (weryfikacja CVE)", v: `${uniq(cpeMappings).join("\n")}\nMapowanie CPE jest heurystyczne (nazwa → vendor:product); wersję trzeba potwierdzić, zanim uznasz CVE za dotyczące celu.`, html: true });
+  const techCveLines: string[] = [];
+  for (const group of byName.values()) {
+    const tech = group.find(t => t.version);
+    if (!tech?.version) continue;
+    const pair = TECH_TO_CPE[tech.name.toLowerCase()];
+    if (!pair) continue;
+    const [vendor, product] = pair.split(":");
+    const prefix = `cpe:2.3:a:${vendor}:${product}:`;
+    const entries = Object.entries(facts.cpeCves || {}).filter(([key]) => key.startsWith(prefix));
+    const ids = uniq(entries.flatMap(([, list]) => list));
+    techCveLines.push(`${tech.name} ${tech.version}${ids.length ? ` — ${ids.length} CVE: ${ids.slice(0, 10).join(", ")}${ids.length > 10 ? " …" : ""}` : " — brak dopasowań CPE/CVE w tej sesji"}\n   ${linkHtml(`https://nvd.nist.gov/vuln/search/results?query=${encodeURIComponent(`${tech.name} ${tech.version}`)}&search_type=all`, "NVD")} · ${linkHtml(`https://www.cve.org/CVERecord/SearchResults?query=${encodeURIComponent(`${tech.name} ${tech.version}`)}`, "CVE.org")} · ${linkHtml(`https://www.exploit-db.com/search?q=${encodeURIComponent(tech.name)}`, "Exploit-DB")}`);
+  }
+  if (techCveLines.length) rows.push({ k: "Technologie ↔ CVE (mapowanie CPE)", v: `${uniq(techCveLines).join("\n")}\nPuste dopasowanie nie oznacza braku podatności — NVD może nie mieć wpisu lub wersja może być błędnie wykryta.`, html: true });
+  const layers: Array<[string, string[]]> = [
+    ["Edge / CDN / WAF", ["CDN / edge", "WAF / CDN", "Hosting", "Hosting / CDN", "Hosting / platforma"]],
+    ["Serwer / runtime", ["Serwer WWW", "Serwer WWW / .NET", "Serwer WWW / cache", "Aplikacja / WSGI", "Aplikacja / ASGI", "Język / runtime", "Framework .NET", "Framework Ruby", "Framework Python", "Framework PHP", "Framework Node.js"]],
+    ["CMS / platforma / e-commerce", ["CMS", "CMS / headless", "Platforma e-commerce", "Platforma", "Wtyczka WordPress", "Motyw WordPress"]],
+    ["Frontend / biblioteki", ["Framework JS", "Biblioteka JS", "Biblioteka CSS", "Narzędzie frontend", "Wizualizacja"]],
+    ["Analityka / marketing / płatności", ["Analityka", "Analityka / tag manager", "Reklama", "Reklama / konwersje", "Marketing / CRM", "Płatności", "Obsługa klienta", "Monitoring", "Monitoring błędów", "Zgody cookies"]],
+  ];
+  const layerLines = layers.map(([label, cats]) => {
+    const names = uniq(techs.filter(t => cats.includes(t.category || "")).map(fmt));
+    return names.length ? `${label} (${names.length}): ${names.slice(0, 18).join(", ")}${names.length > 18 ? " …" : ""}` : "";
+  }).filter(Boolean);
+  if (layerLines.length) rows.push({ k: "Stos technologiczny wg warstw", v: layerLines.join("\n") });
+  const attackTech = uniq(techs.filter(t => ["Serwer WWW", "CMS", "Platforma e-commerce", "Framework PHP", "Framework .NET", "Framework JS", "Język / runtime", "Aplikacja / Java", "Aplikacja / Python", "Aplikacja / WSGI", "Aplikacja / ASGI"].includes(t.category || "") || /wordpress|drupal|joomla|magento|tomcat|jenkins|gitlab|exchange|sharepoint/i.test(t.name)).map(t => `${t.name}${t.version ? ` ${t.version}` : ""}`));
+  if (attackTech.length) rows.push({ k: "🎯 Technologie o największym znaczeniu dla ataku", v: `${attackTech.slice(0, 30).join(", ")}${attackTech.length > 30 ? " …" : ""}\nNajpierw potwierdź wersje tych komponentów (banner + plik readme/changelog), potem sprawdź CVE/EOL i dopiero testuj nieinwazyjnie.` });
   const verificationOrder = [
     "1. Potwierdź produkt i wersję drugim źródłem (nagłówek + HTML/cookie/plik readme).",
     "2. Sprawdź, czy wersja nie jest ukryta/zafałszowana przez WAF lub proxy.",
@@ -4945,6 +5489,8 @@ function buildSummary(f: Facts): Card | null {
   add("Ryzyko", riskBits.join(" · "));
   add("Blacklisty", f.dnsblListed?.length ? `🔴 ${f.dnsblListed.length} (${f.dnsblListed.slice(0, 3).join(", ")}${f.dnsblListed.length > 3 ? "…" : ""})` : "✅ brak");
   add("Indeks DNSBL", f.dnsblScore !== undefined ? `${f.dnsblScore}/100 (0 = brak wpisów, 100 = bardzo wysokie ryzyko)` : undefined);
+  add("DNSBL — wpisy z kodami", f.dnsblListedDetails?.length ? f.dnsblListedDetails.slice(0, 5).map(d => `${d.target} → ${d.name}${d.codes.length ? ` [${d.codes.join(",")}]` : ""}`).join(" · ") : undefined);
+  add("DNSBL — zalecenia", f.dnsblAdvice?.length ? f.dnsblAdvice.slice(0, 3).join(" ") : undefined);
   const confirmedTakeover = (f.takeoverDetails || []).filter(d => d.state === "confirmed");
   add("Takeover", confirmedTakeover.length ? `🔴 potwierdzony: ${confirmedTakeover.map(d => d.host).join(", ")}` : f.takeoverDetails?.some(d => d.state === "dangling") ? `🟠 kandydaci: ${f.takeoverDetails.filter(d => d.state === "dangling").length}` : f.takeoverDetails?.length ? "✅ brak sygnałów" : undefined);
   add("Powierzchnia ataku", f.surfaceScore !== undefined ? `${f.surfaceScore}/100 · ocena ${f.surfaceGrade || surfaceGradeOf(f.surfaceScore).grade} (${surfaceGradeOf(f.surfaceScore).label})` : undefined);
@@ -4972,6 +5518,8 @@ function buildSummary(f: Facts): Card | null {
   add("WAF (sygnał)", f.waf);
   add("Security headers", f.securityScore !== undefined ? `${f.securityScore}% · ocena ${securityGrade(f.securityScore).grade} (${(f.securityHeadersFound || []).length}/${f.securityHeaderCount || 0})${f.securityHeadersMissing?.length ? ` · brak: ${f.securityHeadersMissing.slice(0, 4).join(", ")}` : ""}` : undefined);
   add("Flagi cookie", f.cookieIssues?.length ? `⚠️ ${f.cookieIssues.slice(0, 4).join(" · ")}` : undefined);
+  add("Sekrety w HTML", f.htmlSecrets?.length ? `⚠️ ${f.htmlSecrets.length} potencjalnych (${f.htmlSecrets.slice(0, 3).join(" · ")}${f.htmlSecrets.length > 3 ? " …" : ""})` : undefined);
+  add("Source maps", f.pageInfo?.sourceMaps?.length ? `${f.pageInfo.sourceMaps.length}: ${f.pageInfo.sourceMaps.slice(0, 3).join(", ")}` : undefined);
   add("SRI / mixed content", [f.sriIssues?.length ? `⚠️ SRI: ${f.sriIssues.length} hostów bez integrity` : "", f.mixedContent?.length ? `⚠️ mixed content: ${f.mixedContent.length}` : ""].filter(Boolean).join(" · ") || undefined);
   add("Formularze / cache", [f.pageInfo?.forms ? `${f.pageInfo.forms} formularzy${f.pageInfo.passwordForms ? ` (${f.pageInfo.passwordForms} z hasłem)` : ""}` : "", f.passwordFormCacheIssue ? "⚠️ hasła bez no-store/private" : ""].filter(Boolean).join(" · ") || undefined);
   add("Cache-Control", f.cacheControl);
@@ -5007,6 +5555,18 @@ function buildSummary(f: Facts): Card | null {
   add("Nagłówki — ujawnienia", f.infoDisclosure?.length ? f.infoDisclosure.slice(0, 6).join(" · ") : undefined);
   add("CORS", f.corsIssues?.length ? `⚠️ ${f.corsIssues.slice(0, 4).join(" · ")}` : f.corsEnabled ? "nagłówki CORS obecne" : undefined);
   add("OTX — malware / adwersarze", [f.otxMalware?.length ? `malware: ${f.otxMalware.slice(0, 10).join(", ")}` : "", f.otxAdversaries?.length ? `adwersarze: ${f.otxAdversaries.slice(0, 10).join(", ")}` : ""].filter(Boolean).join(" · ") || undefined);
+  add("OTX — zakres danych", [
+    f.otxPassiveCount ? `passive DNS: ${f.otxPassiveCount}` : "",
+    f.otxUrlCount ? `URL: ${f.otxUrlCount}` : "",
+    f.otxMalwareCount ? `malware: ${f.otxMalwareCount}` : "",
+  ].filter(Boolean).join(" · ") || undefined);
+  add("OTX — autorzy pulsów", f.otxAuthors?.length ? f.otxAuthors.slice(0, 10).join(", ") : undefined);
+  add("OTX — kraje / branże", [
+    f.otxCountries?.length ? `kraje: ${f.otxCountries.slice(0, 8).join(", ")}` : "",
+    f.otxIndustries?.length ? `branże: ${f.otxIndustries.slice(0, 6).join(", ")}` : "",
+  ].filter(Boolean).join(" · ") || undefined);
+  add("BGP — okresy ogłaszania", f.bgpOriginTimeline?.length ? `${f.bgpOriginTimeline.length} okresów: ${f.bgpOriginTimeline.slice(0, 5).map(e => `${e.prefix}@${e.origin}`).join(", ")}` : undefined);
+  add("BGP — originy w LG", f.bgpLgOrigins?.length ? f.bgpLgOrigins.join(", ") : undefined);
   add("PeeringDB IX / facility", f.peeringIx !== undefined || f.peeringFac !== undefined ? `${f.peeringIx ?? "—"} / ${f.peeringFac ?? "—"}` : undefined);
   add("Subdomeny", f.subdomainCount);
   add("Ryzyko subdomen", f.subdomainRisk ? `${f.subdomainRisk.score}/100 · ${f.subdomainRisk.label}` : undefined);
@@ -5056,6 +5616,14 @@ function computeSurfaceScore(f: Facts): void {
   if (/^invalid/i.test(f.rpkiStatus || "")) score += 8;
   const riskyForm = (f.formFindings || []).filter(line => /GET|CSRF|action po HTTP|hasło w query/i.test(line));
   if (riskyForm.length) score += Math.min(5, riskyForm.length * 2);
+  if (f.htmlSecrets?.length) score += Math.min(16, 6 + f.htmlSecrets.length * 2);
+  if (f.pageInfo?.sourceMaps?.length) score += Math.min(4, f.pageInfo.sourceMaps.length);
+  if ((f.otxMalwareCount || 0) > 0 || (f.otxUrlCount || 0) > 0) score += Math.min(8, Math.ceil(((f.otxMalwareCount || 0) + (f.otxUrlCount || 0)) / 5));
+  const originSet = new Set((f.bgpOriginTimeline || []).map(e => e.origin));
+  if (originSet.size > 1 || (f.bgpOriginTimeline || []).length > 1) score += Math.min(8, Math.max(2, originSet.size));
+  const lgSet = uniq([...(f.bgpLgOrigins || []), ...(f.bgpOrigins || [])].filter(Boolean));
+  if (lgSet.length > 1) score += 4;
+  if (f.dnsblListedDetails?.length) score += Math.min(8, f.dnsblListedDetails.length * 2);
   score = Math.max(0, Math.min(100, Math.round(score)));
   f.surfaceScore = score;
   f.surfaceGrade = surfaceGradeOf(score).grade;
@@ -5082,7 +5650,11 @@ function buildPriorities(f: Facts): Card | null {
   if (criticalPorts.length) add("critical", "Krytycznie ryzykowne usługi", criticalPorts.map(p => `${portLabel(p.port)}${p.product ? ` (${p.product}${p.version ? ` ${p.version}` : ""})` : ""}`).join(", "), "Zablokuj publiczny dostęp lub dodaj uwierzytelnianie/VPN; sprawdź konfigurację i wersję usługi.");
   if (highPorts.length) add("high", "Wysokie ryzyko ekspozycji portów", highPorts.map(p => portLabel(p.port)).join(", "), "Ogranicz dostęp do zaufanych adresów i zweryfikuj, czy usługa musi być publiczna.");
   if (f.riskyServices?.length && !criticalPorts.length && !highPorts.length) add("high", "Ryzykowne usługi", f.riskyServices.join(", "), "Sprawdź, czy usługi muszą być wystawione publicznie.");
-  if (f.dnsblListed?.length) add("high", "Obecność na blacklistach", `${f.dnsblListed.length} list: ${f.dnsblListed.slice(0, 8).join(", ")}${f.dnsblScore !== undefined ? ` · indeks ${f.dnsblScore}/100` : ""}`, "Sprawdź reputację nadawcy i skrzynki; po naprawie przyczyny złóż wniosek o usunięcie.");
+  if (f.dnsblListed?.length) {
+    const detailLines = (f.dnsblListedDetails || []).slice(0, 8).map(d => `${d.kind} ${d.target} — ${d.name}${d.codes.length ? ` (kody: ${d.codes.join(", ")}${d.meanings.length ? ` — ${d.meanings.join("; ")}` : ""})` : ""}`);
+    const detail = detailLines.length ? detailLines.join("\n") : `${f.dnsblListed.length} list: ${f.dnsblListed.slice(0, 8).join(", ")}`;
+    add("high", "Obecność na blacklistach", `${detail}${f.dnsblScore !== undefined ? `\nIndeks DNSBL: ${f.dnsblScore}/100` : ""}`, f.dnsblAdvice?.length ? f.dnsblAdvice.slice(0, 4).join(" ") : "Sprawdź reputację nadawcy i skrzynki; po naprawie przyczyny złóż wniosek o usunięcie.");
+  }
   else if ((f.dnsblScore || 0) >= 30) add("medium", "Wysoki indeks DNSBL", `${f.dnsblScore}/100 mimo braku wpisów w zwróconym zestawie`, "Niektóre listy blokują publiczne resolvery — zweryfikuj reputację przez własny resolver lub panel operatora.");
   if (f.corsIssues?.length) add("high", "Problemy CORS", f.corsIssues.slice(0, 6).join("\n"), "Ogranicz Access-Control-Allow-Origin do zaufanych źródeł; nie łącz wildcard z credentials.");
   if ((f.infoDisclosure?.length || 0) >= 3) add("low", "Nagłówki ujawniają informacje", f.infoDisclosure!.slice(0, 6).join("\n"), "Ukryj wersje i hosty wewnętrzne w nagłówkach produkcyjnych (Server, X-Powered-By, X-Debug-Token).");
@@ -5091,11 +5663,27 @@ function buildPriorities(f: Facts): Card | null {
   if (f.mixedContent?.length) add("medium", "Mixed content na stronie HTTPS", `${f.mixedContent.length} zasobów/łączy HTTP: ${f.mixedContent.slice(0, 8).join(", ")}`, "Przenieś wszystkie zasoby na HTTPS; przeglądarki mogą blokować aktywne zasoby HTTP.");
   if (f.sriIssues?.length) add("low", "Brak SRI dla zasobów zewnętrznych", `Hosty bez integrity: ${f.sriIssues.slice(0, 8).join(", ")}`, "Dodaj integrity + crossorigin dla krytycznych bibliotek CDN lub hostuj je lokalnie.");
   if (f.passwordFormCacheIssue) add("high", "Pola hasła bez no-store/private", f.passwordFormCacheIssue, "Ustaw Cache-Control: no-store (lub private, no-store) dla stron logowania i odpowiedzi zawierających dane uwierzytelniające.");
+  if (f.htmlSecrets?.length) add(f.htmlSecrets.length >= 3 ? "critical" : "high", "Potencjalne sekrety / tokeny w HTML", `${f.htmlSecrets.length} podejrzanych wartości (zredagowane):\n${f.htmlSecrets.slice(0, 8).join("\n")}${f.htmlSecrets.length > 8 ? "\n…" : ""}`, "Zweryfikuj każdą wartość ręcznie; jeśli to prawdziwe klucze — natychmiast rotuj i usuń je z kodu oraz historii repozytorium.");
+  if (f.pageInfo?.sourceMaps?.length) add("low", "Source maps ujawnione publicznie", f.pageInfo.sourceMaps.slice(0, 6).join("\n"), "Wyłącz publikację map źródeł na produkcji (albo chroń je), aby utrudnić odtworzenie kodu aplikacji.");
   const riskyForm = (f.formFindings || []).filter(line => /GET|CSRF|action po HTTP|hasło w query/i.test(line));
   if (riskyForm.length) add(riskyForm.some(line => /POST|GET/i.test(line) && /hasło|password/i.test(line)) ? "high" : "medium", "Formularze — metoda / CSRF / cache", riskyForm.slice(0, 6).join("\n"), "Wymuś POST + HTTPS dla formularzy z hasłem, dodaj token CSRF i walidację po stronie serwera; nie loguj danych z query string.");
   if (f.bgpVisibility6 && f.bgpVisibility6.fullTable > 0 && f.bgpVisibility6.notSeeing / f.bgpVisibility6.fullTable > 0.2) add("low", "Niska widoczność IPv6 w RIS", `${f.bgpVisibility6.notSeeing}/${f.bgpVisibility6.fullTable} peerów nie widzi prefiksu IPv6`, "Sprawdź ogłaszanie i filtry IPv6, jeśli prefiks powinien być globalnie widoczny.");
   if (f.bgpVisibility && f.bgpVisibility.fullTable > 0 && f.bgpVisibility.notSeeing / f.bgpVisibility.fullTable > 0.2) add("medium", "Niska widoczność BGP w RIS", `${f.bgpVisibility.notSeeing}/${f.bgpVisibility.fullTable} peerów nie widzi prefiksu (${f.bgpVisibility.probes} probe’ów)`, "Sprawdź, czy prefiks jest poprawnie ogłaszany i filtrowany; krótki zasięg może być celowy (anycast/CDN).");
   if ((f.bgpRecent?.total || 0) > 100) add("low", "Duża liczba zmian BGP", `${f.bgpRecent!.announce} ogłoszeń · ${f.bgpRecent!.withdraw} wycofań w ~2 dni`, "Flapping lub częste zmiany mogą wskazywać niestabilność routingu; skoreluj z kartą RIPEstat.");
+  const originTimeline = f.bgpOriginTimeline || [];
+  const originTimelineSet = uniq(originTimeline.map(e => e.origin));
+  if (originTimelineSet.length > 1) add("medium", "Zmiany originu BGP w historii", `Historycznie ogłaszane originy: ${originTimelineSet.join(", ")} (${originTimeline.length} okresów)`, "Zweryfikuj, czy zmiany originu były planowaną migracją; nieoczekiwana zmiana może wskazywać błąd lub przejęcie prefiksu.");
+  else if (originTimeline.length > 1) add("low", "Wiele okresów ogłaszania BGP", `${originTimeline.length} okresów dla originu ${originTimelineSet[0] || "?"}`, "Sprawdź, czy przerwy w ogłaszaniu prefiksu były zamierzone (maintenance/withdraw).");
+  const bgpOriginsLg = uniq((f.bgpLgOrigins || []).filter(Boolean));
+  const bgpOriginsHist = uniq((f.bgpOrigins || []).filter(Boolean));
+  if (bgpOriginsLg.length && bgpOriginsHist.length && !bgpOriginsLg.some(o => bgpOriginsHist.includes(o))) add("medium", "Niezgodność originu BGP (LG vs historia)", `LG: ${bgpOriginsLg.join(", ")} · historia: ${bgpOriginsHist.join(", ")}`, "Porównaj aktualne ogłoszenia w looking glass z historią RIS; rozbieżność może oznaczać zmianę trasy lub przejęcie.");
+  if ((f.otxMalwareCount || 0) > 0 || (f.otxUrlCount || 0) > 0) {
+    const bits: string[] = [];
+    if (f.otxMalwareCount) bits.push(`${f.otxMalwareCount} próbek malware`);
+    if (f.otxUrlCount) bits.push(`${f.otxUrlCount} URL-i w pulsach`);
+    if (f.otxAuthors?.length) bits.push(`autorzy: ${f.otxAuthors.slice(0, 5).join(", ")}`);
+    add((f.otxMalwareCount || 0) > 10 ? "high" : "medium", "AlienVault OTX — powiązania zagrożeń", bits.join(" · "), "Przejrzyj pulsy i próbki w OTX, skoreluj z logami; pamiętaj, że wpisy mogą dotyczyć współdzielonego IP/hostingu (false positive).");
+  }
   if (f.torRelay) add("high", "Węzeł Tor", f.torRelay, "Zweryfikuj, czy to oczekiwana rola hosta; ruch może być blokowany przez usługi i WAF.");
   if ((f.spamAppears || 0) > 0) add("medium", "StopForumSpam", `${f.spamAppears} zgłoszeń spam${f.spamFrequency ? ` · częstotliwość ${f.spamFrequency}` : ""}`, "Sprawdź logi rejestracji/kontaktu i zabezpiecz formularze.");
   if (f.openAdminPanels?.length) add("high", "Publiczne panele administracyjne", f.openAdminPanels.slice(0, 20).join(", "), "Ogranicz dostęp (VPN/IP allowlist), włącz MFA i sprawdź domyślne dane logowania.");
@@ -5224,7 +5812,18 @@ function buildAttackSurface(f: Facts): Card | null {
     if (pi.emails.length) web.push(`E-maile w HTML: ${pi.emails.slice(0, 10).join(", ")}`);
     if (pi.endpoints.length) web.push(`Endpointy/API z JS (${pi.endpoints.length}): ${pi.endpoints.slice(0, 12).join(", ")}`);
     if (pi.assets.length) web.push(`Zasoby JS/CSS: ${pi.assets.length}`);
+    if (pi.headings?.length) web.push(`Nagłówki H1–H3: ${pi.headings.slice(0, 8).join(" | ")}`);
+    if (pi.jsonLdTypes?.length) web.push(`JSON-LD (typy): ${pi.jsonLdTypes.slice(0, 10).join(", ")}`);
+    if (pi.metaAuthor) web.push(`Meta autor: ${pi.metaAuthor}`);
+    if (pi.manifest) web.push(`Manifest: ${pi.manifest}`);
+    if (pi.inputs) web.push(`Pola formularzy: ${pi.inputs}${pi.hiddenInputs?.length ? ` · ukryte: ${pi.hiddenInputs.slice(0, 12).join(", ")}` : ""}`);
+    if (pi.inlineScripts || pi.eventHandlers) web.push(`Skrypty inline: ${pi.inlineScripts || 0} · handlery zdarzeń: ${pi.eventHandlers || 0}`);
+    if (pi.externalScriptHosts?.length) web.push(`Hosty skryptów zewnętrznych: ${pi.externalScriptHosts.slice(0, 12).join(", ")}`);
+    if (pi.sourceMaps?.length) web.push(`Source maps: ⚠️ ${pi.sourceMaps.length} — ${pi.sourceMaps.slice(0, 8).join(", ")}`);
+    if (pi.metaRefresh) web.push(`Meta refresh: ${pi.metaRefresh}`);
   }
+  if (f.htmlMetaExtra?.length) web.push(`Dodatkowe meta: ${f.htmlMetaExtra.slice(0, 10).join(" · ")}`);
+  if (f.htmlSecrets?.length) web.push(`🔑 Potencjalne sekrety/tokeny w HTML (${f.htmlSecrets.length}, zredagowane):\n${f.htmlSecrets.slice(0, 10).join("\n")}${f.htmlSecrets.length > 10 ? "\n…" : ""}`);
   const versions = uniq((f.technologies || []).filter(t => t.version).map(t => `${t.name} ${t.version}`));
   if (versions.length) web.push(`Wersje aplikacji: ${versions.slice(0, 30).join(", ")}${versions.length > 30 ? " …" : ""}`);
   if (f.externalLinks?.length) {
@@ -5293,7 +5892,13 @@ function buildAttackSurface(f: Facts): Card | null {
   if (f.otxFalsePositive?.length) osint.push(`OTX false positive: ${f.otxFalsePositive.join(" · ")}`);
   if (f.otxTypeCounts && Object.keys(f.otxTypeCounts).length) osint.push(`OTX typy IOC: ${Object.entries(f.otxTypeCounts).sort((a, b) => b[1] - a[1]).slice(0, 10).map(([t, n]) => `${t}: ${n}`).join(" · ")}`);
   if (f.otxPulseRange) osint.push(`OTX zakres pulsów: ${f.otxPulseRange}`);
-  if (f.dnsblListed?.length) osint.push(`DNSBL: 🔴 ${f.dnsblListed.join(", ")}${f.dnsblScore !== undefined ? ` · indeks ${f.dnsblScore}/100` : ""}`);
+  if (f.otxPassiveCount || f.otxUrlCount || f.otxMalwareCount) osint.push(`OTX zakres danych: ${[f.otxPassiveCount ? `passive DNS ${f.otxPassiveCount}` : "", f.otxUrlCount ? `URL ${f.otxUrlCount}` : "", f.otxMalwareCount ? `malware ${f.otxMalwareCount}` : ""].filter(Boolean).join(" · ")}`);
+  if (f.otxAuthors?.length) osint.push(`OTX autorzy pulsów: ${f.otxAuthors.slice(0, 12).join(", ")}`);
+  if (f.otxCountries?.length || f.otxIndustries?.length) osint.push(`OTX kontekst: ${[f.otxCountries?.length ? `kraje ${f.otxCountries.slice(0, 8).join(", ")}` : "", f.otxIndustries?.length ? `branże ${f.otxIndustries.slice(0, 6).join(", ")}` : ""].filter(Boolean).join(" · ")}`);
+  if (f.dnsblListed?.length) {
+    const detailLines = (f.dnsblListedDetails || []).slice(0, 10).map(d => `${d.kind} ${d.target} — ${d.name}${d.codes.length ? ` [kody: ${d.codes.join(", ")}]` : ""}${d.meanings.length ? ` — ${d.meanings.join("; ")}` : ""}`);
+    osint.push(`DNSBL: 🔴 ${f.dnsblListed.join(", ")}${f.dnsblScore !== undefined ? ` · indeks ${f.dnsblScore}/100` : ""}${detailLines.length ? `\n${detailLines.join("\n")}` : ""}${f.dnsblAdvice?.length ? `\n→ ${f.dnsblAdvice.slice(0, 3).join(" ")}` : ""}`);
+  }
   else if (f.dnsblCounts) osint.push(`DNSBL: ${f.dnsblCounts.listed}/${f.dnsblCounts.total} list · czyste ${f.dnsblCounts.clear} · brak odpowiedzi ${f.dnsblCounts.unavailable}${f.dnsblScore !== undefined ? ` · indeks ${f.dnsblScore}/100` : ""}`);
   if (f.torRelay) osint.push(`Tor: ${f.torRelay}`);
   if (f.bgpOrigins?.length) osint.push(`BGP originy: ${f.bgpOrigins.join(", ")}${f.bgpMoas ? " · ⚠️ MOAS" : ""}${f.bgpOriginChanges ? ` · zmiany: ${f.bgpOriginChanges}` : ""}`);
@@ -5307,6 +5912,8 @@ function buildAttackSurface(f: Facts): Card | null {
   if (f.bgpTimeline?.length) osint.push(`BGP timeline:\n${f.bgpTimeline.slice(0, 10).map(o => `${o.origin}: ${o.first?.slice(0, 10) || "?"} → ${o.last?.slice(0, 10) || "?"} · ${o.events} zdarzeń · ${o.prefixCount} prefiksów`).join("\n")}`);
   if (f.rpkiStatus) osint.push(`RPKI: ${f.rpkiStatus}${f.rpkiRoas?.length ? ` · ROA: ${f.rpkiRoas.slice(0, 4).join(", ")}` : ""}`);
   if (f.bgpLgLatest) osint.push(`BGP ostatnia obserwacja LG: ${f.bgpLgLatest}`);
+  if (f.bgpLgOrigins?.length) osint.push(`BGP originy w LG: ${f.bgpLgOrigins.join(", ")}`);
+  if (f.bgpOriginTimeline?.length) osint.push(`BGP okresy ogłaszania (chronologia):\n${f.bgpOriginTimeline.slice(0, 15).map(e => `${e.prefix} → ${e.origin} · ${e.start?.slice(0, 10) || "?"} → ${e.end?.slice(0, 10) || "obecnie"}`).join("\n")}`);
   if (f.bgpLgPeers?.length) osint.push(`BGP peerzy LG: ${f.bgpLgPeers.slice(0, 15).join(", ")}`);
   if (f.announcedPrefixCount) osint.push(`Prefiksy ASN: ${f.announcedPrefixCount}`);
   if (f.waybackUrls?.length) osint.push(`Wayback: ${f.waybackUrls.length} historycznych URL`);
@@ -5319,6 +5926,9 @@ function buildAttackSurface(f: Facts): Card | null {
   if (f.sriIssues?.length) next.push(`Dodaj SRI (integrity) dla zewnętrznych skryptów/CSS lub hostuj je lokalnie: ${f.sriIssues.slice(0, 6).join(", ")}.`);
   if (f.mixedContent?.length) next.push("Usuń mixed content — przenieś wszystkie zasoby i formularze na HTTPS.");
   if (f.passwordFormCacheIssue) next.push("Ustaw Cache-Control: no-store dla stron logowania i odpowiedzi z danymi uwierzytelniającymi.");
+  if (f.htmlSecrets?.length) next.push(`Zweryfikuj ${f.htmlSecrets.length} potencjalnych sekretów/tokenów w HTML; prawdziwe klucze natychmiast rotuj i usuń z kodu.`);
+  if (f.pageInfo?.sourceMaps?.length) next.push("Wyłącz publiczny dostęp do source maps na produkcji.");
+  if (uniq((f.bgpOriginTimeline || []).map(e => e.origin)).length > 1) next.push("Wyjaśnij historyczne zmiany originu BGP — sprawdź, czy były planowane.");
   if ((f.formFindings || []).some(line => /GET|CSRF|action po HTTP|hasło w query/i.test(line))) next.push("Popraw formularze: POST + HTTPS dla haseł, token CSRF, walidacja serwerowa; nie loguj danych z query string.");
   if (/^invalid/i.test(f.rpkiStatus || "")) next.push("Wyjaśnij niezgodność RPKI (origin/maxLength) — sprawdź ROA i ogłoszenia BGP.");
   if (f.subdomainRisk && f.subdomainRisk.score >= 50) next.push(`Przejrzyj ryzyko subdomen (${f.subdomainRisk.score}/100): dangling CNAME, delegacje NS i panele.`);
