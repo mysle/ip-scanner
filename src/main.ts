@@ -1500,8 +1500,6 @@ async function probeShodan(ip: string, facts: Facts, out: Card[]) {
   const cveLinks = vulns.slice(0, 15).map(id => [
     linkHtml(`https://nvd.nist.gov/vuln/detail/${id}`, `${id} NVD`),
     linkHtml(`https://www.cve.org/CVERecord?id=${encodeURIComponent(id)}`, "CVE.org"),
-    linkHtml(`https://www.exploit-db.com/search?cve=${encodeURIComponent(id)}`, "Exploit-DB"),
-    linkHtml(`https://www.shodan.io/search?query=${encodeURIComponent(`vuln:${id}`)}`, "Shodan"),
   ].join(" ")).join("\n");
   const parsedCpes = cpes.map(cpe => {
     const parsed = parseCpe(cpe);
@@ -3511,7 +3509,7 @@ async function addVerifiedExploits(facts: Facts): Promise<void> {
   const collectForCve = async (cve: CveMeta, idx: number): Promise<ExploitLink[]> => {
     const id = cve.id.toUpperCase();
     const byUrl = new Map<string, ExploitLink>();
-    const push = (l: ExploitLink) => { if (l.url && /^https?:\/\//i.test(l.url) && !byUrl.has(l.url)) byUrl.set(l.url, l); };
+    const push = (l: ExploitLink) => { if (!l.url || !/^https?:\/\//i.test(l.url)) return; const key = l.url.replace(/^https?:\/\//i, "").replace(/^www\./i, "").replace(/\/$/, "").toLowerCase(); if (!byUrl.has(key)) byUrl.set(key, l); };
     // referencje z rekordu CVE wskazujace PoC/exploity
     for (const r of cve.refs || []) if (/github|exploit-db|packetstorm|vulncheck|rapid7|zeroday|exploit|poc/i.test(r)) { let host = r; try { host = new URL(r).hostname; } catch {} push({ source: "referencje CVE", label: host, url: r }); }
     const [advResp, repoResp, osvResp, edbText, edbDdgText, msfText, r7vulnText, msfPaths] = await Promise.all([
@@ -3531,7 +3529,7 @@ async function addVerifiedExploits(facts: Facts): Promise<void> {
       let pushedRepos = 0;
       const idPartLow = id.slice(4).toLowerCase(); const slugLow = id.toLowerCase().replace(/-/g, "_");
       for (const item of (repoResp?.items || []).slice(0, 10)) {
-        if (!item?.html_url || pushedRepos >= 3) continue;
+        if (!item?.html_url || pushedRepos >= 3 || item.archived || !item.size) continue;
         const text = `${item.full_name || ""} ${item.description || ""} ${(item.topics || []).join(" ")}`;
         const lt = text.toLowerCase();
         const cveHit = lt.includes(id.toLowerCase()) || lt.includes(idPartLow) || lt.includes(slugLow);
@@ -6868,7 +6866,6 @@ function buildCveLinks(f: Facts): Card | null {
       add(`${ref.cve} (${host})`, ref.url);
     }
   }
-  if (f.kevCves?.length) add("CISA KEV — szukaj", "https://www.cisa.gov/known-exploited-vulnerabilities-catalog");
   return { title: "🔗 CVE — źródła i PoC", rows: [{ k: "Otwórz", v: links.join(" · "), html: true }, { k: "Offline (Kali / msfconsole)", v: "searchsploit <CVE> — lokalna baza Exploit-DB. W msfconsole: search cve:<rrrr-nnnn> (np. search cve:2021-44228), potem use <moduł> i set RHOSTS <cel>. Po pobraniu exploitu sprawdź wersję docelową w nagłówku pliku i przetestuj najpierw w labie/stagingu." }] };
 }
 function buildLinks(f: Facts): Card {
