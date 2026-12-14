@@ -8,7 +8,7 @@ type SubdomainHit = {
 type CveMeta = {
   id: string; cvss?: number; severity?: string; epss?: number; percentile?: number;
   title?: string; description?: string; cwe?: string; published?: string; refs?: string[];
-  kev?: boolean;
+  kev?: boolean; kevDue?: string; kevAdded?: string; kevRansomware?: string;
 };
 type Tech = { name: string; version?: string; category?: string; source: string };
 type PortSvc = { port: number; service: string; product?: string; version?: string; source?: string };
@@ -125,7 +125,7 @@ type Facts = {
   bgpOriginHolders?: Array<{ origin: string; holder?: string }>;
   portActions?: string[];
   surfaceScore?: number; surfaceGrade?: string;
-  scanDelta?: string;
+  scanDelta?: string; scanNewKev?: string[]; scanScoreDelta?: number;
   dnsblScore?: number;
   _countryVotes?: Record<string, number>;
   _asnVotes?: Record<string, number>;
@@ -1091,7 +1091,17 @@ function buildCardElement(c: Card): HTMLElement {
       a.href = URL.createObjectURL(blob); a.download = "raport-pentesterski.md"; a.click();
       setTimeout(() => URL.revokeObjectURL(a.href), 1000);
     });
-    wrap.append(btn, dl, mdBtn); card.prepend(wrap);
+    const htmlBtn = document.createElement("button");
+    htmlBtn.type = "button"; htmlBtn.className = "copy-report-btn"; htmlBtn.textContent = "⬇ Pobierz raport (.html)";
+    htmlBtn.addEventListener("click", () => {
+      const body = c.rows.map(r => `<h2>${esc(r.k)}</h2><div>${r.html ? r.v.replace(/\n/g, "<br>") : esc(r.v).replace(/\n/g, "<br>")}</div>`).join("");
+      const doc = `<!doctype html><html lang="pl"><head><meta charset="utf-8"><title>${esc(c.title)}</title><style>body{font-family:system-ui,sans-serif;margin:24px;line-height:1.5;color:#111}h1{font-size:20px}h2{margin-top:20px;font-size:15px}code{background:#eee;padding:1px 4px}a{color:#0b5cad}</style></head><body><h1>${esc(c.title)}</h1><p>Źródło: IP Scanner — dane pasywne (OSINT/rejestry publiczne)<br>Data wygenerowania: ${new Date().toISOString().slice(0, 19).replace("T", " ")} UTC</p>${body}</body></html>`;
+      const blob = new Blob([doc], { type: "text/html;charset=utf-8" });
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob); a.download = "raport-pentesterski.html"; a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+    });
+    wrap.append(btn, dl, mdBtn, htmlBtn); card.prepend(wrap);
   }
   return card;
 }
@@ -3463,6 +3473,9 @@ function parseCveOrgRecord(id: string, rec: any): CveMeta | null {
     description, cwe, published: rec?.cveMetadata?.datePublished,
     refs: (cna.references || []).map((r: any) => r.url).filter(Boolean),
     kev: detectKev(rec),
+    kevDue: (() => { const m = JSON.stringify(rec).match(/"dueDate"\s*:\s*"([^"]+)"/); return m ? m[1] : undefined; })(),
+    kevAdded: (() => { const m = JSON.stringify(rec).match(/"dateAdded"\s*:\s*"([^"]+)"/); return m ? m[1] : undefined; })(),
+    kevRansomware: (() => { const m = JSON.stringify(rec).match(/"knownRansomwareCampaignUse"\s*:\s*"([^"]+)"/i); return m ? m[1] : undefined; })(),
   };
 }
 async function addCveEnrichment(facts: Facts, out: Card[]): Promise<void> {
@@ -3512,7 +3525,7 @@ async function addCveEnrichment(facts: Facts, out: Card[]): Promise<void> {
   if (best?.epss !== undefined) rows.push({ k: "Najwyższy EPSS", v: `${best.id} — ${(best.epss * 100).toFixed(2)}%` });
   for (const cve of all) {
     const bits: string[] = [];
-    if (cve.kev) bits.push("🔥 KEV");
+    if (cve.kev) bits.push(`🔥 KEV${cve.kevDue ? ` (łatka do ${cve.kevDue.slice(0, 10)})` : ""}${cve.kevRansomware ? ` · ransomware: ${cve.kevRansomware}` : ""}`);
     if (cve.cvss !== undefined) bits.push(`CVSS ${cve.cvss}${cve.severity ? ` ${cve.severity}` : ""}`);
     if (cve.epss !== undefined) bits.push(`EPSS ${(cve.epss * 100).toFixed(2)}%${cve.percentile !== undefined ? ` (p${(cve.percentile * 100).toFixed(1)})` : ""}`);
     if (cve.cwe) bits.push(String(cve.cwe).slice(0, 60));
@@ -6122,7 +6135,9 @@ function buildPriorities(f: Facts): Card | null {
   if (confirmedTakeover.length) add("critical", "Subdomain takeover — potwierdzony", confirmedTakeover.map(d => `${d.host}${d.service ? ` (${d.service})` : ""}${d.evidence ? ` — ${d.evidence}` : ""}`).join("\n"), "Natychmiast usuń/przekieruj rekord lub odzyskaj zasób w usłudze hostingowej; potwierdź własność domeny.");
   if (dangling.length) add("critical", "Subdomain takeover (kandydaci)", `${dangling.length} nazw z dangling CNAME: ${dangling.slice(0, 12).map(d => `${d.host}${d.service ? ` (${d.service})` : ""}${d.cname ? ` → ${d.cname}` : ""}`).join(", ")}${dangling.length > 12 ? " …" : ""}`, "Sprawdź, czy usługa hostingowa nadal zwalnia nazwę (podana w nawiasie); jeśli tak, przejmij kontrolę u dostawcy lub usuń rekord CNAME.");
   if (f.zoneTransfer?.length) add("critical", "Otwarty transfer strefy (AXFR)", `${f.zoneTransfer.length} rekordów ujawnionych przez serwer DNS`, "Ogranicz AXFR do zaufanych serwerów secondary i przejrzyj ujawnione rekordy.");
-  if (f.kevCves?.length) add("critical", "CISA KEV — aktywnie wykorzystywane CVE", `${f.kevCves.length} CVE aktywnie wykorzystywanych: ${f.kevCves.slice(0, 10).join(", ")}`, "Traktuj jako eksploatowalne: zaplanuj pilną aktualizację i sprawdź ekspozycję usług. Burp Suite: porównaj fingerprint wersji z exploitami poniżej; w Repeaterze wyślij żądanie z payloadem z exploitu (najpierw kopia/test). Terminal: searchsploit <CVE>.", exploitLinksHtml(f.kevCves));
+  if (f.kevCves?.length) add("critical", "CISA KEV — aktywnie wykorzystywane CVE", `${f.kevCves.length} CVE aktywnie wykorzystywanych: ${f.kevCves.slice(0, 10).map(id => { const m = (f.cveDetails || []).find(c => c.id === id); return `${id}${m?.kevDue ? ` (obowiązkowa łatka do ${m.kevDue.slice(0, 10)}${m.kevAdded ? `, w KEV od ${m.kevAdded.slice(0, 10)}` : ""}${m.kevRansomware ? `, ransomware: ${m.kevRansomware}` : ""})` : ""}`; }).join(", ")}`, "Traktuj jako eksploatowalne: zaplanuj pilną aktualizację i sprawdź ekspozycję usług. Burp Suite: porównaj fingerprint wersji z exploitami poniżej; w Repeaterze wyślij żądanie z payloadem z exploitu (najpierw kopia/test). Terminal: searchsploit <CVE>.", exploitLinksHtml(f.kevCves));
+  if (f.scanNewKev?.length) add("critical", "Nowy KEV od poprzedniego skanu", `Od ostatniego skanu tego celu doszły wpisy CISA KEV: ${f.scanNewKev.join(", ")}`, "Nowa aktywna eksploatacja — priorytetowo potwierdź wersję i wyłącz ekspozycję/załataj; szczegóły delty w Attack surface (🔄).", exploitLinksHtml(f.scanNewKev));
+  else if (f.scanScoreDelta !== undefined && f.scanScoreDelta >= 10) add("high", "Ocena powierzchni wzrosła od poprzedniego skanu", `Wzrost o +${f.scanScoreDelta} pkt (localStorage, poprzedni skan tego celu).`, "Zobacz sekcję 🔄 w Attack surface i zweryfikuj, co przybyło (porty/CVE/takeover); nie traktuj samej delty jako porównania międzyródeł przy różnych probe'ach.");
   const highCves = (f.cveDetails || []).filter(c => (c.cvss || 0) >= 9 || c.kev);
   if (highCves.length) add("critical", "CVE o krytycznej ocenie (CVSS ≥ 9 / KEV)", highCves.slice(0, 8).map(c => `${c.id}${c.cvss ? ` CVSS ${c.cvss}` : ""}${c.kev ? " KEV" : ""}${c.severity ? ` (${c.severity})` : ""}${c.epss !== undefined ? ` · EPSS ${(c.epss * 100).toFixed(1)}%${c.percentile !== undefined ? ` (p${(c.percentile * 100).toFixed(0)})` : ""}` : ""}${c.cwe ? ` · ${c.cwe}` : ""}${c.published ? ` · ${c.published.slice(0, 10)}` : ""}${c.title ? ` — ${c.title.slice(0, 80)}` : ""}`).join("\n"), "Ustal, czy podatna wersja jest faktycznie wystawiona; jeśli tak, patchuj lub ogranicz dostęp. Burp Suite: w HTTP history znajdź żądania do podatnej aplikacji, wyślij do Repeatera i wstrzyknij payload z exploitu. Terminal: searchsploit <CVE>.", exploitLinksHtml(highCves.map(c => c.id)) + cweLinksHtml(highCves));
   else if (f.cves?.length) add("high", "Wykryte CVE", `${f.cves.length} CVE${f.epssMax !== undefined ? ` · max EPSS ${(f.epssMax * 100).toFixed(2)}%${f.epssCve ? ` (${f.epssCve})` : ""}` : ""}`, "Zweryfikuj trafność dopasowania i priorytetyzuj według EPSS/CVSS oraz ekspozycji sieciowej. Burp Suite: dopasuj żądania HTTP do podatnej usługi i sprawdź, czy wersja pasuje do exploitów poniżej.", exploitLinksHtml(f.cves));
@@ -6359,6 +6374,17 @@ function buildAttackSurface(f: Facts): Card | null {
     const grade = securityGrade(f.securityScore);
     web.push(`Nagłówki bezpieczeństwa: ${f.securityScore}% · ${grade.grade} (${grade.label})${f.securityHeaderCount ? ` · ${(f.securityHeadersFound || []).length}/${f.securityHeaderCount}` : ""}`);
     if (f.securityHeadersMissing?.length) web.push(`Brakujące: ${f.securityHeadersMissing.slice(0, 10).join(", ")}`);
+    {
+      const headerTips: Array<[RegExp, string]> = [
+        [/content-security-policy/i, "CSP: ogranicza źródła skryptów i iframe (ochrona przed XSS/clickjackingiem przez wstrzyknięty skrypt)"],
+        [/strict-transport/i, "HSTS: wymusza HTTPS przy kolejnych wizytach (ochrona przed MITM/downgrade)"],
+        [/x-frame|frame-ancestors/i, "X-Frame-Options / CSP frame-ancestors: blokuje osadzanie strony w iframe (clickjacking)"],
+        [/x-content-type/i, "X-Content-Type-Options: nosniff — przeglądarka nie zgaduje typu zasobów (MIME sniffing)"],
+        [/referrer/i, "Referrer-Policy: ogranicza wyciek pełnych URL-i (mogą zawierać tokeny) do obcych hostów"],
+        [/permissions/i, "Permissions-Policy: wyłącza nieużywane API przeglądarki (geolokalizacja, kamera, mikrofon)"],
+      ];
+      for (const h of f.securityHeadersMissing || []) for (const [re, tip] of headerTips) if (re.test(h)) web.push(`Brak nagłówka ${h}: ${tip}`);
+    }
     if (f.securityHeaderIssues?.length) web.push(`Uwagi: ${f.securityHeaderIssues.slice(0, 6).join(" · ")}`);
   }
   if (f.cookieIssues?.length) web.push(`Cookies: ${f.cookieIssues.join(" · ")}`);
@@ -6384,6 +6410,11 @@ function buildAttackSurface(f: Facts): Card | null {
     if (pi.emails.length) web.push(`E-maile w HTML: ${pi.emails.slice(0, 10).join(", ")}`);
     if (pi.endpoints.length) web.push(`Endpointy/API z JS (${pi.endpoints.length}): ${pi.endpoints.slice(0, 12).join(", ")}`);
     if (pi.assets.length) web.push(`Zasoby JS/CSS: ${pi.assets.length}`);
+    {
+      const seenLib = new Set<string>(); const libs: string[] = [];
+      for (const a of pi.assets || []) { const base = (a.split("/").pop() || a).split("?")[0].toLowerCase(); const m = base.match(/^([a-z][a-z0-9_-]*?)[-.]v?(\d+\.\d+(?:\.\d+)?)/); if (m && !seenLib.has(`${m[1]} ${m[2]}`)) { seenLib.add(`${m[1]} ${m[2]}`); libs.push(`${m[1]} ${m[2]}`); } }
+      if (libs.length) web.push(`Biblioteki JS/CSS z wersją w nazwie pliku: ${libs.slice(0, 12).join(", ")} — stare wersje bibliotek (np. jQuery) to częste CVE; w Burp: Site map → ścieżki bibliotek, Intruder tylko z payloadem z PoC dla tej wersji.`);
+    }
     if (pi.headings?.length) web.push(`Nagłówki H1–H3: ${pi.headings.slice(0, 8).join(" | ")}`);
     if (pi.jsonLdTypes?.length) web.push(`JSON-LD (typy): ${pi.jsonLdTypes.slice(0, 10).join(", ")}`);
     if (pi.metaAuthor) web.push(`Meta autor: ${pi.metaAuthor}`);
@@ -6457,7 +6488,7 @@ function buildAttackSurface(f: Facts): Card | null {
   if (f.cpes?.length) vulns.push(`CPE: ${f.cpes.slice(0, 15).join(", ")}${f.cpes.length > 15 ? " …" : ""}`);
   if (f.cveDetails?.length) {
     const top = [...f.cveDetails].sort((a, b) => (b.kev ? 1 : 0) - (a.kev ? 1 : 0) || (b.cvss || 0) - (a.cvss || 0) || (b.epss || 0) - (a.epss || 0));
-    vulns.push(`CVE (top ${Math.min(top.length, 20)}):\n${top.slice(0, 20).map(c => { const hasPoc = (c.refs || []).some(r => /github|exploit-db|packetstorm|vulncheck|rapid7|exploit|poc/i.test(r)); return `${esc(c.id)}${c.kev ? " 🔥KEV" : ""}${c.cvss ? ` · CVSS ${c.cvss}` : ""}${c.severity ? ` (${c.severity})` : ""}${c.epss !== undefined ? ` · EPSS ${(c.epss * 100).toFixed(1)}%${c.percentile !== undefined ? ` (p${(c.percentile * 100).toFixed(0)})` : ""}` : ""}${c.cwe ? ` · ${cweLinkHtml(c.cwe)}` : ""}${c.published ? ` · ${esc(c.published.slice(0, 10))} (wiek ${cveAge(c.published)})` : ""} · PoC: ${hasPoc ? "TAK (w referencjach CVE)" : "brak w refs — szukaj w bazach poniżej"}${c.title ? ` · ${esc(c.title.slice(0, 120))}` : ""}`; }).join("\n")}`);
+    vulns.push(`CVE (top ${Math.min(top.length, 20)}):\n${top.slice(0, 20).map(c => { const hasPoc = (c.refs || []).some(r => /github|exploit-db|packetstorm|vulncheck|rapid7|exploit|poc/i.test(r)); return `${esc(c.id)}${c.kev ? ` 🔥KEV${c.kevDue ? `(due ${esc(c.kevDue.slice(0, 10))})` : ""}` : ""}${c.cvss ? ` · CVSS ${c.cvss}` : ""}${c.severity ? ` (${c.severity})` : ""}${c.epss !== undefined ? ` · EPSS ${(c.epss * 100).toFixed(1)}%${c.percentile !== undefined ? ` (p${(c.percentile * 100).toFixed(0)})` : ""}` : ""}${c.cwe ? ` · ${cweLinkHtml(c.cwe)}` : ""}${c.published ? ` · ${esc(c.published.slice(0, 10))} (wiek ${cveAge(c.published)})` : ""} · PoC: ${hasPoc ? "TAK (w referencjach CVE)" : "brak w refs — szukaj w bazach poniżej"}${c.title ? ` · ${esc(c.title.slice(0, 120))}` : ""}`; }).join("\n")}`);
     const exploitLinks = top.slice(0, 8).map(c => `${esc(c.id)}${c.title ? ` — ${esc(c.title.slice(0, 80))}` : ""}\n  • ${linkHtml(`https://www.exploit-db.com/search?cve=${encodeURIComponent(c.id)}`, "Exploit-DB — pobierz exploit")}\n  • ${linkHtml(`https://github.com/search?q=${encodeURIComponent(c.id + " PoC exploit")}&type=repositories`, "GitHub PoC — gotowe payloady")}\n  • ${linkHtml(`https://packetstormsecurity.com/search/?q=${encodeURIComponent(c.id)}`, "Packet Storm — exploity")}\n  • ${linkHtml(`https://www.rapid7.com/db/search?q=${encodeURIComponent(c.id)}`, "Rapid7 DB — moduły Metasploit")}\n  • ${linkHtml(`https://github.com/advisories?query=${encodeURIComponent(c.id)}`, "GitHub Advisory DB")}\n  • ${linkHtml(`https://www.tenable.com/cve/${encodeURIComponent(c.id)}`, "Tenable CVE")}\n  • terminal: searchsploit ${esc(c.id)}`).join("\n");
     const descLines = top.slice(0, 5).filter(c => c.description).map(c => `${esc(c.id)}: ${esc((c.description || "").slice(0, 220))}`);
     if (descLines.length) vulns.push(`\n📝 Opisy CVE (skrót, NVD/CIRCL):\n${descLines.join("\n")}`);
@@ -6855,8 +6886,13 @@ async function scan(raw: string) {
   try {
     const sigKey = (facts.hostname || facts.ip || ip).toLowerCase();
     const prevSig = loadScanSignature(sigKey);
-    if (prevSig) facts.scanDelta = sigDelta(prevSig, scanSignature(facts));
-    saveScanSignature(sigKey, scanSignature(facts));
+    const curSig = scanSignature(facts);
+    if (prevSig) {
+      facts.scanDelta = sigDelta(prevSig, curSig);
+      facts.scanNewKev = curSig.kev.filter(id => !prevSig.kev.includes(id));
+      if (prevSig.score !== undefined && curSig.score !== undefined) facts.scanScoreDelta = curSig.score - prevSig.score;
+    }
+    saveScanSignature(sigKey, curSig);
   } catch {}
   const summary = buildSummary(facts);
   const attackSurface = buildAttackSurface(facts);
