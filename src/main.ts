@@ -32,7 +32,7 @@ type OtxHttpEntry = {
   port: string; title?: string; server?: string; poweredBy?: string; status?: string;
   location?: string; certNames?: string[]; aDomains?: string[]; bodyHints?: string[];
 };
-type Priority = { severity: "critical" | "high" | "medium" | "low" | "info"; label: string; detail: string; action?: string };
+type Priority = { severity: "critical" | "high" | "medium" | "low" | "info"; label: string; detail: string; action?: string; links?: string };
 type OtxPulseMeta = { id?: string; name: string; author?: string; modified?: string; created?: string; tags: string[]; adversary?: string; malware: string[]; tlp?: string; countries: string[]; iocs?: number; description?: string; attackIds?: string[]; };
 type Facts = {
   ip?: string; hostname?: string; ptr?: string;
@@ -136,7 +136,7 @@ const CONFIG = {
   CVE_LIMIT: 15,
   CVE_DETAIL_LIMIT: 2,
   CPE_CVE_LIMIT: 2,
-  NVD_DELAY_MS: 6500,
+  JINA_TIMEOUT_MS: 9000,
 };
 const $ = <T extends HTMLElement>(sel: string) => document.querySelector(sel) as T;
 function isIP(s: string): boolean {
@@ -323,13 +323,28 @@ function first<T>(...vals: T[]): T | undefined {
   }
   return undefined;
 }
+// Per-scan in-flight/dedupe caches: many phases query the same DNS name or page
+// (e.g. base domain, subdomain HTTP checks), so reuse the first response instead
+// of waiting for a duplicate request. Cleared at the start of every scan.
+const scanCache = {
+  json: new Map<string, Promise<any | null>>(),
+  text: new Map<string, Promise<string | null>>(),
+  jina: new Map<string, Promise<string | null>>(),
+  doh: new Map<string, Promise<any | null>>(),
+};
+function resetScanCaches() {
+  scanCache.json.clear();
+  scanCache.text.clear();
+  scanCache.jina.clear();
+  scanCache.doh.clear();
+}
 async function fetchWithTimeout(url: string, timeoutMs = CONFIG.TIMEOUT_MS, init?: RequestInit): Promise<Response> {
   const ctl = new AbortController();
   const timer = setTimeout(() => ctl.abort(), timeoutMs);
   try { return await fetch(url, { ...init, signal: ctl.signal }); }
   finally { clearTimeout(timer); }
 }
-async function getJson(url: string, init?: RequestInit): Promise<any | null> {
+async function fetchJsonUncached(url: string, init?: RequestInit): Promise<any | null> {
   try {
     const res = await fetchWithTimeout(url, CONFIG.TIMEOUT_MS, init);
     if (!res.ok) return null;
@@ -339,12 +354,33 @@ async function getJson(url: string, init?: RequestInit): Promise<any | null> {
     try { return JSON.parse(txt); } catch { return null; }
   } catch { return null; }
 }
-async function getText(url: string, timeoutMs = CONFIG.TIMEOUT_MS): Promise<string | null> {
+async function getJson(url: string, init?: RequestInit): Promise<any | null> {
+  const method = (init?.method || "GET").toUpperCase();
+  if (method !== "GET" || init?.body) return fetchJsonUncached(url, init);
+  const accept = init?.headers ? JSON.stringify(init.headers) : "";
+  const key = `${url}|${accept}`;
+  let pending = scanCache.json.get(key);
+  if (!pending) {
+    pending = fetchJsonUncached(url, init);
+    scanCache.json.set(key, pending);
+  }
+  return pending;
+}
+async function fetchTextUncached(url: string, timeoutMs: number): Promise<string | null> {
   try {
     const res = await fetchWithTimeout(url, timeoutMs);
     if (!res.ok) return null;
     return await res.text();
   } catch { return null; }
+}
+async function getText(url: string, timeoutMs = CONFIG.TIMEOUT_MS): Promise<string | null> {
+  const key = `${url}|${timeoutMs}`;
+  let pending = scanCache.text.get(key);
+  if (!pending) {
+    pending = fetchTextUncached(url, timeoutMs);
+    scanCache.text.set(key, pending);
+  }
+  return pending;
 }
 async function readResponsePrefix(response: Response, maxBytes = 65_536): Promise<string> {
   if (!response.body) return "";
@@ -399,13 +435,29 @@ async function mapLimit<T, R>(items: T[], limit: number, fn: (item: T, index: nu
   return results;
 }
 async function doh(name: string, type: string): Promise<any | null> {
+  if (!String(name || "").trim()) return null;
+  const key = `${type}:${name.toLowerCase()}`;
+  const cached = scanCache.doh.get(key);
+  if (cached) return cached;
   const query = `name=${encodeURIComponent(name)}&type=${encodeURIComponent(type)}`;
-  const google = await getJson(`https://dns.google/resolve?${query}`);
-  if (google && [0, 3].includes(Number(google.Status))) return { ...google, _resolver: "Google Public DNS" };
-  const cloudflare = await getJson(`https://cloudflare-dns.com/dns-query?${query}`, { headers: { accept: "application/dns-json" } });
-  if (cloudflare && [0, 3].includes(Number(cloudflare.Status))) return { ...cloudflare, _resolver: "Cloudflare DNS (awaryjnie)" };
-  if (cloudflare) return { ...cloudflare, _resolver: "Cloudflare DNS (awaryjnie)" };
-  return google ? { ...google, _resolver: "Google Public DNS" } : null;
+  // Race both public resolvers: the first valid answer wins, so a slow or
+  // rate-limited resolver no longer delays every DNS lookup in the scan.
+  const google = getJson(`https://dns.google/resolve?${query}`).then(d => d ? { ...d, _resolver: "Google Public DNS" } : null);
+  const cloudflare = getJson(`https://cloudflare-dns.com/dns-query?${query}`, { headers: { accept: "application/dns-json" } }).then(d => d ? { ...d, _resolver: "Cloudflare DNS (awaryjnie)" } : null);
+  const pending = new Promise<any | null>(resolve => {
+    let remaining = 2;
+    let fallback: any = null;
+    const settle = (value: any) => {
+      remaining--;
+      if (value && [0, 3].includes(Number(value.Status))) { resolve(value); return; }
+      if (!fallback && value) fallback = value;
+      if (remaining <= 0) resolve(fallback);
+    };
+    google.then(settle, () => settle(null));
+    cloudflare.then(settle, () => settle(null));
+  });
+  scanCache.doh.set(key, pending);
+  return pending;
 }
 function txtValues(response: any): string[] {
   return (response?.Answer || [])
@@ -494,7 +546,6 @@ function addRisk(f: Facts, ...flags: (string | undefined)[]) {
 function setIfEmpty<K extends keyof Facts>(f: Facts, key: K, val: Facts[K]) {
   if (f[key] == null || f[key] === "") f[key] = val;
 }
-function sleep(ms: number): Promise<void> { return new Promise(r => setTimeout(r, ms)); }
 function cleanVersion(v?: string): string | undefined {
   if (!v) return undefined;
   const s = String(v).trim().replace(/^v/i, "");
@@ -692,10 +743,9 @@ async function getOwnIp(): Promise<string> {
   return "";
 }
 async function resolveDomain(domain: string): Promise<string> {
-  const a = await doh(domain, "A");
+  const [a, aaaa] = await Promise.all([doh(domain, "A"), doh(domain, "AAAA")]);
   const recA = a?.Answer?.find((x: any) => Number(x.type) === 1);
   if (recA?.data) return String(recA.data);
-  const aaaa = await doh(domain, "AAAA");
   const rec6 = aaaa?.Answer?.find((x: any) => Number(x.type) === 28);
   if (rec6?.data) return String(rec6.data);
   return domain;
@@ -960,54 +1010,62 @@ function portLabel(port: number): string {
 const PORT_RISK_ORDER: PortRisk[] = ["critical", "high", "medium", "low", "info"];
 const PORT_RISK_LABEL: Record<PortRisk, string> = { critical: "🔴 krytyczne", high: "🟠 wysokie", medium: "🟡 średnie", low: "🟢 niskie", info: "⚪ informacyjne" };
 async function jinaText(url: string): Promise<string | null> {
-  const raw = await getText(`https://r.jina.ai/${url}`);
-  if (!raw) return null;
-  if (/Warning: Target URL returned error/i.test(raw)) return null;
-  if (/AbuseAlleviationError|Anonymous access to domain|"code"\s*:\s*(?:4\d\d|5\d\d)/i.test(raw.slice(0, 600))) return null;
-  const marker = raw.indexOf("Markdown Content:");
-  const body = marker >= 0 ? raw.slice(marker + "Markdown Content:".length).trim() : raw.trim();
-  return body || null;
+  const key = url;
+  const cached = scanCache.jina.get(key);
+  if (cached) return cached;
+  const pending = (async () => {
+    const raw = await getText(`https://r.jina.ai/${url}`, CONFIG.JINA_TIMEOUT_MS);
+    if (!raw) return null;
+    if (/Warning: Target URL returned error/i.test(raw)) return null;
+    if (/AbuseAlleviationError|Anonymous access to domain|"code"\s*:\s*(?:4\d\d|5\d\d)/i.test(raw.slice(0, 600))) return null;
+    const marker = raw.indexOf("Markdown Content:");
+    const body = marker >= 0 ? raw.slice(marker + "Markdown Content:".length).trim() : raw.trim();
+    return body || null;
+  })();
+  scanCache.jina.set(key, pending);
+  return pending;
+}
+const WIDE_CARD_TITLES = [
+  "🎯 Podsumowanie celu", "🎯 Podsumowanie celu — na żywo", "🗺️ Attack surface — dla pentestera", "🧭 Priorytety (dane pasywne)",
+  "🚪 Otwarte porty — interpretacja", "🎯 CVE — priorytetyzacja (CVSS / EPSS / KEV)",
+  "🛡️ AlienVault OTX — reputacja IP", "🛡️ AlienVault OTX — domena", "Shodan InternetDB",
+  "🛰️ RIPEstat — historia routingu BGP", "🛰️ BGPView — prefix / upstreams / IX",
+  "🧭 DNS — adresy hostów MX / NS / CNAME", "🌐 crt.sh — subdomeny (CT)",
+  "🌐 HackerTarget — subdomeny", "🔎 Subdomeny — DNS brute (common)",
+  "⚠️ Subdomeny — takeover / punkty wejścia", "📜 Certyfikaty (CT) — certspotter",
+  "📜 TLS — certyfikat (crt.sh)", "📚 Well-known — konfiguracje i assety",
+  "📡 DNS SRV — odkryte usługi", "📡 DNS HTTPS / TLSA",
+  "📧 Poczta domeny — SPF, DMARC, DKIM i TLS", "📧 Infrastruktura e-mail / SaaS",
+  "🎯 CVE dopasowane do aplikacji (CPE→NVD/CIRCL)",
+  "🗓️ End-of-Life / aktualność wersji (endoflife.date)", "🧩 WordPress — aktualność wtyczek / motywów", "🔐 AXFR — transfer strefy DNS",
+  "📚 Wayback Machine — historia URL", "🌐 RDAP — domena",
+  "🕸️ HackerTarget — linki / punkty wejścia", "🛡️ IPQuery — ryzyko / sieć",
+  "🛡️ StopForumSpam — spam / abuse", "🧅 Tor — relay / exit",
+];
+function buildCardElement(c: Card): HTMLElement {
+  const card = document.createElement("div");
+  card.className = "card";
+  if (c.title === "🌐 DNS — rekordy domeny") card.classList.add("dns-card");
+  if (c.title === "🛡️ DNSBL — blacklisty IP / domeny") card.classList.add("dnsbl-card");
+  if (c.title === "🤖 robots.txt / security.txt") card.classList.add("robots-card");
+  if (c.title === "🧩 Aplikacje / technologie i wersje") card.classList.add("tech-card");
+  if (c.title === "🧩 Nagłówki HTTP / aplikacja") card.classList.add("http-header-card");
+  if (WIDE_CARD_TITLES.includes(c.title)) card.classList.add("wide-card");
+  if (c.title === "🧭 Priorytety (dane pasywne)") card.classList.add("priority-card");
+  if (c.title === "🗺️ Attack surface — dla pentestera") card.classList.add("surface-card");
+  if (c.title === "Mapa") {
+    card.innerHTML = `<h3>${esc(c.title)}</h3>` + c.rows.map(r => `<div class="map">${r.v}</div>`).join("");
+  } else {
+    card.innerHTML = `<h3>${esc(c.title)}</h3>` + c.rows.map(r =>
+      `<div class="row"><span class="key">${esc(r.k)}</span><span class="val">${r.html ? r.v : esc(r.v)}</span></div>`
+    ).join("");
+  }
+  return card;
 }
 function renderCards(cards: Card[]) {
   const root = $("#results");
   root.innerHTML = "";
-  const wideTitles = [
-    "🎯 Podsumowanie celu", "🗺️ Attack surface — dla pentestera", "🧭 Priorytety (dane pasywne)",
-    "🚪 Otwarte porty — interpretacja", "🎯 CVE — priorytetyzacja (CVSS / EPSS / KEV)",
-    "🛡️ AlienVault OTX — reputacja IP", "🛡️ AlienVault OTX — domena", "Shodan InternetDB",
-    "🛰️ RIPEstat — historia routingu BGP", "🛰️ BGPView — prefix / upstreams / IX",
-    "🧭 DNS — adresy hostów MX / NS / CNAME", "🌐 crt.sh — subdomeny (CT)",
-    "🌐 HackerTarget — subdomeny", "🔎 Subdomeny — DNS brute (common)",
-    "⚠️ Subdomeny — takeover / punkty wejścia", "📜 Certyfikaty (CT) — certspotter",
-    "📜 TLS — certyfikat (crt.sh)", "📚 Well-known — konfiguracje i assety",
-    "📡 DNS SRV — odkryte usługi", "📡 DNS HTTPS / TLSA",
-    "📧 Poczta domeny — SPF, DMARC, DKIM i TLS", "📧 Infrastruktura e-mail / SaaS",
-    "🎯 CVE dopasowane do aplikacji (CPE→NVD/CIRCL)",
-    "🗓️ End-of-Life / aktualność wersji (endoflife.date)", "🧩 WordPress — aktualność wtyczek / motywów", "🔐 AXFR — transfer strefy DNS",
-    "📚 Wayback Machine — historia URL", "🌐 RDAP — domena",
-    "🕸️ HackerTarget — linki / punkty wejścia", "🛡️ IPQuery — ryzyko / sieć",
-    "🛡️ StopForumSpam — spam / abuse", "🧅 Tor — relay / exit",
-  ];
-  for (const c of cards) {
-    const card = document.createElement("div");
-    card.className = "card";
-    if (c.title === "🌐 DNS — rekordy domeny") card.classList.add("dns-card");
-    if (c.title === "🛡️ DNSBL — blacklisty IP / domeny") card.classList.add("dnsbl-card");
-    if (c.title === "🤖 robots.txt / security.txt") card.classList.add("robots-card");
-    if (c.title === "🧩 Aplikacje / technologie i wersje") card.classList.add("tech-card");
-    if (c.title === "🧩 Nagłówki HTTP / aplikacja") card.classList.add("http-header-card");
-    if (wideTitles.includes(c.title)) card.classList.add("wide-card");
-    if (c.title === "🧭 Priorytety (dane pasywne)") card.classList.add("priority-card");
-    if (c.title === "🗺️ Attack surface — dla pentestera") card.classList.add("surface-card");
-    if (c.title === "Mapa") {
-      card.innerHTML = `<h3>${esc(c.title)}</h3>` + c.rows.map(r => `<div class="map">${r.v}</div>`).join("");
-    } else {
-      card.innerHTML = `<h3>${esc(c.title)}</h3>` + c.rows.map(r =>
-        `<div class="row"><span class="key">${esc(r.k)}</span><span class="val">${r.html ? r.v : esc(r.v)}</span></div>`
-      ).join("");
-    }
-    root.appendChild(card);
-  }
+  for (const c of cards) root.appendChild(buildCardElement(c));
 }
 function asnNumber(asn?: string): string { return (asn || "").replace(/^AS/i, "").trim(); }
 function dash(v: unknown): string {
@@ -4043,7 +4101,8 @@ async function verifyTakeoverHttp(host: string): Promise<{ evidence?: string; ti
   return { evidence, title, status };
 }
 async function probeFqdn(fqdn: string): Promise<SubdomainHit | null> {
-  const nsResp = await doh(fqdn, "NS");
+  // NS is independent of the CNAME/A chain; resolve it alongside the first hop.
+  const nsPromise = doh(fqdn, "NS");
   const chain: string[] = [];
   const visited = new Set<string>([fqdn]);
   let current = fqdn;
@@ -4075,6 +4134,7 @@ async function probeFqdn(fqdn: string): Promise<SubdomainHit | null> {
   }
   if (cname && !sawAnswer) dangling = true;
   if (cname && !ips.length && sawAnswer) dangling = true;
+  const nsResp = await nsPromise;
   const ns = (nsResp?.Answer || []).filter((x: any) => Number(x.type) === 2).map((x: any) => String(x.data || "").replace(/\.$/, "")).filter(Boolean);
   const service = chain.map(h => takeoverService(h)).find(Boolean) || (cname ? takeoverService(cname) : undefined);
   if (!cname && !ips.length && !ns.length) return null;
@@ -4092,26 +4152,30 @@ async function detectWildcard(hostname: string): Promise<string[]> {
   ]);
 }
 async function addCommonSubdomains(hostname: string, facts: Facts, out: Card[]): Promise<void> {
-  const wildcard = await detectWildcard(hostname);
+  // Wildcard detection and the DNS brute run concurrently; filtering happens
+  // once both results are available.
+  const [wildcard, rawResolved] = await Promise.all([
+    detectWildcard(hostname),
+    mapLimit(COMMON_SUBDOMAINS, 20, async sub => probeSubdomain(hostname, sub)),
+  ]);
   if (wildcard.length) facts.wildcardDns = wildcard.join(", ");
   let suppressed = 0;
-  const resolved = (await mapLimit(COMMON_SUBDOMAINS, 12, async sub => {
-    const hit = await probeSubdomain(hostname, sub);
-    if (!hit) return null;
+  const resolved = (rawResolved.filter(Boolean) as SubdomainHit[]).filter(hit => {
     if (wildcard.length && !hit.cname && hit.ips.length && hit.ips.every(ip => wildcard.includes(ip))) {
       suppressed++;
-      return null;
+      return false;
     }
-    return hit;
-  })).filter(Boolean) as SubdomainHit[];
+    return true;
+  });
   // DNS odpowiadająca nazwa nie gwarantuje, że istnieje pod nią strona.
   // Jina zwraca null dla błędów HTTP, w tym 404/410 i niedostępnych witryn.
-  const found = (await mapLimit(resolved, 4, async hit => {
-    const body = await jinaText(`https://${hit.name}/`);
-    if (body) return hit;
-    const httpBody = await jinaText(`http://${hit.name}/`);
-    return httpBody ? hit : null;
-  })).filter(Boolean) as SubdomainHit[];
+  // HTTPS is tried in parallel for all hosts; only hosts without an HTTPS page
+  // fall back to HTTP, so one probe per host in the common case.
+  const httpsResults = await mapLimit(resolved, 8, async hit => ({ hit, ok: !!(await jinaText(`https://${hit.name}/`)) }));
+  const httpsFound = httpsResults.filter(r => r && r.ok).map(r => r.hit);
+  const needsHttp = httpsResults.filter(r => r && !r.ok).map(r => r.hit);
+  const httpFound = (await mapLimit(needsHttp, 8, async hit => (await jinaText(`http://${hit.name}/`)) ? hit : null)).filter(Boolean) as SubdomainHit[];
+  const found = [...httpsFound, ...httpFound];
   if (!found.length && !wildcard.length) return;
   found.sort((a, b) => a.name.localeCompare(b.name));
   facts.commonSubdomains = found;
@@ -4146,7 +4210,7 @@ async function addSubdomainTakeoverIntel(hostname: string, facts: Facts, out: Ca
     ...(facts.discoveredSubdomains || []).filter(n => n !== host && n.endsWith(`.${host}`)),
   ]).filter(n => n !== host && n.endsWith(`.${host}`) && !n.startsWith("*.")).slice(0, 180);
   if (!candidates.length) return;
-  const results = await mapLimit(candidates, 12, async name => {
+  const results = await mapLimit(candidates, 20, async name => {
     const cached = commonMap.get(name);
     if (cached) return cached;
     return probeFqdn(name);
@@ -4158,12 +4222,22 @@ async function addSubdomainTakeoverIntel(hostname: string, facts: Facts, out: Ca
   }
   const real = hits.filter(h => !h.wildcard);
   const verifyTargets = real.filter(h => h.dangling || h.service).slice(0, 8);
-  const verified = await mapLimit(verifyTargets, 4, async hit => {
-    const chain = hit.cnameChain || [];
-    const targetHost = !hit.ips.length && chain.length ? chain[chain.length - 1] : hit.name;
-    const v = await verifyTakeoverHttp(targetHost);
-    return { hit, v };
-  });
+  const entryTargets = real.filter(h => !verifyTargets.includes(h) && !h.httpTitle && !h.evidence && ENTRY_POINT_GROUPS.some(g => g.names.includes(h.name.split(".")[0]))).slice(0, 10);
+  // Takeover signatures and entry-point titles are independent probes.
+  const [verified, entryProbes] = await Promise.all([
+    mapLimit(verifyTargets, 6, async hit => {
+      const chain = hit.cnameChain || [];
+      const targetHost = !hit.ips.length && chain.length ? chain[chain.length - 1] : hit.name;
+      const v = await verifyTakeoverHttp(targetHost);
+      return { hit, v };
+    }),
+    mapLimit(entryTargets, 6, async hit => {
+      const chain = hit.cnameChain || [];
+      const targetHost = !hit.ips.length && chain.length ? chain[chain.length - 1] : hit.name;
+      const v = await verifyTakeoverHttp(targetHost);
+      return { hit, v };
+    }),
+  ]);
   for (const { hit, v } of verified) {
     if (!v.evidence && !v.title && !v.status) continue;
     hit.evidence = v.evidence;
@@ -4174,13 +4248,6 @@ async function addSubdomainTakeoverIntel(hostname: string, facts: Facts, out: Ca
       hit.takeover = strong ? "confirmed" : "suspected";
     } else if (hit.dangling) hit.takeover = "suspected";
   }
-  const entryTargets = real.filter(h => !h.httpTitle && !h.evidence && ENTRY_POINT_GROUPS.some(g => g.names.includes(h.name.split(".")[0]))).slice(0, 10);
-  const entryProbes = await mapLimit(entryTargets, 4, async hit => {
-    const chain = hit.cnameChain || [];
-    const targetHost = !hit.ips.length && chain.length ? chain[chain.length - 1] : hit.name;
-    const v = await verifyTakeoverHttp(targetHost);
-    return { hit, v };
-  });
   for (const { hit, v } of entryProbes) {
     if (v.title) hit.httpTitle = v.title;
     if (v.status) hit.httpStatus = v.status;
@@ -5162,11 +5229,9 @@ async function addCpeCveIntel(facts: Facts, out: Card[]): Promise<void> {
     }
   }
   if (!targets.length) return;
-  const rows: Row[] = [];
-  const map: Record<string, string[]> = {};
-  for (let i = 0; i < targets.length; i++) {
-    if (i > 0) await sleep(CONFIG.NVD_DELAY_MS);
-    const t = targets[i];
+  // CPE_CVE_LIMIT is capped at 2, which stays below NVD's public rate limit,
+  // so both lookups can run concurrently instead of sleeping between them.
+  const results = await mapLimit(targets, CONFIG.CPE_CVE_LIMIT, async t => {
     const res = await nvdByCpe(t.match);
     let ids = res.ids;
     let fromCircl = false;
@@ -5179,6 +5244,13 @@ async function addCpeCveIntel(facts: Facts, out: Card[]): Promise<void> {
         fromCircl = ids.length > 0;
       }
     }
+    return { t, res, ids, fromCircl };
+  });
+  const rows: Row[] = [];
+  const map: Record<string, string[]> = {};
+  for (const r of results) {
+    if (!r) continue;
+    const { t, res, ids, fromCircl } = r;
     if (ids.length) {
       map[t.match] = ids;
       facts.cves = uniq([...(facts.cves || []), ...ids]);
@@ -5728,7 +5800,7 @@ function addTechnologiesCard(facts: Facts, out: Card[]): void {
   rows.push({ k: "Dowody dla wykryć", v: evidence.join("\n") + (techs.length > evidence.length ? `\n… oraz ${techs.length - evidence.length} dalszych wpisów` : "") });
   out.push({ title: "🧩 Aplikacje / technologie i wersje", rows });
 }
-function buildSummary(f: Facts): Card | null {
+function buildSummary(f: Facts, live = false): Card | null {
   const rows: Row[] = [];
   const add = (k: string, v: unknown) => { if (v === undefined || v === null || v === "") return; rows.push({ k, v: String(v) }); };
   add("IP", f.ip);
@@ -5769,7 +5841,7 @@ function buildSummary(f: Facts): Card | null {
     riskBits.push(`${f.riskScore}/100 ${"█".repeat(n)}${"░".repeat(10 - n)}`);
   }
   add("Ryzyko", riskBits.join(" · "));
-  add("Blacklisty", f.dnsblListed?.length ? `🔴 ${f.dnsblListed.length} (${f.dnsblListed.slice(0, 3).join(", ")}${f.dnsblListed.length > 3 ? "…" : ""})` : "✅ brak");
+  add("Blacklisty", f.dnsblListed?.length ? `🔴 ${f.dnsblListed.length} (${f.dnsblListed.slice(0, 3).join(", ")}${f.dnsblListed.length > 3 ? "…" : ""})` : live && !f.dnsblCounts ? undefined : "✅ brak");
   add("Indeks DNSBL", f.dnsblScore !== undefined ? `${f.dnsblScore}/100 (0 = brak wpisów, 100 = bardzo wysokie ryzyko)` : undefined);
   add("DNSBL — wpisy z kodami", f.dnsblListedDetails?.length ? f.dnsblListedDetails.slice(0, 5).map(d => `${d.target} → ${d.name}${d.codes.length ? ` [${d.codes.join(",")}]` : ""}`).join(" · ") : undefined);
   add("DNSBL — zalecenia", f.dnsblAdvice?.length ? f.dnsblAdvice.slice(0, 3).join(" ") : undefined);
@@ -5920,11 +5992,25 @@ function computeSurfaceScore(f: Facts): void {
   f.surfaceScore = score;
   f.surfaceGrade = surfaceGradeOf(score).grade;
 }
+/** Linki HTML do gotowych exploitów/PoC dla CVE (Exploit-DB, GitHub, Packet Storm, Rapid7/Metasploit). Wynik jest bezpieczny: linkHtml escapuje URL i etykietę. */
+function exploitLinksHtml(ids: string[], limit = 6): string {
+  const clean = uniq(ids.filter(id => /^CVE-\d{4}-\d+$/i.test(id)).map(id => id.toUpperCase())).slice(0, limit);
+  if (!clean.length) return "";
+  const parts = clean.map(id => `<b>${esc(id)}</b>: ${linkHtml(`https://www.exploit-db.com/search?cve=${encodeURIComponent(id)}`, "Exploit-DB — pobierz exploit")} · ${linkHtml(`https://github.com/search?q=${encodeURIComponent(id + " PoC exploit")}&type=repositories`, "GitHub PoC — gotowe payloady")} · ${linkHtml(`https://packetstormsecurity.com/search/?q=${encodeURIComponent(id)}`, "Packet Storm")} · ${linkHtml(`https://www.rapid7.com/db/search?q=${encodeURIComponent(id)}`, "Rapid7 / Metasploit")}`);
+  return `<br>🔗 <b>Exploity do pobrania:</b><br>${parts.join("<br>")}`;
+}
+/** Linki do exploitów dla wykrytych produktów+wersji (gdy nie ma jeszcze konkretnego CVE). */
+function techExploitLinksHtml(techs: Tech[], limit = 6): string {
+  const versioned = uniq(techs.filter(t => t.version).map(t => `${t.name} ${t.version}`)).slice(0, limit);
+  if (!versioned.length) return "";
+  const parts = versioned.map(t => `${esc(t)}: ${linkHtml(`https://www.exploit-db.com/search?q=${encodeURIComponent(t)}`, "Exploit-DB")} · ${linkHtml(`https://packetstormsecurity.com/search/?q=${encodeURIComponent(t)}`, "Packet Storm")} · ${linkHtml(`https://github.com/search?q=${encodeURIComponent(t + " exploit PoC")}&type=repositories`, "GitHub PoC")}`);
+  return `<br>🎯 <b>Exploity dla wykrytych wersji:</b><br>${parts.join("<br>")}`;
+}
 function buildPriorities(f: Facts): Card | null {
   const items: Priority[] = [];
-  const add = (severity: Priority["severity"], label: string, detail: string, action?: string) => {
+  const add = (severity: Priority["severity"], label: string, detail: string, action?: string, links?: string) => {
     if (!detail) return;
-    items.push({ severity, label, detail, action });
+    items.push({ severity, label, detail, action, links });
   };
   const dangling = (f.takeoverDetails || []).filter(d => d.state === "dangling");
   const confirmedTakeover = (f.takeoverDetails || []).filter(d => d.state === "confirmed");
@@ -5932,18 +6018,18 @@ function buildPriorities(f: Facts): Card | null {
   if (confirmedTakeover.length) add("critical", "Subdomain takeover — potwierdzony", confirmedTakeover.map(d => `${d.host}${d.service ? ` (${d.service})` : ""}${d.evidence ? ` — ${d.evidence}` : ""}`).join("\n"), "Natychmiast usuń/przekieruj rekord lub odzyskaj zasób w usłudze hostingowej; potwierdź własność domeny.");
   if (dangling.length) add("critical", "Subdomain takeover (kandydaci)", `${dangling.length} nazw z dangling CNAME: ${dangling.slice(0, 12).map(d => d.host).join(", ")}${dangling.length > 12 ? " …" : ""}`, "Sprawdź, czy usługa hostingowa nadal zwalnia nazwę; jeśli tak, przejmij kontrolę lub usuń rekord CNAME.");
   if (f.zoneTransfer?.length) add("critical", "Otwarty transfer strefy (AXFR)", `${f.zoneTransfer.length} rekordów ujawnionych przez serwer DNS`, "Ogranicz AXFR do zaufanych serwerów secondary i przejrzyj ujawnione rekordy.");
-  if (f.kevCves?.length) add("critical", "CISA KEV", `${f.kevCves.length} CVE aktywnie wykorzystywanych: ${f.kevCves.slice(0, 10).join(", ")}`, "Traktuj jako eksploatowalne: zaplanuj pilną aktualizację i sprawdź ekspozycję usług.");
+  if (f.kevCves?.length) add("critical", "CISA KEV — aktywnie wykorzystywane CVE", `${f.kevCves.length} CVE aktywnie wykorzystywanych: ${f.kevCves.slice(0, 10).join(", ")}`, "Traktuj jako eksploatowalne: zaplanuj pilną aktualizację i sprawdź ekspozycję usług. Burp Suite: porównaj fingerprint wersji z exploitami poniżej; w Repeaterze wyślij żądanie z payloadem z exploitu (najpierw kopia/test).", exploitLinksHtml(f.kevCves));
   const highCves = (f.cveDetails || []).filter(c => (c.cvss || 0) >= 9 || c.kev);
-  if (highCves.length) add("critical", "CVE o krytycznej ocenie", highCves.slice(0, 8).map(c => `${c.id}${c.cvss ? ` CVSS ${c.cvss}` : ""}${c.kev ? " KEV" : ""}`).join(", "), "Ustal, czy podatna wersja jest faktycznie wystawiona; jeśli tak, patchuj lub ogranicz dostęp.");
-  else if (f.cves?.length) add("high", "Wykryte CVE", `${f.cves.length} CVE${f.epssMax !== undefined ? ` · max EPSS ${(f.epssMax * 100).toFixed(2)}%${f.epssCve ? ` (${f.epssCve})` : ""}` : ""}`, "Zweryfikuj trafność dopasowania i priorytetyzuj według EPSS/CVSS oraz ekspozycji sieciowej.");
-  if (f.cpeCveCount) add("high", "CVE dopasowane do aplikacji", `${f.cpeCveCount} CVE po CPE/wersji`, "Sprawdź kartę CPE→NVD/CIRCL, potwierdź wersję i oceń, czy usługa jest publicznie dostępna.");
+  if (highCves.length) add("critical", "CVE o krytycznej ocenie (CVSS ≥ 9 / KEV)", highCves.slice(0, 8).map(c => `${c.id}${c.cvss ? ` CVSS ${c.cvss}` : ""}${c.kev ? " KEV" : ""}${c.title ? ` — ${c.title.slice(0, 80)}` : ""}`).join(", "), "Ustal, czy podatna wersja jest faktycznie wystawiona; jeśli tak, patchuj lub ogranicz dostęp. Burp Suite: w HTTP history znajdź żądania do podatnej aplikacji, wyślij do Repeatera i wstrzyknij payload z exploitu.", exploitLinksHtml(highCves.map(c => c.id)));
+  else if (f.cves?.length) add("high", "Wykryte CVE", `${f.cves.length} CVE${f.epssMax !== undefined ? ` · max EPSS ${(f.epssMax * 100).toFixed(2)}%${f.epssCve ? ` (${f.epssCve})` : ""}` : ""}`, "Zweryfikuj trafność dopasowania i priorytetyzuj według EPSS/CVSS oraz ekspozycji sieciowej. Burp Suite: dopasuj żądania HTTP do podatnej usługi i sprawdź, czy wersja pasuje do exploitów poniżej.", exploitLinksHtml(f.cves));
+  if (f.cpeCveCount) add("high", "CVE dopasowane do aplikacji (CPE/wersja)", `${f.cpeCveCount} CVE po CPE/wersji`, "Sprawdź kartę CPE→NVD/CIRCL, potwierdź wersję i oceń, czy usługa jest publicznie dostępna. Burp Suite: przechwyć nagłówki Server/X-Powered-By, dopasuj wersję do exploitów poniżej.", exploitLinksHtml(Object.values(f.cpeCves || {}).flat()));
   const eolHits = (f.eolStatus || []).filter(e => !e.supported);
-  if (eolHits.length) add("high", "Wersje po End-of-Life", eolHits.map(e => `${e.name} ${e.version}${e.eol ? ` — EOL od ${e.eol}` : ""}`).join("\n"), "Produkt po EOL nie otrzymuje poprawek bezpieczeństwa — zaplanuj aktualizację/migrację i ogranicz ekspozycję do czasu wdrożenia.");
+  if (eolHits.length) add("high", "Wersje po End-of-Life", eolHits.map(e => `${e.name} ${e.version}${e.eol ? ` — EOL od ${e.eol}` : ""}`).join("\n"), "Produkt po EOL nie otrzymuje poprawek bezpieczeństwa — zaplanuj aktualizację/migrację i ogranicz ekspozycję do czasu wdrożenia. Burp Suite: oznacz żądania do tej usługi kolorem (Highlight) i traktuj je jako pierwsze przy ręcznym fuzzingu.");
   const staleWp = (f.wpChecks || []).filter(c => c.outdated);
-  if (staleWp.length) add(staleWp.some(c => c.kind === "plugin") ? "high" : "medium", "Nieaktualne wtyczki / motywy WordPress", staleWp.map(c => `${c.kind === "plugin" ? "wtyczka" : "motyw"} ${c.slug}: ${c.detected}${c.latest ? ` → ${c.latest}` : ""}${c.lastUpdated ? ` (ostatnia aktualizacja ${c.lastUpdated})` : ""}`).join("\n"), "Zaktualizuj komponenty WordPress do najnowszych wersji i sprawdź CVE w WPScan/NVD; usuń wtyczki porzucone lub nieużywane.");
+  if (staleWp.length) add(staleWp.some(c => c.kind === "plugin") ? "high" : "medium", "Nieaktualne wtyczki / motywy WordPress", staleWp.map(c => `${c.kind === "plugin" ? "wtyczka" : "motyw"} ${c.slug}: ${c.detected}${c.latest ? ` → ${c.latest}` : ""}${c.lastUpdated ? ` (ostatnia aktualizacja ${c.lastUpdated})` : ""}`).join("\n"), "Zaktualizuj komponenty WordPress do najnowszych wersji i sprawdź CVE w WPScan/NVD; usuń wtyczki porzucone lub nieużywane. Burp Suite: użyj Intrudera na parametrze ?ver= z listą wersji z katalogu WP, aby potwierdzić wykryte komponenty.");
   const criticalPorts = (f.portDetails || []).filter(p => portInfo(p.port).risk === "critical");
   const highPorts = (f.portDetails || []).filter(p => portInfo(p.port).risk === "high");
-  if (criticalPorts.length) add("critical", "Krytycznie ryzykowne usługi", criticalPorts.map(p => `${portLabel(p.port)}${p.product ? ` (${p.product}${p.version ? ` ${p.version}` : ""})` : ""}`).join(", "), "Zablokuj publiczny dostęp lub dodaj uwierzytelnianie/VPN; sprawdź konfigurację i wersję usługi.");
+  if (criticalPorts.length) add("critical", "Krytycznie ryzykowne usługi", criticalPorts.map(p => `${portLabel(p.port)}${p.product ? ` (${p.product}${p.version ? ` ${p.version}` : ""})` : ""}`).join(", "), "Zablokuj publiczny dostęp lub dodaj uwierzytelnianie/VPN; sprawdź konfigurację i wersję usługi. Burp Suite: dla usług HTTP na tych portach użyj Repeatera do ręcznego sprawdzenia banneru i domyślnych danych (tylko na systemach z uprawnieniem).");
   if (highPorts.length) add("high", "Wysokie ryzyko ekspozycji portów", highPorts.map(p => portLabel(p.port)).join(", "), "Ogranicz dostęp do zaufanych adresów i zweryfikuj, czy usługa musi być publiczna.");
   if (f.riskyServices?.length && !criticalPorts.length && !highPorts.length) add("high", "Ryzykowne usługi", f.riskyServices.join(", "), "Sprawdź, czy usługi muszą być wystawione publicznie.");
   if (f.dnsblListed?.length) {
@@ -5952,14 +6038,14 @@ function buildPriorities(f: Facts): Card | null {
     add("high", "Obecność na blacklistach", `${detail}${f.dnsblScore !== undefined ? `\nIndeks DNSBL: ${f.dnsblScore}/100` : ""}`, f.dnsblAdvice?.length ? f.dnsblAdvice.slice(0, 4).join(" ") : "Sprawdź reputację nadawcy i skrzynki; po naprawie przyczyny złóż wniosek o usunięcie.");
   }
   else if ((f.dnsblScore || 0) >= 30) add("medium", "Wysoki indeks DNSBL", `${f.dnsblScore}/100 mimo braku wpisów w zwróconym zestawie`, "Niektóre listy blokują publiczne resolvery — zweryfikuj reputację przez własny resolver lub panel operatora.");
-  if (f.corsIssues?.length) add("high", "Problemy CORS", f.corsIssues.slice(0, 6).join("\n"), "Ogranicz Access-Control-Allow-Origin do zaufanych źródeł; nie łącz wildcard z credentials.");
+  if (f.corsIssues?.length) add("high", "Problemy CORS", f.corsIssues.slice(0, 6).join("\n"), "Ogranicz Access-Control-Allow-Origin do zaufanych źródeł; nie łącz wildcard z credentials. Burp Suite: w Repeaterze zmień Origin na obcy host i sprawdź, czy odpowiedź zwraca ACAO/ACAC — to potwierdza podatność.");
   if ((f.infoDisclosure?.length || 0) >= 3) add("low", "Nagłówki ujawniają informacje", f.infoDisclosure!.slice(0, 6).join("\n"), "Ukryj wersje i hosty wewnętrzne w nagłówkach produkcyjnych (Server, X-Powered-By, X-Debug-Token).");
   if (f.subdomainRisk && f.subdomainRisk.score >= 50) add(f.subdomainRisk.score >= 75 ? "critical" : "high", "Wysokie ryzyko subdomen", `${f.subdomainRisk.score}/100 · ${f.subdomainRisk.label}${f.nsProviderGroups?.length ? ` · NS: ${f.nsProviderGroups.slice(0, 5).map(g => `${g.provider} (${g.hosts.length})`).join(", ")}` : ""}`, "Przejrzyj dangling CNAME, delegacje NS, panele administracyjne i środowiska nieprodukcyjne; usuń osierocone rekordy.");
   if (/^invalid/i.test(f.rpkiStatus || "")) add("high", "RPKI — ogłoszenie niezgodne z ROA", `${f.rpkiStatus}${f.rpkiRoas?.length ? ` · ROA: ${f.rpkiRoas.join(", ")}` : ""}`, "Zweryfikuj origin ASN i maxLength; niezgodność może być błędem konfiguracji lub próbą przejęcia prefiksu.");
   if (f.mixedContent?.length) add("medium", "Mixed content na stronie HTTPS", `${f.mixedContent.length} zasobów/łączy HTTP: ${f.mixedContent.slice(0, 8).join(", ")}`, "Przenieś wszystkie zasoby na HTTPS; przeglądarki mogą blokować aktywne zasoby HTTP.");
   if (f.sriIssues?.length) add("low", "Brak SRI dla zasobów zewnętrznych", `Hosty bez integrity: ${f.sriIssues.slice(0, 8).join(", ")}`, "Dodaj integrity + crossorigin dla krytycznych bibliotek CDN lub hostuj je lokalnie.");
   if (f.passwordFormCacheIssue) add("high", "Pola hasła bez no-store/private", f.passwordFormCacheIssue, "Ustaw Cache-Control: no-store (lub private, no-store) dla stron logowania i odpowiedzi zawierających dane uwierzytelniające.");
-  if (f.htmlSecrets?.length) add(f.htmlSecrets.length >= 3 ? "critical" : "high", "Potencjalne sekrety / tokeny w HTML", `${f.htmlSecrets.length} podejrzanych wartości (zredagowane):\n${f.htmlSecrets.slice(0, 8).join("\n")}${f.htmlSecrets.length > 8 ? "\n…" : ""}`, "Zweryfikuj każdą wartość ręcznie; jeśli to prawdziwe klucze — natychmiast rotuj i usuń je z kodu oraz historii repozytorium.");
+  if (f.htmlSecrets?.length) add(f.htmlSecrets.length >= 3 ? "critical" : "high", "Potencjalne sekrety / tokeny w HTML", `${f.htmlSecrets.length} podejrzanych wartości (zredagowane):\n${f.htmlSecrets.slice(0, 8).join("\n")}${f.htmlSecrets.length > 8 ? "\n…" : ""}`, "Zweryfikuj każdą wartość ręcznie; jeśli to prawdziwe klucze — natychmiast rotuj i usuń je z kodu oraz historii repozytorium. Burp Suite: sprawdź, czy klucz tokenu występuje w odpowiedziach API (Target → HTTP history → filtr tokenu); nie wysyłaj go nigdzie indziej.");
   if (f.pageFindings?.length) {
     const passwordToForeign = f.pageFindings.filter(p => /polem hasła|pola hasła/i.test(p) && /zewnętrzn/i.test(p));
     const baseHref = f.pageFindings.filter(p => /<base href>/i.test(p));
@@ -5970,7 +6056,7 @@ function buildPriorities(f: Facts): Card | null {
   }
   if (f.pageInfo?.sourceMaps?.length) add("low", "Source maps ujawnione publicznie", f.pageInfo.sourceMaps.slice(0, 6).join("\n"), "Wyłącz publikację map źródeł na produkcji (albo chroń je), aby utrudnić odtworzenie kodu aplikacji.");
   const riskyForm = (f.formFindings || []).filter(line => /GET|CSRF|action po HTTP|hasło w query/i.test(line));
-  if (riskyForm.length) add(riskyForm.some(line => /POST|GET/i.test(line) && /hasło|password/i.test(line)) ? "high" : "medium", "Formularze — metoda / CSRF / cache", riskyForm.slice(0, 6).join("\n"), "Wymuś POST + HTTPS dla formularzy z hasłem, dodaj token CSRF i walidację po stronie serwera; nie loguj danych z query string.");
+  if (riskyForm.length) add(riskyForm.some(line => /POST|GET/i.test(line) && /hasło|password/i.test(line)) ? "high" : "medium", "Formularze — metoda / CSRF / cache", riskyForm.slice(0, 6).join("\n"), "Wymuś POST + HTTPS dla formularzy z hasłem, dodaj token CSRF i walidację po stronie serwera; nie loguj danych z query string. Burp Suite: Intercept logowania sprawdź, czy hasło trafia tylko po HTTPS i czy token CSRF jest rotowany.");
   if (f.bgpVisibility6 && f.bgpVisibility6.fullTable > 0 && f.bgpVisibility6.notSeeing / f.bgpVisibility6.fullTable > 0.2) add("low", "Niska widoczność IPv6 w RIS", `${f.bgpVisibility6.notSeeing}/${f.bgpVisibility6.fullTable} peerów nie widzi prefiksu IPv6`, "Sprawdź ogłaszanie i filtry IPv6, jeśli prefiks powinien być globalnie widoczny.");
   if (f.bgpVisibility && f.bgpVisibility.fullTable > 0 && f.bgpVisibility.notSeeing / f.bgpVisibility.fullTable > 0.2) add("medium", "Niska widoczność BGP w RIS", `${f.bgpVisibility.notSeeing}/${f.bgpVisibility.fullTable} peerów nie widzi prefiksu (${f.bgpVisibility.probes} probe’ów)`, "Sprawdź, czy prefiks jest poprawnie ogłaszany i filtrowany; krótki zasięg może być celowy (anycast/CDN).");
   if ((f.bgpRecent?.total || 0) > 100) add("low", "Duża liczba zmian BGP", `${f.bgpRecent!.announce} ogłoszeń · ${f.bgpRecent!.withdraw} wycofań w ~2 dni`, "Flapping lub częste zmiany mogą wskazywać niestabilność routingu; skoreluj z kartą RIPEstat.");
@@ -5991,12 +6077,12 @@ function buildPriorities(f: Facts): Card | null {
   }
   if (f.torRelay) add("high", "Węzeł Tor", f.torRelay, "Zweryfikuj, czy to oczekiwana rola hosta; ruch może być blokowany przez usługi i WAF.");
   if ((f.spamAppears || 0) > 0) add("medium", "StopForumSpam", `${f.spamAppears} zgłoszeń spam${f.spamFrequency ? ` · częstotliwość ${f.spamFrequency}` : ""}`, "Sprawdź logi rejestracji/kontaktu i zabezpiecz formularze.");
-  if (f.openAdminPanels?.length) add("high", "Publiczne panele administracyjne", f.openAdminPanels.slice(0, 20).join(", "), "Ogranicz dostęp (VPN/IP allowlist), włącz MFA i sprawdź domyślne dane logowania.");
+  if (f.openAdminPanels?.length) add("high", "Publiczne panele administracyjne", f.openAdminPanels.slice(0, 20).join(", "), "Ogranicz dostęp (VPN/IP allowlist), włącz MFA i sprawdź domyślne dane logowania. Burp Suite: przechwyć logowanie do panelu (Proxy → Intercept), sprawdź politykę haseł/MFA i nie testuj brute-force bez pisemnej zgody.");
   const sessionCookieIssues = (f.cookieIssues || []).filter(issue => /sesyj|session|auth|token|sid|jwt|remember/i.test(issue));
-  if (sessionCookieIssues.length) add("high", "Cookies sesyjne bez flag", sessionCookieIssues.slice(0, 8).join("\n"), "Ustaw Secure, HttpOnly i SameSite dla cookies uwierzytelniających.");
+  if (sessionCookieIssues.length) add("high", "Cookies sesyjne bez flag", sessionCookieIssues.slice(0, 8).join("\n"), "Ustaw Secure, HttpOnly i SameSite dla cookies uwierzytelniających. Burp Suite: Target → HTTP history → Cookies — wyfiltruj brakujące flagi i porównaj sesje przed/po logowaniu (fixation/rotation).");
   else if (f.cookieIssues?.length) add("medium", "Problemy z flagami cookies", f.cookieIssues.slice(0, 8).join("\n"), "Popraw atrybuty Secure/HttpOnly/SameSite i prefiksy cookie.");
   const riskyMethods = (f.httpMethods || []).filter(m => ["PUT", "DELETE", "TRACE", "CONNECT"].includes(m));
-  if (riskyMethods.length) add("high", "Ryzykowne metody HTTP", riskyMethods.join(", "), "Wyłącz nieużywane metody na serwerze/proxy i sprawdź kontrolę dostępu.");
+  if (riskyMethods.length) add("high", "Ryzykowne metody HTTP", riskyMethods.join(", "), "Wyłącz nieużywane metody na serwerze/proxy i sprawdź kontrolę dostępu. Burp Suite: w Repeaterze wyślij OPTIONS/TRACE/PUT na spokojny endpoint i porównaj statusy z GET.");
   if (f.dmarcPolicy && /^(none|brak)/i.test(f.dmarcPolicy)) add("medium", "DMARC nie egzekwuje polityki", `Polityka: ${f.dmarcPolicy}`, "Ustaw p=quarantine lub p=reject po analizie raportów DMARC.");
   if (f.spfPolicy && /^\+/.test(f.spfPolicy)) add("medium", "Permisywny SPF (+all)", "SPF kończy się mechanizmem +all", "Zmień na -all lub ~all i zweryfikuj wszystkie legalne źródła poczty.");
   if ((f.spfLookupCount || 0) > 10) add("medium", "SPF przekracza limit DNS", `${f.spfLookupCount} zapytań w odczytanym drzewie (limit 10)`, "Zredukuj liczbę mechanizmów include/redirect, aby uniknąć permerror i utraty dostarczalności.");
@@ -6008,7 +6094,7 @@ function buildPriorities(f: Facts): Card | null {
   if (f.bgpMoas) add("medium", "MOAS / wiele originów BGP", (f.bgpOrigins || []).join(", "), "Zweryfikuj, czy wiele originów jest zamierzone; MOAS może wskazywać na błąd routingu lub przejęcie prefiksu.");
   if (f.wildcardDns) add("low", "Wildcard DNS", `Losowe nazwy rozwiązują się do: ${f.wildcardDns}`, "Wildcard utrudnia wykrywanie subdomen; potwierdź, czy jest zamierzony, i filtruj fałszywe trafienia.");
   const endpoints = f.pageInfo?.endpoints || [];
-  if (endpoints.length) add("low", "Endpointy/API ujawnione w JS", `${endpoints.length} ścieżek, m.in.: ${endpoints.slice(0, 8).join(", ")}`, "Sprawdź autoryzację, walidację i rate limiting na ujawnionych endpointach.");
+  if (endpoints.length) add("low", "Endpointy/API ujawnione w JS", `${endpoints.length} ścieżek, m.in.: ${endpoints.slice(0, 8).join(", ")}`, "Sprawdź autoryzację, walidację i rate limiting na ujawnionych endpointach. Burp Suite: wyślij endpointy do Intrudera (test IDOR/PUT/DELETE po zmianie tokenu) i do Repeatera z payloadami z sekcji exploitów.");
   const recon: string[] = [];
   if (f.subdomainCount) recon.push(`${f.subdomainCount} realnych subdomen`);
   if (f.discoveredSubdomains?.length) recon.push(`${f.discoveredSubdomains.length} nazw z CT/OSINT`);
@@ -6022,7 +6108,7 @@ function buildPriorities(f: Facts): Card | null {
   if (f.announcedPrefixCount) add("info", "Prefiksy ASN", `${f.announcedPrefixCount} prefiksów ogłaszanych przez ${f.asn ? `AS${asnNumber(f.asn)}` : "operatora"}`, "Porównaj zakres z faktycznie używanymi adresami i sprawdź, czy nie ma nieoczekiwanych ogłoszeń.");
   if (f.technologies?.length) {
     const withVersion = f.technologies.filter(t => t.version);
-    if (withVersion.length) add("info", "Wersje aplikacji do weryfikacji", uniq(withVersion.map(t => `${t.name} ${t.version}`)).slice(0, 15).join(", "), "Porównaj z endoflife.date i NVD; wersja ujawniona w bannerze bywa nieaktualna lub celowo zmieniona.");
+    if (withVersion.length) add("info", "Wersje aplikacji do weryfikacji", uniq(withVersion.map(t => `${t.name} ${t.version}`)).slice(0, 15).join(", "), "Porównaj z endoflife.date i NVD; wersja ujawniona w bannerze bywa nieaktualna lub celowo zmieniona. Burp Suite: nagłówki Server/X-Powered-By przechwyć w Proxy → HTTP history i porównaj z exploitami dla wersji.", techExploitLinksHtml(f.technologies || []));
   }
   if (!items.length) return null;
   items.sort((a, b) => SEVERITY_RANK[a.severity] - SEVERITY_RANK[b.severity] || a.label.localeCompare(b.label));
@@ -6033,17 +6119,18 @@ function buildPriorities(f: Facts): Card | null {
   const rows: Row[] = [
     { k: "Podsumowanie", v: `${items.length} priorytetów · krytyczne: ${counts.critical} · wysokie: ${counts.high} · średnie: ${counts.medium} · niskie: ${counts.low} · info: ${counts.info}` },
     { k: "Jak czytać tę kartę", v: "Zebrane sygnały pochodzą z pasywnych źródeł OSINT, publicznych rejestrów i odczytów konfiguracyjnych wykonanych przez skaner. Lista jest sortowana od najwyższego potencjalnego wpływu; poziom opisuje pilność sprawdzenia, a nie pewność wykorzystania. Każdy punkt zawiera zaobserwowany szczegół oraz praktyczny następny krok. Brak punktu oznacza brak sygnału w dostępnych odpowiedziach, nie gwarancję bezpieczeństwa." },
-    { k: "Zakres danych", v: "Uwzględniane są m.in. takeover i osierocone rekordy, AXFR, CVE/KEV/EPSS, ekspozycja portów i paneli, DNSBL, CORS, nagłówki i cookies, formularze oraz metody HTTP, TLS i certyfikaty CT, DNS i poczta (SPF/DMARC), RPKI/BGP, subdomeny, technologie, endpointy oraz historyczne ślady OSINT. Zestaw zależy od celu i dostępności źródeł." },
+    { k: "Zakres danych", v: "Uwzględniane są m.in. takeover i osierocone rekordy, AXFR, CVE/KEV/EPSS z klikalnymi linkami do exploitów (Exploit-DB, GitHub PoC, Packet Storm, Rapid7/Metasploit) oraz podpowiedziami Burp Suite przy każdym sygnale, ekspozycja portów i paneli, DNSBL, CORS, nagłówki i cookies, formularze oraz metody HTTP, TLS i certyfikaty CT, DNS i poczta (SPF/DMARC), RPKI/BGP, subdomeny, technologie, endpointy oraz historyczne ślady OSINT. Zestaw zależy od celu i dostępności źródeł." },
     { k: "Legenda i weryfikacja", v: "🔴 krytyczny · 🟠 wysoki · 🟡 średni · 🔵 niski · ⚪ informacyjny\nPotwierdź obserwację bezpośrednio na zasobie i sprawdź jej aktualność, zakres oraz kontekst właściciela. Wersje z bannerów, wyniki reputacyjne, dane historyczne i dopasowania CVE mogą być niepełne albo nieaktualne; nie traktuj ich samodzielnie jako dowodu podatności." },
   ];
   items.forEach((item, index) => {
-    rows.push({ k: `${index + 1}. ${labelMap[item.severity]} — ${item.label}`, v: `${item.detail}${item.action ? `\n→ ${item.action}` : ""}` });
+    const base = item.links ? `${esc(item.detail)}${item.action ? `\n→ ${esc(item.action)}` : ""}` : `${item.detail}${item.action ? `\n→ ${item.action}` : ""}`;
+    rows.push({ k: `${index + 1}. ${labelMap[item.severity]} — ${item.label}`, v: `${base}${item.links || ""}`, html: Boolean(item.links) });
   });
   return { title: "🧭 Priorytety (dane pasywne)", rows };
 }
 function buildAttackSurface(f: Facts): Card | null {
   const rows: Row[] = [];
-  const add = (k: string, v: unknown) => { if (v === undefined || v === null || v === "") return; rows.push({ k, v: String(v) }); };
+  const add = (k: string, v: unknown, html = false) => { if (v === undefined || v === null || v === "") return; rows.push({ k, v: String(v), html }); };
   add("Cel", [f.hostname, f.ip].filter(Boolean).join(" / "));
   if (f.surfaceScore !== undefined) {
     const g = surfaceGradeOf(f.surfaceScore);
@@ -6190,10 +6277,16 @@ function buildAttackSurface(f: Facts): Card | null {
   if (f.cpes?.length) vulns.push(`CPE: ${f.cpes.slice(0, 15).join(", ")}${f.cpes.length > 15 ? " …" : ""}`);
   if (f.cveDetails?.length) {
     const top = [...f.cveDetails].sort((a, b) => (b.kev ? 1 : 0) - (a.kev ? 1 : 0) || (b.cvss || 0) - (a.cvss || 0) || (b.epss || 0) - (a.epss || 0));
-    vulns.push(`CVE (top ${Math.min(top.length, 20)}):\n${top.slice(0, 20).map(c => `${c.id}${c.kev ? " 🔥KEV" : ""}${c.cvss ? ` · CVSS ${c.cvss}` : ""}${c.severity ? ` (${c.severity})` : ""}${c.epss !== undefined ? ` · EPSS ${(c.epss * 100).toFixed(1)}%` : ""}${c.title ? ` · ${c.title.slice(0, 120)}` : ""}`).join("\n")}`);
+    vulns.push(`CVE (top ${Math.min(top.length, 20)}):\n${top.slice(0, 20).map(c => `${esc(c.id)}${c.kev ? " 🔥KEV" : ""}${c.cvss ? ` · CVSS ${c.cvss}` : ""}${c.severity ? ` (${c.severity})` : ""}${c.epss !== undefined ? ` · EPSS ${(c.epss * 100).toFixed(1)}%` : ""}${c.title ? ` · ${esc(c.title.slice(0, 120))}` : ""}`).join("\n")}`);
+    const exploitLinks = top.slice(0, 8).map(c => `${esc(c.id)}${c.title ? ` — ${esc(c.title.slice(0, 80))}` : ""}\n  • ${linkHtml(`https://www.exploit-db.com/search?cve=${encodeURIComponent(c.id)}`, "Exploit-DB — pobierz exploit")}\n  • ${linkHtml(`https://github.com/search?q=${encodeURIComponent(c.id + " PoC exploit")}&type=repositories`, "GitHub PoC — gotowe payloady")}\n  • ${linkHtml(`https://packetstormsecurity.com/search/?q=${encodeURIComponent(c.id)}`, "Packet Storm — exploity")}\n  • ${linkHtml(`https://www.rapid7.com/db/search?q=${encodeURIComponent(c.id)}`, "Rapid7 DB — moduły Metasploit")}`).join("\n");
+    vulns.push(`\n🔗 Exploity / payloady dla CVE:\n${exploitLinks}\n\nWykorzystanie: pobierz exploit dla potwierdzonej wersji aplikacji (searchsploit <CVE> w Kali/offline), otestuj najpierw w labie, potem nieinwazyjnie na celu. Burp Suite: Repeater — wklej body/parametry z exploitu; Intruder — fuzzuj parametr wskazany w PoC.`);
   } else if (f.cves?.length) vulns.push(`CVE: ${f.cves.slice(0, 30).join(", ")}${f.cves.length > 30 ? " …" : ""}`);
   if (f.kevCves?.length) vulns.push(`CISA KEV: ${f.kevCves.join(", ")}`);
-  if (vulns.length) add("Podatności", vulns.join("\n"));
+  if (f.cves?.length || f.cpeCveCount) {
+    const versionedTechs = uniq((f.technologies || []).filter(t => t.version).map(t => `${t.name} ${t.version}`));
+    if (versionedTechs.length) vulns.push(`\n🎯 Wersje aplikacji → sprawdź exploity dla konkretnej wersji:\n${versionedTechs.slice(0, 12).map(t => `${esc(t)} → ${linkHtml(`https://www.exploit-db.com/search?q=${encodeURIComponent(t)}`, "Exploit-DB (produkt + wersja)")} · ${linkHtml(`https://github.com/search?q=${encodeURIComponent(t + " exploit PoC")}&type=repositories`, "GitHub PoC")}`).join("\n")}\n\nJak szukać exploitów offline: searchsploit strona lub wersja (np. searchsploit apache 2.4.49) — Kali ma bazę Exploit-DB lokalnie.`);
+  }
+  if (vulns.length) add("Podatności i exploity", vulns.join("\n"), true);
 
   const osint: string[] = [];
   if (f.otxPulses) osint.push(`OTX: ${f.otxPulses} pulsów${f.otxReputation !== undefined ? ` · reputacja ${f.otxReputation}` : ""}`);
@@ -6264,6 +6357,22 @@ function buildAttackSurface(f: Facts): Card | null {
   if (f.dnsblListed?.length) next.push("Wyjaśnij wpisy na blacklistach i zabezpiecz formularze oraz skrzynki e-mail.");
   if (f.riskyServices?.length) next.push("Ogranicz publiczny dostęp do ryzykownych usług (VPN, allowlist, auth).");
   if (f.discoveredSubdomains?.length) next.push("Rozszerz rekonesans o nazwy z CT/OSINT i sprawdź ich własność oraz zapomniane usługi.");
+
+  const burp: string[] = [];
+  burp.push("1. Proxy → HTTP history: wyślij wszystkie żądania do celu z tego skanowania (host/URL z kart powyżej). Zaznacz kolorem żądania do: CVE/KEV, paneli admin, formularzy logowania i endpointów API.");
+  if (f.technologies?.some(t => t.version)) burp.push(`2. Wersje z bannerów (${uniq((f.technologies || []).filter(t => t.version).map(t => `${t.name} ${t.version}`)).slice(0, 8).join(", ")}): porównaj nagłówki Server/X-Powered-By z HTTP history, a potem linki „Exploity dla wersji” w sekcji Podatności.`);
+  if (f.cves?.length || f.cveDetails?.length) burp.push("3. CVE/KEV: dla każdego CVE pobierz PoC (Exploit-DB/GitHub/Packet Storm powyżej), wklej payload do Repeatera w miejsce parametru wskazanego w exploicie; Intruder — tylko na parametrze z PoC i z małą listą, na kopii/stagingu jeśli to możliwe.");
+  if (f.pageInfo?.endpoints?.length) burp.push(`4. Endpointy z JS (${f.pageInfo.endpoints.length}): Target → Site map → wyślij każdy endpoint do Repeatera; testuj autoryzację (zmień/usuwaj token), IDOR (zmień ID obiektu) i metody PUT/DELETE tylko, gdy zakres testu to dopuszcza.`);
+  if (f.pageInfo?.forms) burp.push(`5. Formularze (${f.pageInfo.forms}): Intercept wysyłki — sprawdź HTTPS, token CSRF, metodę POST dla haseł i walidację po stronie serwera (Repeater: usuń/zmień pole, porównaj błędy).`);
+  if (f.corsIssues?.length) burp.push("6. CORS: Repeater — zmień Origin na https://evil.example; jeśli odpowiedź odbija ACAO z ACAC=true dla obcego Originu, to potwierdzony problem.");
+  if (f.cookieIssues?.length) burp.push("7. Cookies: Target → HTTP history → Cookies; sprawdź Secure/HttpOnly/SameSite/Prefix i rotację sesji po logowaniu (porównaj cookie przed/po w Repeaterze).");
+  if (f.httpMethods?.length) burp.push(`8. Metody HTTP (${f.httpMethods.join(", ")}): Repeater — wyślij OPTIONS, a potem TRACE/PUT/DELETE na spokojny zasób; porównaj statusy z GET (${f.httpMethods.join("/")}).`);
+  if (f.openAdminPanels?.length) burp.push(`9. Panele (${f.openAdminPanels.slice(0, 6).join(", ")}): Intercept logowania, sprawdź MFA/politykę haseł; nie wykonuj brute-force/MFA-bypass bez pisemnej zgody właściciela.`);
+  if (f.securityScore !== undefined && f.securityScore < 75) burp.push(`10. Nagłówki: ocena ${f.securityScore}% — sprawdź brakujące (${(f.securityHeadersMissing || []).slice(0, 6).join(", ")}) w odpowiedziach z HTTP history; nagłówki bezpieczeństwa oceniaj passywnie, bez payloadów.`);
+  if (f.htmlSecrets?.length) burp.push("11. Sekrety z HTML: przeszukaj HTTP history po fragmencie sekretu (filtr), aby zobaczyć, które odpowiedzi go ujawniają; prawdziwy klucz rotuj natychmiast — Burp służy tylko do korelacji, nie do używania cudzego klucza.");
+  if (f.sriIssues?.length) burp.push(`12. SRI: hosty bez integrity (${f.sriIssues.slice(0, 6).join(", ")}) — w Site map sprawdź te skrypty; przy ich podmianie przeglądarka wykona dowolny JS, więc traktuj priorytetowo.`);
+  burp.push("Workflow: najpierw pasywnie zmapuj (Site map + HTTP history), potem 1 żądanie w Repeaterze z payloadem z PoC, dopiero potem ewentualny Intruder z małą listą payloadów z exploitu. Zapisuj żądanie/odpowiedź jako dowód (Burp → Save items).");
+  add("🧪 Burp Suite — jak wykorzystać te dane", burp.join("\n"));
   if (next.length) add("Szybkie testy / next steps", next.join("\n"));
 
   return rows.length > 1 ? { title: "🗺️ Attack surface — dla pentestera", rows } : null;
@@ -6283,6 +6392,8 @@ function buildCveLinks(f: Facts): Card | null {
     add(`${id} (CVE.org)`, `https://www.cve.org/CVERecord?id=${id}`);
     add(`${id} (Exploit-DB)`, `https://www.exploit-db.com/search?cve=${encodeURIComponent(id)}`);
     add(`${id} (GitHub PoC)`, `https://github.com/search?q=${encodeURIComponent(id + " PoC exploit")}&type=repositories`);
+    add(`${id} (Packet Storm)`, `https://packetstormsecurity.com/search/?q=${encodeURIComponent(id)}`);
+    add(`${id} (Rapid7/Metasploit)`, `https://www.rapid7.com/db/search?q=${encodeURIComponent(id)}`);
   }
   if (f.cveDetails?.some(c => c.refs?.length)) {
     const interesting = f.cveDetails
@@ -6295,7 +6406,7 @@ function buildCveLinks(f: Facts): Card | null {
     }
   }
   if (f.kevCves?.length) add("CISA KEV — szukaj", "https://www.cisa.gov/known-exploited-vulnerabilities-catalog");
-  return { title: "🔗 CVE — źródła i PoC", rows: [{ k: "Otwórz", v: links.join(" · "), html: true }] };
+  return { title: "🔗 CVE — źródła i PoC", rows: [{ k: "Otwórz", v: links.join(" · "), html: true }, { k: "Offline (Kali)", v: "searchsploit <CVE>  —  lokalna baza Exploit-DB; po pobraniu exploitu sprawdź wersję docelową w nagłówku pliku i przetestuj najpierw w labie/stagingu." }] };
 }
 function buildLinks(f: Facts): Card {
   const links: string[] = [];
@@ -6329,14 +6440,18 @@ function buildLinks(f: Facts): Card {
   }
   return { title: "🔗 Dalsza analiza (linki zewnętrzne)", rows: [{ k: "Otwórz", v: links.join(" · "), html: true }] };
 }
+let scanSequence = 0;
 async function scan(raw: string) {
   const status = $("#status");
   const btn = $("#scan") as HTMLButtonElement;
   const bar = $("#progress-bar") as HTMLElement;
+  const resultsRoot = $("#results");
+  const scanId = ++scanSequence;
+  resetScanCaches();
   btn.disabled = true;
   bar.style.width = "0%";
+  resultsRoot.innerHTML = "";
   status.textContent = "Skanowanie…";
-  const cards: Card[] = [];
   const step = (pct: number, msg: string) => { bar.style.width = pct + "%"; status.textContent = msg; };
   let target = raw.trim();
   try { if (/^https?:\/\//i.test(target)) target = new URL(target).hostname; } catch {}
@@ -6352,74 +6467,120 @@ async function scan(raw: string) {
   const ip = target;
   if (!ip || !isIP(ip)) { status.textContent = "Nie udało się ustalić IP."; btn.disabled = false; return; }
   const facts: Facts = { ip, hostname: hostname || undefined, risk: [] };
-  step(8, "PTR…");
-  const ptr = await resolvePtr(ip).catch(() => undefined);
-  if (ptr) facts.ptr = ptr;
+
+  // Progressive rendering: cards are appended as soon as each probe finishes,
+  // and a provisional summary at the top is refreshed while the scan runs.
+  const rawCards: Card[] = [];
+  let renderedCards = 0;
+  let liveSummaryEl: HTMLElement | null = null;
+  let liveTimer: number | null = null;
+  let liveActive = true;
+  const flushLive = () => {
+    if (!liveActive || scanId !== scanSequence) return;
+    while (renderedCards < rawCards.length) resultsRoot.appendChild(buildCardElement(rawCards[renderedCards++]));
+    const liveSummary = buildSummary(facts, true);
+    if (liveSummary && liveSummary.rows.length > 1) {
+      const el = buildCardElement({ ...liveSummary, title: "🎯 Podsumowanie celu — na żywo" });
+      if (liveSummaryEl && liveSummaryEl.isConnected) liveSummaryEl.replaceWith(el);
+      else resultsRoot.prepend(el);
+      liveSummaryEl = el;
+    }
+  };
+  const scheduleLive = () => {
+    if (!liveActive || scanId !== scanSequence || liveTimer !== null) return;
+    liveTimer = window.setTimeout(() => { liveTimer = null; flushLive(); }, 250);
+  };
+  const cards: Card[] = new Proxy(rawCards, {
+    get(t, prop, receiver) {
+      if (prop === "push") {
+        return (...items: Card[]) => { const len = t.push(...items); scheduleLive(); return len; };
+      }
+      const value = Reflect.get(t, prop, receiver);
+      return typeof value === "function" ? value.bind(t) : value;
+    },
+  });
+
+  // Progress reflects individual finished tasks instead of coarse phases.
+  let totalTasks = 0;
+  let doneTasks = 0;
+  const track = <T>(label: string, promise: Promise<T>): Promise<T> => {
+    totalTasks++;
+    return promise.catch(error => { console.error(`[scan] ${label}:`, error); return undefined as T; }).finally(() => {
+      doneTasks++;
+      if (scanId !== scanSequence) return;
+      bar.style.width = `${Math.min(97, Math.round((doneTasks / Math.max(1, totalTasks)) * 100))}%`;
+      status.textContent = `Skanowanie ${ip}… ukończono ${doneTasks}/${totalTasks} zadań · ${label}`;
+      scheduleLive();
+    });
+  };
+  const run = (label: string, promise: Promise<unknown>) => track(label, promise);
   step(10, `Skanowanie ${ip}…`);
-  await Promise.allSettled([
-    probeGeo(ip, facts, cards),
-    probeRdap(ip, facts, cards),
-    probeIp2c(ip, facts, cards),
+
+  // All independent work starts immediately. DNS/domain probes do not depend
+  // on IP reputation, routing history does not depend on domain probes, and
+  // CPE/NVD lookups run alongside domain reconnaissance.
+  const ptrP = run("PTR", resolvePtr(ip).then(p => { if (p) facts.ptr = p; }));
+  const geoP = Promise.all([
+    run("Geo / RDAP / ip2c", probeGeo(ip, facts, cards)),
+    run("RDAP", probeRdap(ip, facts, cards)),
+    run("ip2c", probeIp2c(ip, facts, cards)),
   ]);
-  step(30, "BGP, reputacja, threat intel…");
-  await Promise.allSettled([
-    addRipeIntel(ip, facts, cards),
-    addCymruIntel(ip, facts, cards),
-    addIpGuideIntel(ip, facts, cards),
-    addRipeHierarchyIntel(ip, facts, cards),
-    addBgpViewIntel(ip, facts, cards),
-    addIpQueryIntel(ip, facts, cards),
-    addOtxIntel(ip, facts, cards),
-    addIpapiIsIntel(ip, facts, cards),
-    addReverseIpIntel(ip, facts, cards),
-    addDnsblIntel(ip, hostname || undefined, facts, cards),
-    addStopForumSpamIntel(ip, facts, cards),
-    addTorRelayIntel(ip, facts, cards),
-    addHttpHeadersIntel(hostname || undefined, ip, facts, cards),
-    addWhatWebIntel(hostname || undefined, ip, facts, cards),
-    addPageLinksIntel(hostname || undefined, ip, facts, cards),
-    probeShodan(ip, facts, cards),
-    probeTorExit(ip, facts, cards),
+  const ipIntelP = Promise.all([
+    run("RIPE", addRipeIntel(ip, facts, cards)),
+    run("Team Cymru", addCymruIntel(ip, facts, cards)),
+    run("ip.guide", addIpGuideIntel(ip, facts, cards)),
+    run("RIPE hierarchia", addRipeHierarchyIntel(ip, facts, cards)),
+    run("BGPView", addBgpViewIntel(ip, facts, cards)),
+    run("IPQuery", addIpQueryIntel(ip, facts, cards)),
+    run("AlienVault OTX (IP)", addOtxIntel(ip, facts, cards)),
+    run("ipapi.is", addIpapiIsIntel(ip, facts, cards)),
+    run("Reverse IP", addReverseIpIntel(ip, facts, cards)),
+    run("DNSBL", addDnsblIntel(ip, hostname || undefined, facts, cards)),
+    run("StopForumSpam", addStopForumSpamIntel(ip, facts, cards)),
+    run("Tor (relay)", addTorRelayIntel(ip, facts, cards)),
+    run("Nagłówki HTTP / HTML", addHttpHeadersIntel(hostname || undefined, ip, facts, cards)),
+    run("WhatWeb", addWhatWebIntel(hostname || undefined, ip, facts, cards)),
+    run("HackerTarget linki", addPageLinksIntel(hostname || undefined, ip, facts, cards)),
+    run("Shodan InternetDB", probeShodan(ip, facts, cards)),
+    run("Tor exit", probeTorExit(ip, facts, cards)),
   ]);
-  step(55, "Historia routingu BGP…");
-  await addRoutingHistoryIntel(ip, facts, cards).catch(() => {});
-  step(60, "Analiza portów i podatności…");
-  if (facts.openPorts?.length) addPortIntel(facts, cards);
-  step(64, "Dopasowanie CVE do wykrytych aplikacji (CPE→NVD)…");
-  await addCpeCveIntel(facts, cards).catch(() => {});
-  if (facts.cves?.length) {
-    step(72, "Wzbogacanie CVE (CVSS / EPSS)…");
-    await addCveEnrichment(facts, cards).catch(() => {});
-  }
-  if (hostname) {
-    step(80, "Analiza domeny, DNS, CT, subdomen, Wayback…");
-    await Promise.allSettled([
-      addDomainIntel(hostname, facts, cards),
-      addEmailSecurityIntel(hostname, facts, cards),
-      addEmailInfraIntel(hostname, facts, cards),
-      addCertificateTransparency(hostname, facts, cards),
-      addTlsIntel(hostname, ip, facts, cards),
-      addCommonSubdomains(hostname, facts, cards),
-      addRobotsSecurityTxt(hostname, facts, cards),
-      addDnsServiceIntel(hostname, facts, cards),
-      addWellKnownIntel(hostname, facts, cards),
-      addZoneTransferIntel(hostname, facts, cards),
-      addOtxDomainIntel(hostname, facts, cards),
-      addWaybackIntel(hostname, facts, cards),
-    ]);
-    step(88, "Subdomeny — takeover i punkty wejścia…");
-    await addSubdomainTakeoverIntel(hostname, facts, cards).catch(() => {});
-  }
-  applyConsensus(facts);
-  if (facts.asn) {
-    step(92, "PeeringDB…");
-    await addPeeringDb(facts.asn, facts, cards).catch(() => {});
-  }
-  step(94, "Weryfikacja EOL / aktualności wersji…");
-  await Promise.allSettled([
-    addEolIntel(facts, cards),
-    addWpFreshnessIntel(facts, cards),
-  ]);
+  const routingP = run("Historia routingu BGP", addRoutingHistoryIntel(ip, facts, cards));
+  const domainBatchP = hostname ? Promise.all([
+    run("DNS domeny", addDomainIntel(hostname, facts, cards)),
+    run("E-mail security", addEmailSecurityIntel(hostname, facts, cards)),
+    run("Infrastruktura e-mail", addEmailInfraIntel(hostname, facts, cards)),
+    run("Certyfikaty CT", addCertificateTransparency(hostname, facts, cards)),
+    run("TLS", addTlsIntel(hostname, ip, facts, cards)),
+    run("Subdomeny — DNS brute", addCommonSubdomains(hostname, facts, cards)),
+    run("robots.txt / security.txt", addRobotsSecurityTxt(hostname, facts, cards)),
+    run("DNS SRV / HTTPS / TLSA", addDnsServiceIntel(hostname, facts, cards)),
+    run("Well-known", addWellKnownIntel(hostname, facts, cards)),
+    run("AXFR", addZoneTransferIntel(hostname, facts, cards)),
+    run("AlienVault OTX (domena)", addOtxDomainIntel(hostname, facts, cards)),
+    run("Wayback Machine", addWaybackIntel(hostname, facts, cards)),
+  ]) : Promise.resolve([]);
+  const takeoverP = domainBatchP.then(() => hostname ? run("Subdomeny — takeover", addSubdomainTakeoverIntel(hostname, facts, cards)) : undefined);
+  const domainP = Promise.all([domainBatchP, takeoverP]);
+
+  const postIntelP = (async () => {
+    await Promise.all([geoP, ipIntelP]);
+    if (scanId !== scanSequence) return;
+    applyConsensus(facts);
+    if (facts.openPorts?.length) { addPortIntel(facts, cards); scheduleLive(); }
+    const peeringP = facts.asn ? run("PeeringDB", addPeeringDb(facts.asn, facts, cards)) : Promise.resolve();
+    const cveP = (async () => {
+      await run("CPE→CVE", addCpeCveIntel(facts, cards));
+      if (facts.cves?.length) await run("Wzbogacanie CVE", addCveEnrichment(facts, cards));
+    })();
+    const wpP = run("WordPress — aktualność", addWpFreshnessIntel(facts, cards));
+    const eolP = Promise.all([ipIntelP, domainBatchP]).then(() => run("End-of-Life", addEolIntel(facts, cards)));
+    await Promise.all([peeringP, cveP, wpP, eolP]);
+  })();
+
+  await Promise.all([ptrP, geoP, ipIntelP, routingP, domainP, postIntelP]);
+  if (scanId !== scanSequence) return;
+  liveActive = false;
+  if (liveTimer !== null) { clearTimeout(liveTimer); liveTimer = null; }
   step(95, "Porządkowanie technologii…");
   addTechnologiesCard(facts, cards);
   step(96, "Podsumowanie…");
