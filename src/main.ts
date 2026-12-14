@@ -3515,14 +3515,13 @@ async function addVerifiedExploits(facts: Facts): Promise<void> {
     const push = (l: ExploitLink) => { if (l.url && /^https?:\/\//i.test(l.url) && !byUrl.has(l.url)) byUrl.set(l.url, l); };
     // referencje z rekordu CVE wskazujace PoC/exploity
     for (const r of cve.refs || []) if (/github|exploit-db|packetstorm|vulncheck|rapid7|zeroday|exploit|poc/i.test(r)) { let host = r; try { host = new URL(r).hostname; } catch {} push({ source: "referencje CVE", label: host, url: r }); }
-    const [advResp, repoResp, osvResp, edbText, edbDdgText, msfText, r7vulnText, r7Html, msfPaths] = await Promise.all([
+    const [advResp, repoResp, osvResp, edbText, edbDdgText, msfText, r7vulnText, msfPaths] = await Promise.all([
       getJson(`https://api.github.com/advisories?cve_id=${encodeURIComponent(id)}`, { headers: ghHeaders }).catch(() => null),
       idx < 3 ? getJson(`https://api.github.com/search/repositories?q=${encodeURIComponent(id + " exploit")}&per_page=10&sort=stars&order=desc`, { headers: ghHeaders }).catch(() => null) : Promise.resolve(null),
       getJson(`https://api.osv.dev/v1/vulns/${encodeURIComponent(id)}`).catch(() => null),
       jinaText(`https://www.exploit-db.com/search?cve=${encodeURIComponent(id)}`).catch(() => null),
       jinaText(`https://html.duckduckgo.com/html/?q=${encodeURIComponent(`site:exploit-db.com/exploits "${id}"`)}`).catch(() => null),
       jinaText(`https://html.duckduckgo.com/html/?q=${encodeURIComponent(`site:rapid7.com/db/modules "${id}"`)}`).catch(() => null),
-      jinaText(`https://www.rapid7.com/db/vulnerabilities/${id.toLowerCase()}/`).catch(() => null),
       jinaText(`https://www.rapid7.com/db/vulnerabilities/${id.toLowerCase()}/`).catch(() => null),
       msfModulePaths().catch(() => [] as string[]),
     ]);
@@ -3571,9 +3570,9 @@ async function addVerifiedExploits(facts: Facts): Promise<void> {
         if (seenDdg.size >= 4) break;
       }
     }
-    if (r7Html && r7Html.toLowerCase().includes(id.toLowerCase())) {
+    if (r7vulnText && r7vulnText.toLowerCase().includes(id.toLowerCase())) {
       const seenRaw = new Set<string>();
-      for (const m of r7Html.matchAll(/\/db\/modules\/(exploit|auxiliary)\/[A-Za-z0-9_\-\/]+/g)) {
+      for (const m of r7vulnText.matchAll(/\/db\/modules\/(exploit|auxiliary)\/[A-Za-z0-9_\-\/]+/g)) {
         const path = m[0].endsWith("/") ? m[0] : m[0] + "/";
         const direct = `https://www.rapid7.com${path}`;
         if (seenRaw.has(direct)) continue; seenRaw.add(direct);
@@ -3608,7 +3607,7 @@ async function addVerifiedExploits(facts: Facts): Promise<void> {
     }
     if (msfPaths?.length) {
       const stopWords = new Set(["remote", "code", "execution", "vulnerability", "vulnerabilities", "attacker", "allows", "affected", "versions", "version", "through", "discovered", "unspecified", "multiple", "products", "product", "server", "service", "application", "software", "system", "windows", "linux", "could", "before", "after", "which", "that", "this"]);
-      const tokens = uniq(`${cve.title || ""} ${(cve.description || "").slice(0, 800)} ${adv?.summary || ""} ${(adv?.description || "").slice(0, 800)} ${(facts.technologies || []).map(t => t.name).join(" ")}`.toLowerCase().split(/[^a-z0-9_]+/).filter(w => w.length >= 5 && !stopWords.has(w)).flatMap(w => [w, w.replace(/\d+$/, "")]).filter(w => w.length >= 5));
+      const tokens = uniq(`${cve.title || ""} ${(cve.description || "").slice(0, 800)} ${adv?.summary || ""} ${(adv?.description || "").slice(0, 800)} ${(facts.technologies || []).map(t => t.name).join(" ")} ${[...byUrl.values()].map(l => l.label).join(" ")}`.toLowerCase().split(/[^a-z0-9_]+/).filter(w => w.length >= 5 && !stopWords.has(w)).flatMap(w => [w, w.replace(/\d+$/, "")]).filter(w => w.length >= 5));
       const cveSlug = id.toLowerCase().replace(/-/g, "_");
       const idPart = id.slice(4);
       const scorePath = (path: string) => { const lp = path.toLowerCase(); let sc = (lp.includes(cveSlug) ? 100 : 0) + (path.startsWith("modules/exploits/") ? 5 : 0); for (const t of tokens) if (lp.includes(t)) sc += 10; return sc; };
@@ -5961,7 +5960,7 @@ function addTechnologiesCard(facts: Facts, out: Card[]): void {
     const prefix = `cpe:2.3:a:${vendor}:${product}:`;
     const entries = Object.entries(facts.cpeCves || {}).filter(([key]) => key.startsWith(prefix));
     const ids = uniq(entries.flatMap(([, list]) => list));
-    techCveLines.push(`${tech.name} ${tech.version}${ids.length ? ` — ${ids.length} CVE: ${ids.slice(0, 10).join(", ")}${ids.length > 10 ? " …" : ""}` : " — brak dopasowań CPE/CVE w tej sesji"}\n   ${linkHtml(`https://nvd.nist.gov/vuln/search/results?query=${encodeURIComponent(`${tech.name} ${tech.version}`)}&search_type=all`, "NVD")} · ${linkHtml(`https://www.cve.org/CVERecord/SearchResults?query=${encodeURIComponent(`${tech.name} ${tech.version}`)}`, "CVE.org")} · ${linkHtml(`https://www.exploit-db.com/search?q=${encodeURIComponent(`${tech.name} ${tech.version}`)}`, "Exploit-DB (nazwa+wersja)")} · ${linkHtml(`https://packetstormsecurity.com/search/?q=${encodeURIComponent(`${tech.name} ${tech.version}`)}`, "Packet Storm")} · ${linkHtml(`https://github.com/search?q=${encodeURIComponent(`${tech.name} ${tech.version} exploit PoC`)}&type=repositories`, "GitHub PoC")}`);
+    techCveLines.push(`${tech.name} ${tech.version}${ids.length ? ` — ${ids.length} CVE: ${ids.slice(0, 10).join(", ")}${ids.length > 10 ? " …" : ""}` : " — brak dopasowań CPE/CVE w tej sesji"}\n   ${linkHtml(`https://nvd.nist.gov/vuln/search/results?query=${encodeURIComponent(`${tech.name} ${tech.version}`)}&search_type=all`, "NVD")} · ${linkHtml(`https://www.cve.org/CVERecord/SearchResults?query=${encodeURIComponent(`${tech.name} ${tech.version}`)}`, "CVE.org")} · ${linkHtml(`https://www.exploit-db.com/search?q=${encodeURIComponent(`${tech.name} ${tech.version}`)}`, "Exploit-DB (nazwa+wersja)")} · ${linkHtml(`https://html.duckduckgo.com/html/?q=${encodeURIComponent(`site:packetstormsecurity.com ${tech.name} ${tech.version}`)}`, "Packet Storm")} · ${linkHtml(`https://github.com/search?q=${encodeURIComponent(`${tech.name} ${tech.version} exploit PoC`)}&type=repositories`, "GitHub PoC")}`);
   }
   if (techCveLines.length) rows.push({ k: "Technologie ↔ CVE (mapowanie CPE)", v: `${uniq(techCveLines).join("\n")}\nPuste dopasowanie nie oznacza braku podatności — NVD może nie mieć wpisu lub wersja może być błędnie wykryta.`, html: true });
   const layers: Array<[string, string[]]> = [
@@ -6201,14 +6200,14 @@ function computeSurfaceScore(f: Facts): void {
 function exploitLinksHtml(ids: string[], limit = 6): string {
   const clean = uniq(ids.filter(id => /^CVE-\d{4}-\d+$/i.test(id)).map(id => id.toUpperCase())).slice(0, limit);
   if (!clean.length) return "";
-  const parts = clean.map(id => `<b>${esc(id)}</b>: ${linkHtml(`https://www.exploit-db.com/search?cve=${encodeURIComponent(id)}`, "Exploit-DB — pobierz exploit")} · ${linkHtml(`https://github.com/search?q=${encodeURIComponent(id + " PoC exploit")}&type=repositories`, "GitHub PoC — gotowe payloady")} · ${linkHtml(`https://packetstormsecurity.com/search/?q=${encodeURIComponent(id)}`, "Packet Storm")} · ${linkHtml(`https://www.rapid7.com/db/vulnerabilities/${id.toLowerCase()}/`, "Rapid7 DB (strona CVE)")} · ${linkHtml(`https://github.com/advisories?query=${encodeURIComponent(id)}`, "GitHub Advisory DB")} · ${linkHtml(`https://www.tenable.com/cve/${id}`, "Tenable CVE")} · ${linkHtml(`https://duckduckgo.com/?q=${encodeURIComponent(id + " exploit PoC github")}`, "DuckDuckGo PoC")}<br>terminal: <code>searchsploit ${esc(id)}</code>`);
+  const parts = clean.map(id => `<b>${esc(id)}</b>: ${linkHtml(`https://www.exploit-db.com/search?cve=${encodeURIComponent(id)}`, "Exploit-DB — pobierz exploit")} · ${linkHtml(`https://github.com/search?q=${encodeURIComponent(id + " PoC exploit")}&type=repositories`, "GitHub PoC — gotowe payloady")} · ${linkHtml(`https://html.duckduckgo.com/html/?q=${encodeURIComponent(`site:packetstormsecurity.com "${id}"`)}`, "Packet Storm")} · ${linkHtml(`https://www.rapid7.com/db/vulnerabilities/${id.toLowerCase()}/`, "Rapid7 DB (strona CVE)")} · ${linkHtml(`https://github.com/advisories?query=${encodeURIComponent(id)}`, "GitHub Advisory DB")} · ${linkHtml(`https://www.tenable.com/cve/${id}`, "Tenable CVE")} · ${linkHtml(`https://duckduckgo.com/?q=${encodeURIComponent(id + " exploit PoC github")}`, "DuckDuckGo PoC")}<br>terminal: <code>searchsploit ${esc(id)}</code>`);
   return `<br>🔍 <b>Wyszukiwarki exploitów (fallback — brak zweryfikowanego bezpośredniego PoC):</b><br>${parts.join("<br>")}<br><i>Zasada: najpierw potwierdź wersję na celu, potem dobierz exploit pod tę wersję; przetestuj PoC w labie/stagingu, na produkcji tylko nieinwazyjnie.</i>`;
 }
 /** Linki do exploitów dla wykrytych produktów+wersji (gdy nie ma jeszcze konkretnego CVE). */
 function techExploitLinksHtml(techs: Tech[], limit = 6): string {
   const versioned = uniq(techs.filter(t => t.version).map(t => `${t.name} ${t.version}`)).slice(0, limit);
   if (!versioned.length) return "";
-  const parts = versioned.map(t => `${esc(t)}: ${linkHtml(`https://www.exploit-db.com/search?q=${encodeURIComponent(t)}`, "Exploit-DB (produkt + wersja)")} · ${linkHtml(`https://packetstormsecurity.com/search/?q=${encodeURIComponent(t)}`, "Packet Storm")} · ${linkHtml(`https://github.com/search?q=${encodeURIComponent(t + " exploit PoC")}&type=repositories`, "GitHub PoC")} · ${linkHtml(`https://html.duckduckgo.com/html/?q=${encodeURIComponent("site:rapid7.com/db/modules " + t)}`, "Rapid7/MSF (przez DDG)")} · ${linkHtml(`https://duckduckgo.com/?q=${encodeURIComponent(t + " vulnerability exploit PoC")}`, "DuckDuckGo PoC")}<br>terminal: <code>searchsploit ${esc(t.split(" ")[0])} ${esc(t.split(" ").slice(1).join(" "))}</code>`);
+  const parts = versioned.map(t => `${esc(t)}: ${linkHtml(`https://www.exploit-db.com/search?q=${encodeURIComponent(t)}`, "Exploit-DB (produkt + wersja)")} · ${linkHtml(`https://html.duckduckgo.com/html/?q=${encodeURIComponent("site:packetstormsecurity.com " + t)}`, "Packet Storm")} · ${linkHtml(`https://github.com/search?q=${encodeURIComponent(t + " exploit PoC")}&type=repositories`, "GitHub PoC")} · ${linkHtml(`https://html.duckduckgo.com/html/?q=${encodeURIComponent("site:rapid7.com/db/modules " + t)}`, "Rapid7/MSF (przez DDG)")} · ${linkHtml(`https://duckduckgo.com/?q=${encodeURIComponent(t + " vulnerability exploit PoC")}`, "DuckDuckGo PoC")}<br>terminal: <code>searchsploit ${esc(t.split(" ")[0])} ${esc(t.split(" ").slice(1).join(" "))}</code>`);
   const noVer = uniq(techs.filter(t => !t.version).map(t => t.name)).slice(0, 3);
   const noVerParts = noVer.map(n => `${esc(n)} (bez wersji): ${linkHtml(`https://www.exploit-db.com/search?q=${encodeURIComponent(n)}`, "Exploit-DB")} · ${linkHtml(`https://duckduckgo.com/?q=${encodeURIComponent(n + " vulnerability exploit PoC")}`, "DuckDuckGo PoC")}`);
   if (noVerParts.length) parts.push(`<i>Produkty bez wykrytej wersji — najpierw ustal wersję bannerem/plikiem, potem dobierz exploit:</i><br>${noVerParts.join("<br>")}`);
@@ -6648,7 +6647,7 @@ function buildAttackSurface(f: Facts): Card | null {
   if (f.cveDetails?.length) {
     const top = [...f.cveDetails].sort((a, b) => (b.kev ? 1 : 0) - (a.kev ? 1 : 0) || (b.cvss || 0) - (a.cvss || 0) || (b.epss || 0) - (a.epss || 0));
     vulns.push(`CVE (top ${Math.min(top.length, 20)}):\n${top.slice(0, 20).map(c => { const hasPoc = (c.refs || []).some(r => /github|exploit-db|packetstorm|vulncheck|rapid7|exploit|poc/i.test(r)) || (f.exploitPoCs?.[c.id.toUpperCase()]?.length || 0) > 0; return `${esc(c.id)}${c.kev ? ` 🔥KEV${c.kevDue ? `(due ${esc(c.kevDue.slice(0, 10))})` : ""}` : ""}${c.cvss ? ` · CVSS ${c.cvss}` : ""}${c.severity ? ` (${c.severity})` : ""}${c.epss !== undefined ? ` · EPSS ${(c.epss * 100).toFixed(1)}%${c.percentile !== undefined ? ` (p${(c.percentile * 100).toFixed(0)})` : ""}` : ""}${c.cwe ? ` · ${cweLinkHtml(c.cwe)}` : ""}${c.published ? ` · ${esc(c.published.slice(0, 10))} (wiek ${cveAge(c.published)})` : ""} · PoC: ${hasPoc ? "TAK (w referencjach CVE)" : "brak w refs — szukaj w bazach poniżej"}${c.title ? ` · ${esc(c.title.slice(0, 120))}` : ""}`; }).join("\n")}`);
-    const exploitLinks = top.slice(0, 8).filter(c => !(f.exploitPoCs?.[c.id.toUpperCase()]?.length)).map(c => `${esc(c.id)}${c.title ? ` — ${esc(c.title.slice(0, 80))}` : ""}\n  • ${linkHtml(`https://www.exploit-db.com/search?cve=${encodeURIComponent(c.id)}`, "Exploit-DB — pobierz exploit")}\n  • ${linkHtml(`https://github.com/search?q=${encodeURIComponent(c.id + " PoC exploit")}&type=repositories`, "GitHub PoC — gotowe payloady")}\n  • ${linkHtml(`https://packetstormsecurity.com/search/?q=${encodeURIComponent(c.id)}`, "Packet Storm — exploity")}\n  • ${linkHtml(`https://www.rapid7.com/db/vulnerabilities/${c.id.toLowerCase()}/`, "Rapid7 DB (strona CVE)")}\n  • ${linkHtml(`https://github.com/advisories?query=${encodeURIComponent(c.id)}`, "GitHub Advisory DB")}\n  • ${linkHtml(`https://www.tenable.com/cve/${encodeURIComponent(c.id)}`, "Tenable CVE")}\n  • terminal: searchsploit ${esc(c.id)}`).join("\n");
+    const exploitLinks = top.slice(0, 8).filter(c => !(f.exploitPoCs?.[c.id.toUpperCase()]?.length)).map(c => `${esc(c.id)}${c.title ? ` — ${esc(c.title.slice(0, 80))}` : ""}\n  • ${linkHtml(`https://www.exploit-db.com/search?cve=${encodeURIComponent(c.id)}`, "Exploit-DB — pobierz exploit")}\n  • ${linkHtml(`https://github.com/search?q=${encodeURIComponent(c.id + " PoC exploit")}&type=repositories`, "GitHub PoC — gotowe payloady")}\n  • ${linkHtml(`https://html.duckduckgo.com/html/?q=${encodeURIComponent(`site:packetstormsecurity.com "${c.id}"`)}`, "Packet Storm — exploity")}\n  • ${linkHtml(`https://www.rapid7.com/db/vulnerabilities/${c.id.toLowerCase()}/`, "Rapid7 DB (strona CVE)")}\n  • ${linkHtml(`https://github.com/advisories?query=${encodeURIComponent(c.id)}`, "GitHub Advisory DB")}\n  • ${linkHtml(`https://www.tenable.com/cve/${encodeURIComponent(c.id)}`, "Tenable CVE")}\n  • terminal: searchsploit ${esc(c.id)}`).join("\n");
     const descLines = top.slice(0, 5).filter(c => c.description).map(c => `${esc(c.id)}: ${esc((c.description || "").slice(0, 220))}`);
     if (descLines.length) vulns.push(`\n📝 Opisy CVE (skrót, NVD/CIRCL):\n${descLines.join("\n")}`);
     const pocRefs = top.flatMap(c => (c.refs || []).filter(r => /github|exploit-db|packetstorm|vulncheck|rapid7|tenable|zerodayinitiative|securityfocus|advisories|poc|exploit/i.test(r)).map(r => ({ cve: c.id, url: r }))).slice(0, 8);
@@ -6673,7 +6672,7 @@ function buildAttackSurface(f: Facts): Card | null {
   if (f.kevCves?.length) vulns.push(`CISA KEV: ${f.kevCves.join(", ")}`);
   if (f.cves?.length || f.cpeCveCount) {
     const versionedTechs = uniq((f.technologies || []).filter(t => t.version).map(t => `${t.name} ${t.version}`));
-    if (versionedTechs.length) vulns.push(`\n🎯 Wersje aplikacji → sprawdź exploity dla konkretnej wersji:\n${versionedTechs.slice(0, 12).map(t => `${esc(t)} → ${linkHtml(`https://www.exploit-db.com/search?q=${encodeURIComponent(t)}`, "Exploit-DB (produkt + wersja)")} · ${linkHtml(`https://packetstormsecurity.com/search/?q=${encodeURIComponent(t)}`, "Packet Storm")} · ${linkHtml(`https://www.shodan.io/search?query=${encodeURIComponent(t)}`, "Shodan (ta wersja w sieci)")} · ${linkHtml(`https://github.com/search?q=${encodeURIComponent(t + " exploit PoC")}&type=repositories`, "GitHub PoC")}`).join("\n")}\n\nJak szukać exploitów offline: searchsploit strona lub wersja (np. searchsploit apache 2.4.49) — Kali ma bazę Exploit-DB lokalnie.`);
+    if (versionedTechs.length) vulns.push(`\n🎯 Wersje aplikacji → sprawdź exploity dla konkretnej wersji:\n${versionedTechs.slice(0, 12).map(t => `${esc(t)} → ${linkHtml(`https://www.exploit-db.com/search?q=${encodeURIComponent(t)}`, "Exploit-DB (produkt + wersja)")} · ${linkHtml(`https://html.duckduckgo.com/html/?q=${encodeURIComponent("site:packetstormsecurity.com " + t)}`, "Packet Storm")} · ${linkHtml(`https://www.shodan.io/search?query=${encodeURIComponent(t)}`, "Shodan (ta wersja w sieci)")} · ${linkHtml(`https://github.com/search?q=${encodeURIComponent(t + " exploit PoC")}&type=repositories`, "GitHub PoC")}`).join("\n")}\n\nJak szukać exploitów offline: searchsploit strona lub wersja (np. searchsploit apache 2.4.49) — Kali ma bazę Exploit-DB lokalnie.`);
   }
   if (vulns.length) vulns.push(`\n📖 Jak czytać CVE: CVSS = ciężkość błędu (nie = podatność celu); EPSS = prawdopodobieństwo eksploatacji w ciągu 30 dni (+ percentyl względem wszystkich CVE); KEV = potwierdzenie aktywnej eksploatacji w sieci — zawsze najwyższy priorytet; CWE = klasa błędu (MITRE) do grupowania poprawek; "PoC: TAK" oznacza exploit/PoC wskazany w referencjach CVE — nadal dopasuj go do wersji produktu na celu.`);
   if (vulns.length) add("Podatności i exploity", vulns.join("\n"), true);
@@ -6861,7 +6860,7 @@ function buildCveLinks(f: Facts): Card | null {
     add(`${id} (CVE.org)`, `https://www.cve.org/CVERecord?id=${id}`);
     add(`${id} (Exploit-DB)`, `https://www.exploit-db.com/search?cve=${encodeURIComponent(id)}`);
     add(`${id} (GitHub PoC)`, `https://github.com/search?q=${encodeURIComponent(id + " PoC exploit")}&type=repositories`);
-    add(`${id} (Packet Storm)`, `https://packetstormsecurity.com/search/?q=${encodeURIComponent(id)}`);
+    add(`${id} (Packet Storm)`, `https://html.duckduckgo.com/html/?q=${encodeURIComponent(`site:packetstormsecurity.com "${id}"`)}`);
     add(`${id} (Rapid7 DB)`, `https://www.rapid7.com/db/vulnerabilities/${id.toLowerCase()}/`);
   }
   if (f.cveDetails?.some(c => c.refs?.length)) {
