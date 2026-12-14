@@ -3643,11 +3643,25 @@ function msfUseHint(url: string, target?: string): string {
   const action = mod.startsWith("exploit/") ? " ; check" : mod.startsWith("auxiliary/") ? " ; run" : "";
   return mod ? ` · msfconsole: use ${esc(mod)}${target ? ` ; set RHOSTS ${esc(target)}` : ""}${action}` : "";
 }
+/** Komentarz Burp Suite dopasowany do typu zweryfikowanego exploita: co dokładnie zrobić w Burpie z tym PoC/modułem. */
+function burpTipFor(l: ExploitLink): string {
+  const t = `${l.label} ${l.note || ""}`.toLowerCase();
+  if (l.source.startsWith("Metasploit")) return "Burp: ruch z msfconsole przepuść przez proxy Burpa (opcje proxy w module), aby podejrzeć dokładne żądania modułu w HTTP history";
+  if (/sql/.test(t)) return "Burp: Intruder (Sniper) — payload SQLi z PoC w podatny parametr, porównaj czasy/treści odpowiedzi";
+  if (/xss|cross-site|reflected/.test(t)) return "Burp: Repeater — sprawdź odbicie payloadu w odpowiedzi; Intruder do fuzzingu kontekstu ujawnionego w PoC";
+  if (/ssrf|server-side request|request forgery/.test(t)) return "Burp: Repeater + Collaborator — jako wartość wywołującą URL podstaw adres z Collaboratora";
+  if (/upload|file inclusion|lfi|rfi|path traversal|directory traversal/.test(t)) return "Burp: Repeater/Intruder — ścieżka lub multipart z PoC jako parametr/plik, obserwuj odpowiedź serwera";
+  if (/auth|bypass|login|credential|token/.test(t)) return "Burp: Intercept/Repeater — podmieniaj cookies/tokeny między kontami testowymi i testuj wymuszenie uwierzytelnienia";
+  if (/rce|remote code|command|deserial|jndi|log4shell|code execution/.test(t)) return "Burp: Repeater — nagłówek/parametr/body dokładnie jak w PoC (1:1), obserwuj odpowiedź i czasy";
+  if (l.source.startsWith("Exploit-DB")) return "Burp: skopiuj body/parametry z wpisu Exploit-DB do Repeatera; Intruder tylko na parametrze wskazanym w PoC";
+  if (l.source.startsWith("GitHub PoC")) return "Burp: pobierz payload z repozytorium i wklej go do Repeatera/Intrudera w miejsce wskazane w README PoC";
+  return "Burp: odwzoruj żądanie z PoC 1:1 w Repeaterze, potem ewentualnie Intruder na parametrze z PoC";
+}
 /** Bezpośrednie, zweryfikowane linki exploitów dla CVE (HTML) — pierwszeństwo przed wyszukiwarkami. */
 function verifiedLinksHtml(f: Facts, ids: string[], perCve = 3): string {
   const parts: string[] = [];
   for (const id of uniq(ids.filter(x => /^CVE-\d{4}-\d+$/i.test(x)).map(x => x.toUpperCase())).slice(0, 4)) {
-    for (const l of (f.exploitPoCs?.[id] || []).slice(0, perCve)) parts.push(`${esc(id)} [${esc(l.source)}] ${linkHtml(l.url, l.label)}${l.note ? ` (${esc(l.note)})` : ""}${l.versionMatch ? " 🎯 wersja zgodna?" : ""}${msfUseHint(l.url, f.hostname || f.ip)}`);
+    for (const l of (f.exploitPoCs?.[id] || []).slice(0, perCve)) parts.push(`${esc(id)} [${esc(l.source)}] ${linkHtml(l.url, l.label)}${l.note ? ` (${esc(l.note)})` : ""}${l.versionMatch ? " 🎯 wersja zgodna?" : ""}${msfUseHint(l.url, f.hostname || f.ip)} · ${esc(burpTipFor(l))}`);
   }
   return parts.length ? `<br>✅ <b>Zweryfikowane bezpośrednie linki do exploitów (działające strony PoC/modułów MSF):</b><br>${parts.join("<br>")}` : "";
 }
@@ -6659,7 +6673,7 @@ function buildAttackSurface(f: Facts): Card | null {
       const verifiedLines = top.slice(0, 6).map(c => {
         const links = f.exploitPoCs?.[c.id.toUpperCase()] || [];
         if (!links.length) return `${esc(c.id)}: brak zweryfikowanego bezpośredniego PoC w tym biegu (opis podatności powyżej; ręcznie: searchsploit / msfconsole search cve:).`;
-        return `${esc(c.id)} (✅ ${links.length} bezpośrednich, istniejących stron):\n${links.slice(0, 6).map(l => `  • [${esc(l.source)}] ${linkHtml(l.url, l.label)}${l.note ? ` — ${esc(l.note)}` : ""}${l.versionMatch ? " · 🎯 prawdopodobnie dla tej wersji" : ""}${msfUseHint(l.url, f.hostname || f.ip)}`).join("\n")}`;
+        return `${esc(c.id)} (✅ ${links.length} bezpośrednich, istniejących stron):\n${links.slice(0, 6).map(l => `  • [${esc(l.source)}] ${linkHtml(l.url, l.label)}${l.note ? ` — ${esc(l.note)}` : ""}${l.versionMatch ? " · 🎯 prawdopodobnie dla tej wersji" : ""}${msfUseHint(l.url, f.hostname || f.ip)} · ${esc(burpTipFor(l))}`).join("\n")}`;
       }).join("\n");
       const srcCounts = new Map<string, number>();
       for (const links of Object.values(f.exploitPoCs || {})) for (const l of links) srcCounts.set(l.source, (srcCounts.get(l.source) || 0) + 1);
@@ -6775,6 +6789,8 @@ function buildAttackSurface(f: Facts): Card | null {
   if (f.pageInfo?.endpoints?.length || f.cookieIssues?.length) burp.push("Autoryzacja/tokeny: zaloguj się dwoma kontami testowymi (jeśli RoE pozwala); w Repeaterze podmieniaj token/cookie użytkownika A na żądania B i odwrotnie (IDOR/BOLA) — porównaj status i dane. Bez drugiego konta ogranicz się do usunięcia tokenu (test wymuszenia auth).");
   if (f.corsIssues?.length) burp.push(`Szablon testu CORS (wklej Raw do Repeatera, zamień ścieżkę na prawdziwy endpoint):\nGET / HTTP/1.1\nHost: ${f.hostname || f.ip || "<host>"}\nOrigin: https://evil.example\nConnection: close\n\nWynik podatny: Access-Control-Allow-Origin: https://evil.example oraz Access-Control-Allow-Credentials: true`);
   if (f.httpMethods && f.httpMethods.length > 1) burp.push(`Szablon testu metod (Repeater, spokojny endpoint):\nOPTIONS / HTTP/1.1\nHost: ${f.hostname || f.ip || "<host>"}\nConnection: close\n\nPorównaj nagłówek Allow ze stanem dla GET; TRACE/PUT/DELETE testuj tylko w zatwierdzonym zakresie.`);
+  if (Object.values(f.exploitPoCs || {}).some(ls => ls.some(l => l.source.startsWith("Metasploit")))) burp.push("Moduły MSF z sekcji „Podatności i exploity”: w msfconsole wykonaj `use <moduł>` z dopisku przy linku, `set RHOSTS <cel>`, `check`; opcjonalnie skieruj ruch modułu przez proxy Burpa (opcje proxy w module) i podejrzyj dokładne żądania w Proxy → HTTP history jako dowód.");
+  if (Object.values(f.exploitPoCs || {}).some(ls => ls.some(l => l.source.startsWith("Exploit-DB")))) burp.push("Exploit-DB (bezpośrednie wpisy): otwórz wpis, skopiuj body/parametry payloadu do Burp Repeatera dokładnie jak w PoC; Intruder (Sniper) tylko na parametrze wskazanym w PoC i z małą listą — najpierw lab/staging, potem nieinwazyjny dowód.");
   burp.push("Workflow: najpierw pasywnie zmapuj (Site map + HTTP history), potem 1 żądanie w Repeaterze z payloadem z PoC, dopiero potem ewentualny Intruder z małą listą payloadów z exploitu. Zapisuj żądanie/odpowiedź jako dowód (Burp → Save items).");
 
   {
