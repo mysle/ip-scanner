@@ -3490,33 +3490,37 @@ function exploitVersionMatch(facts: Facts, text: string): boolean {
     return nameHit && t.includes((x.version || "").toLowerCase());
   });
 }
+let cachedMsfModulePaths: string[] | null = null;
 /** Zweryfikowane, bezpośrednie linki do działających exploitów dla top CVE: GitHub Advisory API, GitHub repo-search, OSV,
  *  bezpośrednie strony Exploit-DB i moduły Metasploit (Rapid7 DB) wyciągane ze stron wyników oraz referencje CVE.
  *  Linki pochodzą z odpowiedzi API / wyekstrahowanych adresów istniejących stron — nie są to strony wyszukiwarek. */
 async function addVerifiedExploits(facts: Facts): Promise<void> {
-  const targets = [...(facts.cveDetails || [])].slice(0, 3);
+  const sortedCves = [...(facts.cveDetails || [])];
+  const targets = [...sortedCves.slice(0, 3), ...sortedCves.slice(3).filter(c => c.kev).slice(0, 3)].slice(0, 6);
   if (!targets.length) { facts.exploitPoCs = {}; return; }
   const ghHeaders = { accept: "application/vnd.github+json" };
-  let msfTreePromise: Promise<string[]> | null = null;
   const msfModulePaths = () => {
-    if (!msfTreePromise) msfTreePromise = (async () => {
+    if (cachedMsfModulePaths) return Promise.resolve(cachedMsfModulePaths);
+    return (async () => {
       const rawTree = await getText("https://api.github.com/repos/rapid7/metasploit-framework/git/trees/master?recursive=1", 30_000).catch(() => null);
       let tree: any = null; try { tree = rawTree ? JSON.parse(rawTree) : null; } catch { tree = null; }
-      return ((tree?.tree || []) as Array<{ path?: string }>).map(t => t.path || "").filter(path => (path.startsWith("modules/exploits/") || path.startsWith("modules/auxiliary/")) && path.endsWith(".rb"));
+      const paths = ((tree?.tree || []) as Array<{ path?: string }>).map(t => t.path || "").filter(path => (path.startsWith("modules/exploits/") || path.startsWith("modules/auxiliary/")) && path.endsWith(".rb"));
+      if (paths.length) cachedMsfModulePaths = paths;
+      return paths;
     })();
-    return msfTreePromise;
   };
-  const collectForCve = async (cve: CveMeta): Promise<ExploitLink[]> => {
+  const collectForCve = async (cve: CveMeta, idx: number): Promise<ExploitLink[]> => {
     const id = cve.id.toUpperCase();
     const byUrl = new Map<string, ExploitLink>();
     const push = (l: ExploitLink) => { if (l.url && /^https?:\/\//i.test(l.url) && !byUrl.has(l.url)) byUrl.set(l.url, l); };
     // referencje z rekordu CVE wskazujace PoC/exploity
     for (const r of cve.refs || []) if (/github|exploit-db|packetstorm|vulncheck|rapid7|zeroday|exploit|poc/i.test(r)) { let host = r; try { host = new URL(r).hostname; } catch {} push({ source: "referencje CVE", label: host, url: r }); }
-    const [advResp, repoResp, osvResp, edbText, msfText, r7vulnText, r7Html, msfPaths] = await Promise.all([
+    const [advResp, repoResp, osvResp, edbText, edbDdgText, msfText, r7vulnText, r7Html, msfPaths] = await Promise.all([
       getJson(`https://api.github.com/advisories?cve_id=${encodeURIComponent(id)}`, { headers: ghHeaders }).catch(() => null),
-      getJson(`https://api.github.com/search/repositories?q=${encodeURIComponent(id + " exploit")}&per_page=10&sort=stars&order=desc`, { headers: ghHeaders }).catch(() => null),
+      idx < 3 ? getJson(`https://api.github.com/search/repositories?q=${encodeURIComponent(id + " exploit")}&per_page=10&sort=stars&order=desc`, { headers: ghHeaders }).catch(() => null) : Promise.resolve(null),
       getJson(`https://api.osv.dev/v1/vulns/${encodeURIComponent(id)}`).catch(() => null),
       jinaText(`https://www.exploit-db.com/search?cve=${encodeURIComponent(id)}`).catch(() => null),
+      jinaText(`https://html.duckduckgo.com/html/?q=${encodeURIComponent(`site:exploit-db.com/exploits "${id}"`)}`).catch(() => null),
       jinaText(`https://html.duckduckgo.com/html/?q=${encodeURIComponent(`site:rapid7.com/db/modules "${id}"`)}`).catch(() => null),
       jinaText(`https://www.rapid7.com/db/vulnerabilities/${id.toLowerCase()}/`).catch(() => null),
       jinaText(`https://www.rapid7.com/db/vulnerabilities/${id.toLowerCase()}/`).catch(() => null),
@@ -3552,6 +3556,19 @@ async function addVerifiedExploits(facts: Facts): Promise<void> {
       for (const m of edbText.matchAll(/\[([^\]]{3,120})\]\((?:https:\/\/www\.exploit-db\.com)?(\/exploits\/(\d+)[^)\s]*)\)/g)) {
         if (seen.has(m[3]) || byUrl.size > 12) continue; seen.add(m[3]);
         push({ source: /metasploit/i.test(m[1]) ? "Exploit-DB (MSF)" : "Exploit-DB", label: m[1].trim().slice(0, 90), url: `https://www.exploit-db.com${m[2]}`, note: `EDB-ID ${m[3]}`, versionMatch: exploitVersionMatch(facts, m[1]) });
+      }
+    }
+    if (edbDdgText) {
+      const seenDdg = new Set<string>();
+      for (const m of edbDdgText.matchAll(/\[([^\]]{3,140})\]\(https:\/\/duckduckgo\.com\/l\/\?uddg=([^&)\s]+)[^)]*\)/g)) {
+        let decoded = ""; try { decoded = decodeURIComponent(m[2]); } catch { continue; }
+        const mm = decoded.match(/https:\/\/www\.exploit-db\.com\/exploits\/(\d+)/);
+        if (!mm || seenDdg.has(mm[1])) continue;
+        const win = edbDdgText.slice(m.index || 0, (m.index || 0) + 500);
+        if (!win.includes(id)) continue;
+        seenDdg.add(mm[1]);
+        push({ source: /metasploit/i.test(m[1]) ? "Exploit-DB (MSF)" : "Exploit-DB", label: m[1].trim().slice(0, 90), url: `https://www.exploit-db.com/exploits/${mm[1]}`, note: `EDB-ID ${mm[1]} (via DDG)`, versionMatch: exploitVersionMatch(facts, m[1]) });
+        if (seenDdg.size >= 4) break;
       }
     }
     if (r7Html && r7Html.toLowerCase().includes(id.toLowerCase())) {
@@ -3608,7 +3625,7 @@ async function addVerifiedExploits(facts: Facts): Promise<void> {
     return [...byUrl.values()].sort((a, b) => rank(a.source) - rank(b.source)).slice(0, 10);
   };
   facts.exploitPoCs = {};
-  await mapLimit(targets, 2, async cve => { facts.exploitPoCs![cve.id.toUpperCase()] = await collectForCve(cve).catch(() => []); return null; });
+  await mapLimit(targets, 2, async (cve, idx) => { facts.exploitPoCs![cve.id.toUpperCase()] = await collectForCve(cve, idx).catch(() => []); return null; });
 }
 /** Bezpośrednie, zweryfikowane linki exploitów dla CVE (HTML) — pierwszeństwo przed wyszukiwarkami. */
 function verifiedLinksHtml(f: Facts, ids: string[], perCve = 3): string {
@@ -6646,7 +6663,10 @@ function buildAttackSurface(f: Facts): Card | null {
         if (!links.length) return `${esc(c.id)}: brak zweryfikowanego bezpośredniego PoC w tym biegu — fallback: wyszukiwarki poniżej.`;
         return `${esc(c.id)} (✅ ${links.length} bezpośrednich, istniejących stron):\n${links.slice(0, 6).map(l => `  • [${esc(l.source)}] ${linkHtml(l.url, l.label)}${l.note ? ` — ${esc(l.note)}` : ""}${l.versionMatch ? " · 🎯 prawdopodobnie dla tej wersji" : ""}`).join("\n")}`;
       }).join("\n");
-      vulns.push(`\n✅ ZWERYFIKOWANE linki do exploitów (bezpośrednie strony PoC i moduły Metasploit, nie wyszukiwarki):\n${verifiedLines}\n\nWykorzystanie: otwórz bezpośredni PoC/moduł dla CVE, dopasujój go do potwierdzonej wersji aplikacji; w Metasploit: use <moduł> / set RHOSTS; w Burp: payload z PoC do Repeatera/Intrudera. Najpierw lab, potem nieinwazyjny dowód na celu.`);
+      const srcCounts = new Map<string, number>();
+      for (const links of Object.values(f.exploitPoCs || {})) for (const l of links) srcCounts.set(l.source, (srcCounts.get(l.source) || 0) + 1);
+      const srcLine = [...srcCounts.entries()].sort((a, b) => b[1] - a[1]).map(([src, n]) => `${src}: ${n}`).join(" · ");
+      vulns.push(`\n✅ ZWERYFIKOWANE linki do exploitów (bezpośrednie strony PoC i moduły Metasploit, nie wyszukiwarki):${srcLine ? `\nŹródła w tym skanie: ${srcLine}` : ""}\n${verifiedLines}\n\nWykorzystanie: otwórz bezpośredni PoC/moduł dla CVE, dopasuj go do potwierdzonej wersji aplikacji; w Metasploit: use <moduł> / set RHOSTS; w Burp: payload z PoC do Repeatera/Intrudera. Najpierw lab, potem nieinwazyjny dowód na celu.`);
     }
     if (exploitLinks) vulns.push(`\n🔍 Wyszukiwarki exploitów (tylko dla CVE bez zweryfikowanego bezpośredniego PoC):\n${exploitLinks}`);
   } else if (f.cves?.length) vulns.push(`CVE: ${f.cves.slice(0, 30).join(", ")}${f.cves.length > 30 ? " …" : ""}`);
