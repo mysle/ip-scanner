@@ -5996,14 +5996,14 @@ function computeSurfaceScore(f: Facts): void {
 function exploitLinksHtml(ids: string[], limit = 6): string {
   const clean = uniq(ids.filter(id => /^CVE-\d{4}-\d+$/i.test(id)).map(id => id.toUpperCase())).slice(0, limit);
   if (!clean.length) return "";
-  const parts = clean.map(id => `<b>${esc(id)}</b>: ${linkHtml(`https://www.exploit-db.com/search?cve=${encodeURIComponent(id)}`, "Exploit-DB — pobierz exploit")} · ${linkHtml(`https://github.com/search?q=${encodeURIComponent(id + " PoC exploit")}&type=repositories`, "GitHub PoC — gotowe payloady")} · ${linkHtml(`https://packetstormsecurity.com/search/?q=${encodeURIComponent(id)}`, "Packet Storm")} · ${linkHtml(`https://www.rapid7.com/db/search?q=${encodeURIComponent(id)}`, "Rapid7 / Metasploit")}`);
-  return `<br>🔗 <b>Exploity do pobrania:</b><br>${parts.join("<br>")}`;
+  const parts = clean.map(id => `<b>${esc(id)}</b>: ${linkHtml(`https://www.exploit-db.com/search?cve=${encodeURIComponent(id)}`, "Exploit-DB — pobierz exploit")} · ${linkHtml(`https://github.com/search?q=${encodeURIComponent(id + " PoC exploit")}&type=repositories`, "GitHub PoC — gotowe payloady")} · ${linkHtml(`https://packetstormsecurity.com/search/?q=${encodeURIComponent(id)}`, "Packet Storm")} · ${linkHtml(`https://www.rapid7.com/db/search?q=${encodeURIComponent(id)}`, "Rapid7 / Metasploit")} · ${linkHtml(`https://github.com/advisories?query=${encodeURIComponent(id)}`, "GitHub Advisory DB")} · ${linkHtml(`https://www.tenable.com/cve/${id}`, "Tenable CVE")}<br>terminal: <code>searchsploit ${esc(id)}</code>`);
+  return `<br>🔗 <b>Exploity / PoC do pobrania (dopasuj wersję produktu!):</b><br>${parts.join("<br>")}<br><i>Zasada: najpierw potwierdź wersję na celu, potem dobierz exploit pod tę wersję; przetestuj PoC w labie/stagingu, na produkcji tylko nieinwazyjnie.</i>`;
 }
 /** Linki do exploitów dla wykrytych produktów+wersji (gdy nie ma jeszcze konkretnego CVE). */
 function techExploitLinksHtml(techs: Tech[], limit = 6): string {
   const versioned = uniq(techs.filter(t => t.version).map(t => `${t.name} ${t.version}`)).slice(0, limit);
   if (!versioned.length) return "";
-  const parts = versioned.map(t => `${esc(t)}: ${linkHtml(`https://www.exploit-db.com/search?q=${encodeURIComponent(t)}`, "Exploit-DB")} · ${linkHtml(`https://packetstormsecurity.com/search/?q=${encodeURIComponent(t)}`, "Packet Storm")} · ${linkHtml(`https://github.com/search?q=${encodeURIComponent(t + " exploit PoC")}&type=repositories`, "GitHub PoC")}`);
+  const parts = versioned.map(t => `${esc(t)}: ${linkHtml(`https://www.exploit-db.com/search?q=${encodeURIComponent(t)}`, "Exploit-DB (produkt + wersja)")} · ${linkHtml(`https://packetstormsecurity.com/search/?q=${encodeURIComponent(t)}`, "Packet Storm")} · ${linkHtml(`https://github.com/search?q=${encodeURIComponent(t + " exploit PoC")}&type=repositories`, "GitHub PoC")} · ${linkHtml(`https://www.rapid7.com/db/search?q=${encodeURIComponent(t)}`, "Rapid7 / Metasploit")}<br>terminal: <code>searchsploit ${esc(t.split(" ")[0])} ${esc(t.split(" ").slice(1).join(" "))}</code>`);
   return `<br>🎯 <b>Exploity dla wykrytych wersji:</b><br>${parts.join("<br>")}`;
 }
 function buildPriorities(f: Facts): Card | null {
@@ -6018,9 +6018,9 @@ function buildPriorities(f: Facts): Card | null {
   if (confirmedTakeover.length) add("critical", "Subdomain takeover — potwierdzony", confirmedTakeover.map(d => `${d.host}${d.service ? ` (${d.service})` : ""}${d.evidence ? ` — ${d.evidence}` : ""}`).join("\n"), "Natychmiast usuń/przekieruj rekord lub odzyskaj zasób w usłudze hostingowej; potwierdź własność domeny.");
   if (dangling.length) add("critical", "Subdomain takeover (kandydaci)", `${dangling.length} nazw z dangling CNAME: ${dangling.slice(0, 12).map(d => d.host).join(", ")}${dangling.length > 12 ? " …" : ""}`, "Sprawdź, czy usługa hostingowa nadal zwalnia nazwę; jeśli tak, przejmij kontrolę lub usuń rekord CNAME.");
   if (f.zoneTransfer?.length) add("critical", "Otwarty transfer strefy (AXFR)", `${f.zoneTransfer.length} rekordów ujawnionych przez serwer DNS`, "Ogranicz AXFR do zaufanych serwerów secondary i przejrzyj ujawnione rekordy.");
-  if (f.kevCves?.length) add("critical", "CISA KEV — aktywnie wykorzystywane CVE", `${f.kevCves.length} CVE aktywnie wykorzystywanych: ${f.kevCves.slice(0, 10).join(", ")}`, "Traktuj jako eksploatowalne: zaplanuj pilną aktualizację i sprawdź ekspozycję usług. Burp Suite: porównaj fingerprint wersji z exploitami poniżej; w Repeaterze wyślij żądanie z payloadem z exploitu (najpierw kopia/test).", exploitLinksHtml(f.kevCves));
+  if (f.kevCves?.length) add("critical", "CISA KEV — aktywnie wykorzystywane CVE", `${f.kevCves.length} CVE aktywnie wykorzystywanych: ${f.kevCves.slice(0, 10).join(", ")}`, "Traktuj jako eksploatowalne: zaplanuj pilną aktualizację i sprawdź ekspozycję usług. Burp Suite: porównaj fingerprint wersji z exploitami poniżej; w Repeaterze wyślij żądanie z payloadem z exploitu (najpierw kopia/test). Terminal: searchsploit <CVE>.", exploitLinksHtml(f.kevCves));
   const highCves = (f.cveDetails || []).filter(c => (c.cvss || 0) >= 9 || c.kev);
-  if (highCves.length) add("critical", "CVE o krytycznej ocenie (CVSS ≥ 9 / KEV)", highCves.slice(0, 8).map(c => `${c.id}${c.cvss ? ` CVSS ${c.cvss}` : ""}${c.kev ? " KEV" : ""}${c.title ? ` — ${c.title.slice(0, 80)}` : ""}`).join(", "), "Ustal, czy podatna wersja jest faktycznie wystawiona; jeśli tak, patchuj lub ogranicz dostęp. Burp Suite: w HTTP history znajdź żądania do podatnej aplikacji, wyślij do Repeatera i wstrzyknij payload z exploitu.", exploitLinksHtml(highCves.map(c => c.id)));
+  if (highCves.length) add("critical", "CVE o krytycznej ocenie (CVSS ≥ 9 / KEV)", highCves.slice(0, 8).map(c => `${c.id}${c.cvss ? ` CVSS ${c.cvss}` : ""}${c.kev ? " KEV" : ""}${c.severity ? ` (${c.severity})` : ""}${c.epss !== undefined ? ` · EPSS ${(c.epss * 100).toFixed(1)}%` : ""}${c.cwe ? ` · ${c.cwe}` : ""}${c.published ? ` · ${c.published.slice(0, 10)}` : ""}${c.title ? ` — ${c.title.slice(0, 80)}` : ""}`).join("\n"), "Ustal, czy podatna wersja jest faktycznie wystawiona; jeśli tak, patchuj lub ogranicz dostęp. Burp Suite: w HTTP history znajdź żądania do podatnej aplikacji, wyślij do Repeatera i wstrzyknij payload z exploitu. Terminal: searchsploit <CVE>.", exploitLinksHtml(highCves.map(c => c.id)));
   else if (f.cves?.length) add("high", "Wykryte CVE", `${f.cves.length} CVE${f.epssMax !== undefined ? ` · max EPSS ${(f.epssMax * 100).toFixed(2)}%${f.epssCve ? ` (${f.epssCve})` : ""}` : ""}`, "Zweryfikuj trafność dopasowania i priorytetyzuj według EPSS/CVSS oraz ekspozycji sieciowej. Burp Suite: dopasuj żądania HTTP do podatnej usługi i sprawdź, czy wersja pasuje do exploitów poniżej.", exploitLinksHtml(f.cves));
   if (f.cpeCveCount) add("high", "CVE dopasowane do aplikacji (CPE/wersja)", `${f.cpeCveCount} CVE po CPE/wersji`, "Sprawdź kartę CPE→NVD/CIRCL, potwierdź wersję i oceń, czy usługa jest publicznie dostępna. Burp Suite: przechwyć nagłówki Server/X-Powered-By, dopasuj wersję do exploitów poniżej.", exploitLinksHtml(Object.values(f.cpeCves || {}).flat()));
   const eolHits = (f.eolStatus || []).filter(e => !e.supported);
@@ -6136,6 +6136,33 @@ function buildAttackSurface(f: Facts): Card | null {
     const g = surfaceGradeOf(f.surfaceScore);
     add("Powierzchnia ataku", `Ocena ${f.surfaceGrade || g.grade} — ${g.label} · ${f.surfaceScore}/100\nBrane pod uwagę: takeover, AXFR, KEV/CVE, ryzykowne porty, nagłówki, DNSBL, CORS, ujawnienia w nagłówkach.`);
   }
+  {
+    const confirmedT = (f.takeoverDetails || []).filter(d => d.state === "confirmed").length;
+    const danglingT = (f.takeoverDetails || []).filter(d => d.state === "dangling").length;
+    const critPorts = (f.portDetails || []).filter(p2 => portInfo(p2.port).risk === "critical").length;
+    const highPortsN = (f.portDetails || []).filter(p2 => portInfo(p2.port).risk === "high").length;
+    const eolN = (f.eolStatus || []).filter(e => !e.supported).length;
+    const wpStale = (f.wpChecks || []).filter(c => c.outdated).length;
+    const vectors: string[] = [];
+    if (confirmedT) vectors.push(`potwierdzony subdomain takeover (${confirmedT})`);
+    else if (danglingT) vectors.push(`kandydaci na takeover/dangling CNAME (${danglingT})`);
+    if (f.zoneTransfer?.length) vectors.push("otwarty AXFR (pełna strefa DNS)");
+    if (f.kevCves?.length) vectors.push(`${f.kevCves.length}× CISA KEV`);
+    else if ((f.cveDetails || []).some(c => (c.cvss || 0) >= 9)) vectors.push("CVE o ocenie krytycznej (CVSS ≥ 9)");
+    else if (f.cves?.length) vectors.push(`${f.cves.length} CVE`);
+    if (critPorts) vectors.push(`${critPorts} usług o ryzyku krytycznym`);
+    else if (highPortsN) vectors.push(`${highPortsN} usług o ryzyku wysokim`);
+    if (f.openAdminPanels?.length) vectors.push(`${f.openAdminPanels.length} publicznych paneli admin`);
+    if (f.htmlSecrets?.length) vectors.push(`${f.htmlSecrets.length} potencjalnych sekretów w HTML`);
+    if (eolN) vectors.push(`${eolN} wersji po EOL`);
+    if (wpStale) vectors.push(`${wpStale} nieaktualnych komponentów WP`);
+    if (f.dnsblListed?.length) vectors.push(`wpisy DNSBL (${f.dnsblListed.length})`);
+    const target = [f.hostname, f.ip].filter(Boolean).join(" / ") || "cel";
+    const summary = `Cel ${target} jest wystawiony publicznie i ma powierzchnię ataku ${f.surfaceGrade || surfaceGradeOf(f.surfaceScore || 0).grade} (${f.surfaceScore ?? "?"}/100). `
+      + (vectors.length ? `Główne wektory wejścia wg danych pasywnych: ${vectors.join("; ")}. ` : "Z danych pasywnych nie wynika krytyczny wektor wejścia — utrzymaj monitoring i okresowy rescanning. ")
+      + `Kolejność pracy pentestera: najpierw własność DNS/usługi (takeover, AXFR), potem znane podatności z dostępnym PoC (KEV/CVE + wersje), dalej ekspozycja usług i paneli, na końcu wektory aplikacyjne (formularze, endpointy, CORS/cookies). Szczegóły i komendy: sekcje poniżej oraz karta Priorytety.`;
+    add("📋 Podsumowanie wykonawcze", summary);
+  }
 
   const infra: string[] = [];
   if (f.asn) infra.push(`ASN: AS${asnNumber(f.asn)}${f.asnName ? ` · ${f.asnName}` : ""}`);
@@ -6164,6 +6191,15 @@ function buildAttackSurface(f: Facts): Card | null {
       grouped.get(info.category)!.push(line);
     }
     add("Porty / usługi (wg kategorii)", Array.from(grouped.entries()).map(([category, lines]) => `[${category}]\n${lines.join("\n")}`).join("\n\n"));
+    {
+      const cmdHost = f.hostname || (f.ip && f.ip.includes(":") ? `[${f.ip}]` : f.ip || "<host>");
+      const riskyCmdPorts = details.filter(p2 => ["critical", "high"].includes(portInfo(p2.port).risk)).slice(0, 8);
+      if (riskyCmdPorts.length) add("🛠️ Komendy weryfikacji portów (nmap/curl/nc)", riskyCmdPorts.map(p2 => {
+        const meta = portInfo(p2.port);
+        const hint = PORT_COMMANDS[p2.port] || PORT_TEST_HINTS[meta.category] || PORT_TEST_HINTS["Inne"];
+        return `${p2.port}/tcp · ${meta.service} (${meta.risk})\n   ${hint.replace(/\{port\}/g, String(p2.port)).replace(/\{host\}/g, cmdHost)}`;
+      }).join("\n") + "\n\nUżyj tylko w zatwierdzonym zakresie; najpierw pasywne potwierdzenie banneru (-sV), dopiero potem skrypty NSE wskazane dla usługi.");
+    }
     if (f.webUrls?.length) add("Adresy web na portach", f.webUrls.slice(0, 20).join("\n"));
     if (f.riskyServices?.length) add("🔴 Ryzykowne usługi", f.riskyServices.join(", "));
     if (f.openAdminPanels?.length) add("Panele administracyjne", f.openAdminPanels.join(", "));
@@ -6277,8 +6313,12 @@ function buildAttackSurface(f: Facts): Card | null {
   if (f.cpes?.length) vulns.push(`CPE: ${f.cpes.slice(0, 15).join(", ")}${f.cpes.length > 15 ? " …" : ""}`);
   if (f.cveDetails?.length) {
     const top = [...f.cveDetails].sort((a, b) => (b.kev ? 1 : 0) - (a.kev ? 1 : 0) || (b.cvss || 0) - (a.cvss || 0) || (b.epss || 0) - (a.epss || 0));
-    vulns.push(`CVE (top ${Math.min(top.length, 20)}):\n${top.slice(0, 20).map(c => `${esc(c.id)}${c.kev ? " 🔥KEV" : ""}${c.cvss ? ` · CVSS ${c.cvss}` : ""}${c.severity ? ` (${c.severity})` : ""}${c.epss !== undefined ? ` · EPSS ${(c.epss * 100).toFixed(1)}%` : ""}${c.title ? ` · ${esc(c.title.slice(0, 120))}` : ""}`).join("\n")}`);
-    const exploitLinks = top.slice(0, 8).map(c => `${esc(c.id)}${c.title ? ` — ${esc(c.title.slice(0, 80))}` : ""}\n  • ${linkHtml(`https://www.exploit-db.com/search?cve=${encodeURIComponent(c.id)}`, "Exploit-DB — pobierz exploit")}\n  • ${linkHtml(`https://github.com/search?q=${encodeURIComponent(c.id + " PoC exploit")}&type=repositories`, "GitHub PoC — gotowe payloady")}\n  • ${linkHtml(`https://packetstormsecurity.com/search/?q=${encodeURIComponent(c.id)}`, "Packet Storm — exploity")}\n  • ${linkHtml(`https://www.rapid7.com/db/search?q=${encodeURIComponent(c.id)}`, "Rapid7 DB — moduły Metasploit")}`).join("\n");
+    vulns.push(`CVE (top ${Math.min(top.length, 20)}):\n${top.slice(0, 20).map(c => `${esc(c.id)}${c.kev ? " 🔥KEV" : ""}${c.cvss ? ` · CVSS ${c.cvss}` : ""}${c.severity ? ` (${c.severity})` : ""}${c.epss !== undefined ? ` · EPSS ${(c.epss * 100).toFixed(1)}%` : ""}${c.cwe ? ` · ${esc(c.cwe)}` : ""}${c.published ? ` · ${esc(c.published.slice(0, 10))}` : ""}${c.title ? ` · ${esc(c.title.slice(0, 120))}` : ""}`).join("\n")}`);
+    const exploitLinks = top.slice(0, 8).map(c => `${esc(c.id)}${c.title ? ` — ${esc(c.title.slice(0, 80))}` : ""}\n  • ${linkHtml(`https://www.exploit-db.com/search?cve=${encodeURIComponent(c.id)}`, "Exploit-DB — pobierz exploit")}\n  • ${linkHtml(`https://github.com/search?q=${encodeURIComponent(c.id + " PoC exploit")}&type=repositories`, "GitHub PoC — gotowe payloady")}\n  • ${linkHtml(`https://packetstormsecurity.com/search/?q=${encodeURIComponent(c.id)}`, "Packet Storm — exploity")}\n  • ${linkHtml(`https://www.rapid7.com/db/search?q=${encodeURIComponent(c.id)}`, "Rapid7 DB — moduły Metasploit")}\n  • ${linkHtml(`https://github.com/advisories?query=${encodeURIComponent(c.id)}`, "GitHub Advisory DB")}\n  • ${linkHtml(`https://www.tenable.com/cve/${encodeURIComponent(c.id)}`, "Tenable CVE")}\n  • terminal: searchsploit ${esc(c.id)}`).join("\n");
+    const descLines = top.slice(0, 5).filter(c => c.description).map(c => `${esc(c.id)}: ${esc((c.description || "").slice(0, 220))}`);
+    if (descLines.length) vulns.push(`\n📝 Opisy CVE (skrót, NVD/CIRCL):\n${descLines.join("\n")}`);
+    const pocRefs = top.flatMap(c => (c.refs || []).filter(r => /github|exploit-db|packetstorm|vulncheck|rapid7|tenable|zerodayinitiative|securityfocus|advisories|poc|exploit/i.test(r)).map(r => ({ cve: c.id, url: r }))).slice(0, 8);
+    if (pocRefs.length) vulns.push(`\n🧩 PoC wskazane w referencjach CVE:\n${pocRefs.map(r => { let host = r.url; try { host = new URL(r.url).hostname; } catch {} return `${esc(r.cve)} → ${linkHtml(r.url, host)}`; }).join("\n")}`);
     vulns.push(`\n🔗 Exploity / payloady dla CVE:\n${exploitLinks}\n\nWykorzystanie: pobierz exploit dla potwierdzonej wersji aplikacji (searchsploit <CVE> w Kali/offline), otestuj najpierw w labie, potem nieinwazyjnie na celu. Burp Suite: Repeater — wklej body/parametry z exploitu; Intruder — fuzzuj parametr wskazany w PoC.`);
   } else if (f.cves?.length) vulns.push(`CVE: ${f.cves.slice(0, 30).join(", ")}${f.cves.length > 30 ? " …" : ""}`);
   if (f.kevCves?.length) vulns.push(`CISA KEV: ${f.kevCves.join(", ")}`);
@@ -6359,7 +6399,7 @@ function buildAttackSurface(f: Facts): Card | null {
   if (f.discoveredSubdomains?.length) next.push("Rozszerz rekonesans o nazwy z CT/OSINT i sprawdź ich własność oraz zapomniane usługi.");
 
   const burp: string[] = [];
-  burp.push("1. Proxy → HTTP history: wyślij wszystkie żądania do celu z tego skanowania (host/URL z kart powyżej). Zaznacz kolorem żądania do: CVE/KEV, paneli admin, formularzy logowania i endpointów API.");
+  burp.push("0. Zakres: Target → Scope → Add (host/IP celu) i włącz Scope control — Burp nie będzie proxy'ował ruchem spoza zakresu. Potem Proxy → HTTP history: wyślij wszystkie żądania do celu z tego skanowania (host/URL z kart powyżej). Zaznacz kolorem żądania do: CVE/KEV, paneli admin, formularzy logowania i endpointów API.");
   if (f.technologies?.some(t => t.version)) burp.push(`2. Wersje z bannerów (${uniq((f.technologies || []).filter(t => t.version).map(t => `${t.name} ${t.version}`)).slice(0, 8).join(", ")}): porównaj nagłówki Server/X-Powered-By z HTTP history, a potem linki „Exploity dla wersji” w sekcji Podatności.`);
   if (f.cves?.length || f.cveDetails?.length) burp.push("3. CVE/KEV: dla każdego CVE pobierz PoC (Exploit-DB/GitHub/Packet Storm powyżej), wklej payload do Repeatera w miejsce parametru wskazanego w exploicie; Intruder — tylko na parametrze z PoC i z małą listą, na kopii/stagingu jeśli to możliwe.");
   if (f.pageInfo?.endpoints?.length) burp.push(`4. Endpointy z JS (${f.pageInfo.endpoints.length}): Target → Site map → wyślij każdy endpoint do Repeatera; testuj autoryzację (zmień/usuwaj token), IDOR (zmień ID obiektu) i metody PUT/DELETE tylko, gdy zakres testu to dopuszcza.`);
@@ -6372,7 +6412,26 @@ function buildAttackSurface(f: Facts): Card | null {
   if (f.htmlSecrets?.length) burp.push("11. Sekrety z HTML: przeszukaj HTTP history po fragmencie sekretu (filtr), aby zobaczyć, które odpowiedzi go ujawniają; prawdziwy klucz rotuj natychmiast — Burp służy tylko do korelacji, nie do używania cudzego klucza.");
   if (f.sriIssues?.length) burp.push(`12. SRI: hosty bez integrity (${f.sriIssues.slice(0, 6).join(", ")}) — w Site map sprawdź te skrypty; przy ich podmianie przeglądarka wykona dowolny JS, więc traktuj priorytetowo.`);
   burp.push("Workflow: najpierw pasywnie zmapuj (Site map + HTTP history), potem 1 żądanie w Repeaterze z payloadem z PoC, dopiero potem ewentualny Intruder z małą listą payloadów z exploitu. Zapisuj żądanie/odpowiedź jako dowód (Burp → Save items).");
-  add("🧪 Burp Suite — jak wykorzystać te dane", burp.join("\n"));
+
+  const kill: string[] = [];
+  const baseForDig = f.baseDomain || f.hostname || "<domena>";
+  const cmdHost2 = f.hostname || (f.ip && f.ip.includes(":") ? `[${f.ip}]` : f.ip || "<host>");
+  if ((f.takeoverDetails || []).some(d => d.state === "confirmed")) kill.push(`TAKEOVER POTWIERDZONY: odzyskaj zasób hostingowy lub usuń CNAME; weryfikacja: dig +short CNAME <host> · curl -sI https://${baseForDig}/`);
+  else if ((f.takeoverDetails || []).some(d => d.state === "dangling")) kill.push(`Dangling CNAME/NS (${takeoverCount(f)}): sprawdź, czy nazwa usługi jest wolna (dig +short <subdomena>), przejmij albo usuń rekord — najtańszy realny przejęcie hosta.`);
+  if (f.zoneTransfer?.length) kill.push(`AXFR: pełna mapa strefy — dig AXFR @<NS> ${baseForDig} · przeanalizuj rekordy wewnętrzne (SRV/TXT/dev) jako cele dalszych testów.`);
+  if (f.kevCves?.length) kill.push(`KEV (${f.kevCves.length}): aktywnie wykorzystywane CVE — terminal: searchsploit <CVE>; potwierdź wersję bannerem (nmap -sV -p <port> ${cmdHost2}), potem nieinwazyjny PoC w Burp Repeaterze.`);
+  else if (f.cveDetails?.some(c => (c.cvss || 0) >= 9)) kill.push("CVE krytyczne (CVSS ≥ 9): jak wyżej — wersja → PoC → Repeater/Intruder na parametrze z PoC.");
+  if ((f.portDetails || []).some(p2 => ["critical", "high"].includes(portInfo(p2.port).risk))) kill.push(`Usługi krytyczne/wysokie: komendy w sekcji „🛠️ Komendy weryfikacji portów” — najpierw banner/wersja, potem anon. dostęp, domyślne dane i uwierzytelnianie.`);
+  if (f.openAdminPanels?.length) kill.push(`Panele admin (${f.openAdminPanels.slice(0, 5).join(", ")}): Burp Intercept logowania, polityka haseł/MFA, IP allowlist/VPN — bez brute-force bez pisemnego RoE.`);
+  if ((f.eolStatus || []).some(e => !e.supported)) kill.push("Wersje po EOL: brak poprawek = wyższy priorytet CVE; oceń ekspozycję i migrację, koreluj z exploitami dla wersji.");
+  if (f.wpChecks?.some(c => c.outdated)) kill.push("WordPress: nieaktualne wtyczki/motywy — WPScan (api token) + CVE per komponent; Burp Intruder na ?ver= do potwierdzenia wersji.");
+  if (f.htmlSecrets?.length) kill.push(`Sekrety w HTML (${f.htmlSecrets.length}): korelacja w Burp HTTP history; rotacja klucza przed dalszymi testami.`);
+  if (f.pageInfo?.endpoints?.length || f.pageInfo?.forms) kill.push("Web: endpointy/formularze z JS — Burp: autoryzacja/IDOR (zmiana tokenu i ID), CSRF, walidacja; metody PUT/DELETE tylko w RoE.");
+  if (f.corsIssues?.length || f.cookieIssues?.length || (f.securityScore !== undefined && f.securityScore < 75)) kill.push("Hardening web: CORS (Origin w Repeaterze), flagi cookies sesyjnych, nagłówki bezpieczeństwa — kolejność po wektorach z PoC.");
+  if (kill.length) add("🎯 Kolejność działań pentestera (od największego wpływu)", kill.map((line, idx) => `${idx + 1}. ${line}`).join("\n"));
+  add("🧾 Metodologia, źródła i ograniczenia", "Dane pasywne (bez aktywnego exploitowania): Shodan InternetDB, RIPEstat/BGP, RDAP, Google/Cloudflare DoH, CT-logi (crt.sh, certspotter), AlienVault OTX, HackerTarget, DNSBL, NVD + CIRCL CVE Search + CVE.org, endoflife.date, katalog WordPress.org. Interpretacja: wersja z bannera ≠ dowód podatności — każdą obserwację potwierdź bezpośrednio na zasobie (nmap -sV/curl/dig/Burp Repeater) i sprawdź aktualność; wyniki reputacyjne i historyczne (OTX/BGP) bywają nieaktualne lub dotyczą współdzielonej infrastruktury.");
+  add("⚠️ Bezpieczeństwo testów PoC (rules of engagement)", "1) Tylko w pisemnym zakresie (RoE) i na stagingu/kopii, jeśli produkcja. 2) Najpierw nieinwazyjny dowód (wersja/echo/sleep z PoC), bez destrukcji danych, DoS i brute-force. 3) Małe tempo, jedna zmienna naraz, zapisuj żądanie/odpowiedź jako dowód (Burp Save items / export). 4) Po potwierdzeniu zatrzymaj się i raportuj — pełne przejęcie tylko gdy RoE wyraźnie to dopuszcza.");
+  add("🧪 Burp Suite — jak wykorzystać te dane", burp.map((line, idx) => `${idx + 1}. ${line.replace(/^\d+\.\s+/, "")}`).join("\n"));
   if (next.length) add("Szybkie testy / next steps", next.join("\n"));
 
   return rows.length > 1 ? { title: "🗺️ Attack surface — dla pentestera", rows } : null;
