@@ -3511,7 +3511,7 @@ async function addVerifiedExploits(facts: Facts): Promise<void> {
     const byUrl = new Map<string, ExploitLink>();
     const push = (l: ExploitLink) => { if (!l.url || !/^https?:\/\//i.test(l.url)) return; const key = l.url.replace(/^https?:\/\//i, "").replace(/^www\./i, "").replace(/\/$/, "").toLowerCase(); if (!byUrl.has(key)) byUrl.set(key, l); };
     // referencje z rekordu CVE wskazujace PoC/exploity
-    for (const r of cve.refs || []) if (isDirectExploitRef(r)) { let host = r; try { host = new URL(r).hostname; } catch {} push({ source: "referencje CVE", label: host, url: r }); }
+    for (const r of cve.refs || []) if (isDirectExploitRef(r)) push({ source: "referencje CVE", label: exploitRefLabel(r), url: r });
     const [advResp, repoResp, osvResp, edbText, r7vulnText, msfPaths] = await Promise.all([
       getJson(`https://api.github.com/advisories?cve_id=${encodeURIComponent(id)}`, { headers: ghHeaders }).catch(() => null),
       idx < 3 ? getJson(`https://api.github.com/search/repositories?q=${encodeURIComponent(id + " exploit")}&per_page=10&sort=stars&order=desc`, { headers: ghHeaders }).catch(() => null) : Promise.resolve(null),
@@ -3676,6 +3676,17 @@ function isDirectExploitRef(r: string): boolean {
 function exploitDownloadHref(url: string): string {
   const gh = url.match(/^https:\/\/github\.com\/([^/]+)\/([^/]+)\/blob\/([^/]+)\/(.+)$/);
   return gh ? `https://raw.githubusercontent.com/${gh[1]}/${gh[2]}/${gh[3]}/${gh[4]}` : url;
+}
+/** Precyzyjna etykieta odnośnika referencji CVE: owner/repo/plik, Exploit-DB #id, moduł Rapid7 albo host. */
+function exploitRefLabel(r: string): string {
+  try {
+    const u = new URL(r);
+    if (u.hostname.includes("github.com")) { const segs = u.pathname.split("/").filter(Boolean); return segs.length >= 5 ? `${segs[0]}/${segs[1]}/${segs[segs.length - 1]}` : u.pathname.replace(/^\//, ""); }
+    if (u.hostname.includes("exploit-db")) return `Exploit-DB #${u.pathname.split("/").pop()}`;
+    if (u.hostname.includes("packetstorm")) return `Packet Storm ${u.pathname.split("/")[2] || ""}`.trim();
+    if (u.hostname.includes("rapid7")) return u.pathname.replace("/db/modules/", "");
+    return u.hostname;
+  } catch { return r; }
 }
 /** Komentarz Burp Suite dopasowany do typu zweryfikowanego exploita: co dokładnie zrobić w Burpie z tym PoC/modułem. */
 function burpTipFor(l: ExploitLink, cveContext = ""): string {
@@ -6711,7 +6722,8 @@ function buildAttackSurface(f: Facts): Card | null {
         const links = f.exploitPoCs?.[c.id.toUpperCase()] || [];
         if (!links.length) return `${esc(c.id)}: brak zweryfikowanego bezpośredniego PoC w tym biegu (opis podatności powyżej; ręcznie: searchsploit ${esc(c.id)} · msfconsole: search cve:${esc(c.id.toLowerCase())} · use MODUŁ ; set RHOSTS ${esc(f.hostname || f.ip || "<cel>")} ; check).`;
         const hasMsf = links.some(l => l.source.startsWith("Metasploit"));
-        const prodTok = [...(f.cpes || []).flatMap(cpe => { const parsed = parseCpe(cpe); return parsed ? parsed.product.toLowerCase().split(/[^a-z0-9]+/) : []; }), ...(f.technologies || []).flatMap(t => t.name.toLowerCase().split(/[^a-z0-9]+/))].find(w => w.length >= 4) || c.id.toLowerCase();
+        const pocTokens = links.flatMap(l => l.label.toLowerCase().split(/[^a-z0-9_]+/)).filter(w => w.length >= 5).sort((a, b) => b.length - a.length);
+        const prodTok = pocTokens.find(w => !["exploit", "module", "github", "rapid7", "packetstorm", "metasploit"].includes(w)) || [...`${c.title || ""}`.toLowerCase().split(/[^a-z0-9_]+/), ...(f.cpes || []).flatMap(cpe => { const parsed = parseCpe(cpe); return parsed ? parsed.product.toLowerCase().split(/[^a-z0-9]+/) : []; }), ...(f.technologies || []).flatMap(t => t.name.toLowerCase().split(/[^a-z0-9]+/))].find(w => w.length >= 4) || c.id.toLowerCase();
         return `${esc(c.id)} (✅ ${links.length} bezpośrednich, istniejących stron):\n${links.slice(0, 6).map(l => `  • [${esc(l.source)}] ${linkHtml(exploitDownloadHref(l.url), l.label)}${l.note ? ` — ${esc(l.note)}` : ""}${l.versionMatch ? " · 🎯 prawdopodobnie dla tej wersji" : ""}${msfUseHint(l.url, f.hostname || f.ip)} · ${esc(burpTipFor(l, `${c.title || ""} ${(c.description || "").slice(0, 300)}`))}`).join("\n")}${hasMsf ? "" : `\n  MSF: brak modułu z tym CVE w drzewie frameworka — w konsoli: search ${esc(prodTok)} (następnie use MODUŁ ; set RHOSTS ${esc(f.hostname || f.ip || "CEL")} ; check)`}`;
       }).join("\n");
       const srcCounts = new Map<string, number>();
@@ -6917,11 +6929,7 @@ function buildCveLinks(f: Facts): Card | null {
     const interesting = f.cveDetails
       .flatMap(c => (c.refs || []).filter(r => isDirectExploitRef(r)).map(r => ({ cve: c.id, url: r })))
       .slice(0, 10);
-    for (const ref of interesting) {
-      let host = ref.url;
-      try { host = new URL(ref.url).hostname; } catch {}
-      add(`${ref.cve} (${host})`, ref.url);
-    }
+    for (const ref of interesting) add(`${ref.cve} (${exploitRefLabel(ref.url)})`, ref.url);
   }
   return { title: "🔗 CVE — źródła i PoC", rows: [{ k: "Otwórz", v: links.join(" · "), html: true }, { k: "Offline (Kali / msfconsole)", v: "searchsploit <CVE> — lokalna baza Exploit-DB. W msfconsole: search cve:<rrrr-nnnn> (np. search cve:2021-44228), potem use <moduł> i set RHOSTS <cel>. Po pobraniu exploitu sprawdź wersję docelową w nagłówku pliku i przetestuj najpierw w labie/stagingu. W Burp Suite: payload z PoC do Repeatera (1:1), Intruder tylko na parametrze wskazanym w PoC." }] };
 }
