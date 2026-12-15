@@ -6703,7 +6703,7 @@ function buildAttackSurface(f: Facts): Card | null {
         9200: "Elasticsearch(9200): GET / bez logowania = otwarta baza do odczytu/zmiany — zgłoś jako krytyczne, nie pobieraj danych.",
         2375: "Docker API(2375): GET /version bez logowania = droga do przejęcia hosta przez API kontenerów — natychmiastowa eskalacja.",
         3306: "MySQL(3306): nie testuj haseł — sprawdź banner i czy port wymaga uwierzytelnienia (połączenie własnym kontem testowym).",
-        5432: "PostgreSQL(5432): uwierzytelnianie i TLS; brak auth przy dostępie sieciowym = krytyczna ekspozycja.",
+        5432: "PostgreSQL(5432): uwierzytelnianie i TLS; brak auth przy dostępie sieciowym = krytyczna ekspozycja. Wersję z bannera (nmap -sV) porównaj z progami poprawek CVE z sekcji Podatności.",
         6379: "Redis(6379): PING bez hasła = pełny dostęp do danych — zgłoś od razu (redis-cli -h <host> ping).",
         27017: "MongoDB(27017): brak auth = odczyt/zapis bazy — zgłoś od razu, nie pobieraj kolekcji.",
         445: "SMB(445): smbclient -L //host -N — anonimowe udziały; podpis SMB w ustawieniach usługi.",
@@ -7030,6 +7030,7 @@ function buildAttackSurface(f: Facts): Card | null {
       termCmds.push(`Robots/well-known: curl -sk https://${hostT}/robots.txt · curl -sk https://${hostT}/.well-known/security.txt`);
       if ((f.openPorts || []).length) termCmds.push(`Szybki pełny skan portów (tylko RoE): nmap -Pn -p- --open --min-rate 1000 ${hostT}`);
     }
+    if ((f.openPorts || []).includes(5432) || (f.portDetails || []).some(p9 => p9.port === 5432)) termCmds.push(`PostgreSQL wersja: nmap -sV -Pn -p 5432 ${hostT} — porównaj z progami CVE z sekcji Podatności (starsze CVE mają tam graniczne wersje poprawek)`);
     if (termCmds.length) add("⌨️ Komendy terminalowe (curl/dig/openssl/nmap)", termCmds.join("\n") + "\nWykonuj tylko w zatwierdzonym zakresie; kolejność: odczyt (banner/nagłówki/cert) → potwierdzenie wersji → dopiero testy z PoC.");
   }
   const burp: string[] = [];
@@ -7145,7 +7146,13 @@ function buildAttackSurface(f: Facts): Card | null {
     if (f.hostname || f.baseDomain) toolLine("subfinder + httpx", "aktywne subdomeny i żywej usługi vs pasywne CT (tylko w RoE)", `subfinder -d ${baseA} -silent | httpx -silent -title -status-code -tech-detect`, "żywe hosty z tytułami i technologiami do kolejki testów");
     if (f.cveDetails?.length) {
       const ids = f.cveDetails.slice(0, 3).map(c => c.id);
-      const nucleiPart = (f.httpFinalUrl || f.webUrls?.length) ? ids.map(x => ` · nuclei -id ${x.toLowerCase()} -u ${originA}`).join("") : "";
+      const nucleiPart = ids.map(x => {
+        const xc = (f.cveDetails || []).find(c2 => c2.id.toUpperCase() === x.toUpperCase());
+        const txt = `${xc?.title || ""} ${(xc?.description || "").slice(0, 200)}`.toLowerCase();
+        const dbPort = /postgres/.test(txt) ? 5432 : /mysql|maria/.test(txt) ? 3306 : /mongo/.test(txt) ? 27017 : /redis/.test(txt) ? 6379 : /elastic/.test(txt) ? 9200 : 0;
+        if (dbPort) return ` · nmap -sV -Pn -p ${dbPort} ${hostA} (${x}: wersja bannera vs progi CVE; nuclei HTTP nie dotyczy bazy)`;
+        return (f.httpFinalUrl || f.webUrls?.length) ? ` · nuclei -id ${x.toLowerCase()} -u ${originA}` : "";
+      }).join("");
       toolLine("searchsploit / msfconsole / nuclei", "exploity do CVE z sekcji Podatności — nuclei uruchamiaj osobno per CVE (zestaw kilku ID bywa wyłączany przez .nuclei-ignore); jeśli nuclei zgłasza 'no templates provided', szablonu nie ma w Twojej wersji (sprawdź: find ~/.local/nuclei-templates -iname '*<numer-CVE>*') — zweryfikuj wtedy ręcznie banner/wersję (nmap -sV) i Burp/searchsploit", `searchsploit ${ids[0]} · msfconsole: search cve:${cveNumber(ids[0])}${nucleiPart}`, "output searchsploit/msf + wynik check lub odpowiedź Repeatera");
     }
     if (f.pageInfo?.sourceMaps?.length || f.htmlSecrets?.length) toolLine("gitleaks / trufflehog", "sekrety w pobranych plikach JS/source mapach (po pobraniu przez Burp)", `gitleaks detect --source <katalog-z-pobranej-aplikacji>`, "trafienia sekretów (zredagowane) + plan rotacji");
