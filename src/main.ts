@@ -51,7 +51,7 @@ type Facts = {
   dnsblListed?: string[]; spamAppears?: number; spamFrequency?: number;
   torRelay?: string;
   epssMax?: number; epssCve?: string; cveDetails?: CveMeta[];
-  spfPolicy?: string; dmarcPolicy?: string; dmarcTestMode?: boolean; dkimSelectors?: string[]; emailSecurity?: string;
+  spfPolicy?: string; dmarcPolicy?: string; dmarcTestMode?: boolean; dmarcInherited?: boolean; soaRecord?: string; caaRecords?: string[]; dkimSelectors?: string[]; emailSecurity?: string;
   certCount?: number; certIssuers?: string[]; certExpired?: number; certWildcard?: number;
   domainAgeDays?: number; domainExpiryDays?: number; dnsProvider?: string;
   takeoverCandidates?: string[]; commonSubdomains?: SubdomainHit[];
@@ -3965,6 +3965,8 @@ async function addDomainIntel(hostname: string, facts: Facts, out: Card[]): Prom
       const ownerInfo = owner && owner.toLowerCase() !== hostname.toLowerCase() ? ` · właściciel: ${owner}` : "";
       return { detail: `${detail}${ownerInfo}${ttl(a)}` };
     });
+    if (type === "CAA" && vals.length) facts.caaRecords = vals.map((v: { detail: string }) => v.detail);
+    if (type === "SOA" && vals.length) facts.soaRecord = vals[0].detail;
     if (vals.length) vals.forEach((value: { detail: string }, index: number) => dnsRows.push({
       k: `${type}${vals.length > 1 ? ` · ${index + 1}/${vals.length}` : ""}`,
       v: value.detail,
@@ -4131,7 +4133,7 @@ async function addEmailSecurityIntel(hostname: string, facts: Facts, out: Card[]
   // DKIM selectors are not enumerable; this is a broad, explicitly limited
   // dictionary probe. A miss does not prove that the domain has no DKIM.
   const dkimSelectors = ["default", "google", "selector1", "selector2", "selector3", "selector2023", "selector2024", "selector2025", "selector2026", "k1", "k2", "k3", "mail", "email", "dkim", "dkim1", "dkim2", "s1", "s2", "s3", "smtp", "sendgrid", "amazonses", "mandrill", "cm", "zoho", "protonmail", "m1", "m2", "mx", "key1", "key2", "hs1", "hs2", "hubspot", "zendesk1", "zendesk2", "mailjet", "postmark", "sparkpost", "em", "d", "google1", "google2", "everlytickey1", "everlytickey2"];
-  const [txt, dmarcResp, bimiResp, mtaStsResp, tlsRptResp, dnskeyResp, dsResp, mailMxResp, dkimResults] = await Promise.all([
+  let [txt, dmarcResp, bimiResp, mtaStsResp, tlsRptResp, dnskeyResp, dsResp, mailMxResp, dkimResults] = await Promise.all([
     doh(hostname, "TXT"),
     doh(`_dmarc.${hostname}`, "TXT"),
     doh(`default._bimi.${hostname}`, "TXT"),
@@ -4145,6 +4147,12 @@ async function addEmailSecurityIntel(hostname: string, facts: Facts, out: Card[]
   const dnsReadable = (response: any) => Boolean(response && [0, 3].includes(Number(response.Status)));
   const spfRecords = txtValues(txt).filter(v => /^v=spf1(?:\s|$)/i.test(v));
   const spf = spfRecords[0];
+  let dmarcInherited = false;
+  const orgBaseForDmarc = baseDomainOf(hostname);
+  if (orgBaseForDmarc !== hostname.toLowerCase().replace(/\.$/, "") && !txtValues(dmarcResp).some(v => /^v=DMARC1(?:;|$)/i.test(v))) {
+    const orgDmarcResp = await doh(`_dmarc.${orgBaseForDmarc}`, "TXT").catch(() => null);
+    if (orgDmarcResp && txtValues(orgDmarcResp).some(v => /^v=DMARC1(?:;|$)/i.test(v))) { dmarcResp = orgDmarcResp; dmarcInherited = true; }
+  }
   const dmarcCandidates = txtValues(dmarcResp).filter(v => /^v=DMARC1(?:;|$)/i.test(v));
   const dmarc = dmarcCandidates.find(v => /^v=DMARC1(?:;|$)/.test(v));
   const bimi = txtValues(bimiResp).find(v => /^v=BIMI1/i.test(v));
@@ -4262,6 +4270,7 @@ async function addEmailSecurityIntel(hostname: string, facts: Facts, out: Card[]
   const dkimFound = foundDkim.some(r => !r.revoked);
   const hasDmarcEnforcement = dmarcUsable && /^(reject|quarantine)$/i.test(dmarcPolicy) && dmarcTag("t") !== "y";
   facts.dmarcTestMode = !!dmarc && dmarcUsable && dmarcTag("t") === "y";
+  facts.dmarcInherited = dmarcInherited;
   facts.emailSecurity = (!dnsReadable(txt) || !dnsReadable(dmarcResp)) ? "Niepełne dane DNS" : (!dmarcUsable || !spf) ? "Wymaga poprawy" : (!hasDmarcEnforcement || !dkimFound || !mtaSts || !mtaPolicy || mtaPolicyIssues.length > 0 || !spfAll || spfQualifier === "+") ? "Częściowa ochrona" : "Podstawowe mechanizmy wykryte";
   if ((dnsReadable(dmarcResp) && !dmarc) || (dmarc && /^(none|brak)/i.test(dmarcPolicy))) addRisk(facts, dmarc ? "DMARC none" : "DMARC brak");
   if (dnsReadable(txt) && !spf) addRisk(facts, "SPF brak");
@@ -4299,6 +4308,7 @@ async function addEmailSecurityIntel(hostname: string, facts: Facts, out: Card[]
   }
   if (!mxRecords.length && implicitMxAddresses.length) rows.push({ k: `Implicit MX — ${hostname}`, v: `A/AAAA: ${implicitMxAddresses.join(", ")}` });
   rows.push({ k: "DMARC — polityka", v: !dmarc ? (!dnsReadable(dmarcResp) ? `Nie udało się wiarygodnie odczytać _dmarc.${hostname}` : dmarcCandidates.length ? "Znaleziony wpis ma niepoprawną wielkość liter/składnię wersji; DMARC wymaga v=DMARC1 jako pierwszego tagu." : `Nie znaleziono rekordu pod _dmarc.${hostname}`) : `p=${dmarcPolicy} · sp=${dmarcTag("sp") || "dziedziczy p"} · np=${dmarcTag("np") || "dziedziczy sp/p"} · tryb=${dmarcTag("t") === "y" ? "testowy (nie egzekwuje polityki)" : dmarcTag("t") === "n" || !dmarcTag("t") ? "egzekwowanie (domyślnie)" : `nieznana wartość t=${dmarcTag("t")}`}${dmarcUsable ? "" : " · rekord niejednoznaczny lub niepoprawny"}` });
+  if (dmarcInherited) rows.push({ k: "DMARC — dziedziczenie", v: `Brak własnego wpisu pod _dmarc.${hostname} — zastosowano rekord z domeny organizacyjnej _dmarc.${orgBaseForDmarc} (polityka obejmuje subdomeny wg sp/np).` });
   if (dmarc) {
     rows.push({ k: "DMARC — rekord", v: dmarc });
     rows.push({ k: "DMARC — zgodność", v: dmarcAlignment });
@@ -6466,7 +6476,7 @@ function buildPriorities(f: Facts): Card | null {
   else if (f.cookieIssues?.length) add("medium", "Problemy z flagami cookies", f.cookieIssues.slice(0, 8).join("\n"), "Popraw atrybuty Secure/HttpOnly/SameSite i prefiksy cookie.");
   const riskyMethods = (f.httpMethods || []).filter(m => ["PUT", "DELETE", "TRACE", "CONNECT"].includes(m));
   if (riskyMethods.length) add("high", "Ryzykowne metody HTTP", riskyMethods.join(", "), "Wyłącz nieużywane metody na serwerze/proxy i sprawdź kontrolę dostępu. Burp Suite: w Repeaterze wyślij OPTIONS/TRACE/PUT na spokojny endpoint i porównaj statusy z GET.");
-  if ((f.dmarcPolicy && /^(none|brak)/i.test(f.dmarcPolicy)) || f.dmarcTestMode) add("medium", "DMARC nie egzekwuje polityki", `Polityka: ${f.dmarcPolicy}${f.dmarcTestMode ? " · tryb testowy t=y (nie egzekwuje)" : ""}`, "Krok po kroku: 1) sprawdź raporty DMARC (rua) i popraw SPF/DKIM, 2) ustaw p=quarantine i obserwuj ruch, 3) docelowo p=reject; tryb testowy t=y wyłącz po analizie.");
+  if ((f.dmarcPolicy && /^(none|brak)/i.test(f.dmarcPolicy)) || f.dmarcTestMode) add("medium", "DMARC nie egzekwuje polityki", `Polityka: ${f.dmarcPolicy}${f.dmarcTestMode ? " · tryb testowy t=y (nie egzekwuje)" : ""}${f.dmarcInherited ? " · rekord z domeny organizacyjnej" : ""}`, "Krok po kroku: 1) sprawdź raporty DMARC (rua) i popraw SPF/DKIM, 2) ustaw p=quarantine i obserwuj ruch, 3) docelowo p=reject; tryb testowy t=y wyłącz po analizie.");
   if (f.spfPolicy && /^\+/.test(f.spfPolicy)) add("medium", "Permisywny SPF (+all)", "SPF kończy się mechanizmem +all", "Zmień na -all lub ~all i zweryfikuj wszystkie legalne źródła poczty.");
   if ((f.spfLookupCount || 0) > 10) add("medium", "SPF przekracza limit DNS", `${f.spfLookupCount} zapytań w odczytanym drzewie (limit 10)`, "Zredukuj liczbę mechanizmów include/redirect, aby uniknąć permerror i utraty dostarczalności.");
   if ((f.certExpired || 0) > 0) add("high", "Wygasłe certyfikaty w CT", `${f.certExpired} wygasłych certyfikatów`, "Sprawdź, czy wygasły certyfikat jest nadal używany przez usługę; odśwież łańcuch TLS.");
@@ -6804,6 +6814,9 @@ function buildAttackSurface(f: Facts): Card | null {
   if (f.dnssecOk === false) dns.push("DNSSEC w praktyce: resolverzy nie widzą potwierdzenia AD — odpowiedzi DNS są słabiej chronione przed podmianą po drodze; podpisz strefę i sprawdź łańcuch zaufania.");
   if (f.saasServices?.length) dns.push(`Usługi SaaS zweryfikowane przez TXT (sprawdź, czy domena powinna je wskazywać): ${f.saasServices.join(", ")}`);
   if (f.certCount !== undefined) dns.push("CT w praktyce: stare i wygasłe certyfikaty zdradzają historyczne hosty — zestaw SAN-y z bieżącą infrastrukturą i usuń zapomniane subdomeny z DNS.");
+  if (f.soaRecord) dns.push(`SOA: ${f.soaRecord}`);
+  if (f.caaRecords?.length) dns.push(`CAA (kto może wydawać certyfikaty dla domeny): ${f.caaRecords.join("; ")}`);
+  if (f.dmarcInherited) dns.push("DMARC dziedziczony: ten host nie ma własnego wpisu _dmarc — obowiązuje polityka domeny organizacyjnej (sp/np z rekordu nadrzędnego).");
   if (dns.length) add("DNS, subdomeny i TLS", dns.join("\n"));
 
   const vulns: string[] = [];
