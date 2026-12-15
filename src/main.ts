@@ -6350,17 +6350,6 @@ function cveAge(published?: string): string {
   if (days >= 30) return `${Math.floor(days / 30)} mies.`;
   return `${days} dni`;
 }
-/** Link MITRE CWE dla identyfikatora typu CWE-79 (z rekordu CVE); tekst bez ID -> sam tekst (escapowany). */
-function cweLinkHtml(cwe?: string): string {
-  if (!cwe) return "";
-  const label = esc(String(cwe).slice(0, 60));
-  const m = String(cwe).match(/CWE-(\d+)/i);
-  return m ? linkHtml(`https://cwe.mitre.org/data/definitions/${Number(m[1])}.html`, label) : label;
-}
-function cweLinksHtml(metas: CveMeta[]): string {
-  const parts = metas.filter(c => c.cwe).slice(0, 6).map(c => `${esc(c.id)}: ${cweLinkHtml(c.cwe)}`);
-  return parts.length ? `<br>🔍 <b>CWE — klasy podatności (MITRE):</b><br>${parts.join("<br>")}` : "";
-}
 /** Karta zrodlowa sygnalu priorytetu - do przypisu "Zrodlo danych" (profesjonalna sledczosc wyniku). */
 function prioritySource(label: string): string {
   if (/takeover|AXFR|subdomen/i.test(label)) return "DNS/subdomeny (DoH, CT-logi, test AXFR) — karty subdomen/takeover i DNS";
@@ -6389,7 +6378,7 @@ function buildPriorities(f: Facts): Card | null {
   if (f.scanNewKev?.length) add("critical", "Nowy KEV od poprzedniego skanu", `Od ostatniego skanu tego celu doszły wpisy CISA KEV: ${f.scanNewKev.join(", ")}`, "Nowa aktywna eksploatacja — priorytetowo potwierdź wersję i wyłącz ekspozycję/załataj; szczegóły delty w Attack surface (🔄).", verifiedLinksHtml(f, f.scanNewKev));
   else if (f.scanScoreDelta !== undefined && f.scanScoreDelta >= 10) add("high", "Ocena powierzchni wzrosła od poprzedniego skanu", `Wzrost o +${f.scanScoreDelta} pkt (localStorage, poprzedni skan tego celu).`, "Zobacz sekcję 🔄 w Attack surface i zweryfikuj, co przybyło (porty/CVE/takeover); nie traktuj samej delty jako porównania międzyródeł przy różnych probe'ach.");
   const highCves = (f.cveDetails || []).filter(c => (c.cvss || 0) >= 9 || c.kev);
-  if (highCves.length) add("critical", "CVE o krytycznej ocenie (CVSS ≥ 9 / KEV)", highCves.slice(0, 8).map(c => `${c.id}${c.cvss ? ` CVSS ${c.cvss}` : ""}${c.kev ? " KEV" : ""}${c.severity ? ` (${c.severity})` : ""}${c.epss !== undefined ? ` · EPSS ${(c.epss * 100).toFixed(1)}%${c.percentile !== undefined ? ` (p${(c.percentile * 100).toFixed(0)})` : ""}` : ""}${c.cwe ? ` · ${c.cwe}` : ""}${c.published ? ` · ${c.published.slice(0, 10)}` : ""}${c.title ? ` — ${c.title.slice(0, 80)}` : ""}`).join("\n"), "Ustal, czy podatna wersja jest faktycznie wystawiona; jeśli tak, patchuj lub ogranicz dostęp. Burp Suite: w HTTP history znajdź żądania do podatnej aplikacji, wyślij do Repeatera i wstrzyknij payload z exploitu. Terminal: searchsploit <CVE>.", verifiedLinksHtml(f, highCves.map(c => c.id)) + cweLinksHtml(highCves));
+  if (highCves.length) add("critical", "CVE o krytycznej ocenie (CVSS ≥ 9 / KEV)", highCves.slice(0, 8).map(c => `${c.id}${c.cvss ? ` CVSS ${c.cvss}` : ""}${c.kev ? " KEV" : ""}${c.severity ? ` (${c.severity})` : ""}${c.epss !== undefined ? ` · EPSS ${(c.epss * 100).toFixed(1)}%${c.percentile !== undefined ? ` (p${(c.percentile * 100).toFixed(0)})` : ""}` : ""}${c.cwe ? ` · ${c.cwe}` : ""}${c.published ? ` · ${c.published.slice(0, 10)}` : ""}${c.title ? ` — ${c.title.slice(0, 80)}` : ""}`).join("\n"), "Ustal, czy podatna wersja jest faktycznie wystawiona; jeśli tak, patchuj lub ogranicz dostęp. Burp Suite: w HTTP history znajdź żądania do podatnej aplikacji, wyślij do Repeatera i wstrzyknij payload z exploitu. Terminal: searchsploit <CVE>.", verifiedLinksHtml(f, highCves.map(c => c.id)));
   else if (f.cves?.length) add("high", "Wykryte CVE", `${f.cves.length} CVE${f.epssMax !== undefined ? ` · max EPSS ${(f.epssMax * 100).toFixed(2)}%${f.epssCve ? ` (${f.epssCve})` : ""}` : ""}`, "Zweryfikuj trafność dopasowania i priorytetyzuj według EPSS/CVSS oraz ekspozycji sieciowej. Burp Suite: dopasuj żądania HTTP do podatnej usługi i sprawdź, czy wersja pasuje do exploitów poniżej.", verifiedLinksHtml(f, f.cves));
   if (f.cpeCveCount) add("high", "CVE dopasowane do aplikacji (CPE/wersja)", `${f.cpeCveCount} CVE po CPE/wersji`, "Sprawdź kartę CPE→NVD/CIRCL, potwierdź wersję i oceń, czy usługa jest publicznie dostępna. Burp Suite: przechwyć nagłówki Server/X-Powered-By, dopasuj wersję do exploitów poniżej.", verifiedLinksHtml(f, Object.values(f.cpeCves || {}).flat()));
   const eolHits = (f.eolStatus || []).filter(e => !e.supported);
@@ -6738,7 +6727,7 @@ function buildAttackSurface(f: Facts): Card | null {
   if (f.cpes?.length) vulns.push(`CPE: ${f.cpes.slice(0, 15).join(", ")}${f.cpes.length > 15 ? " …" : ""}`);
   if (f.cveDetails?.length) {
     const top = [...f.cveDetails].sort((a, b) => (b.kev ? 1 : 0) - (a.kev ? 1 : 0) || (b.cvss || 0) - (a.cvss || 0) || (b.epss || 0) - (a.epss || 0));
-    vulns.push(`CVE (top ${Math.min(top.length, 20)}):\n${top.slice(0, 20).map(c => { const hasPoc = (c.refs || []).some(r => isDirectExploitRef(r)) || (f.exploitPoCs?.[c.id.toUpperCase()]?.length || 0) > 0; return `${esc(c.id)}${c.kev ? ` 🔥KEV${c.kevDue ? `(due ${esc(c.kevDue.slice(0, 10))})` : ""}` : ""}${c.cvss ? ` · CVSS ${c.cvss}` : ""}${c.severity ? ` (${c.severity})` : ""}${c.epss !== undefined ? ` · EPSS ${(c.epss * 100).toFixed(1)}%${c.percentile !== undefined ? ` (p${(c.percentile * 100).toFixed(0)})` : ""}` : ""}${c.cwe ? ` · ${cweLinkHtml(c.cwe)}` : ""}${c.published ? ` · ${esc(c.published.slice(0, 10))} (wiek ${cveAge(c.published)})` : ""} · PoC: ${hasPoc ? "TAK (zweryfikowany poniżej)" : "brak bezpośredniego PoC"}${c.title ? ` · ${esc(c.title.slice(0, 120))}` : ""}`; }).join("\n")}`);
+    vulns.push(`CVE (top ${Math.min(top.length, 20)}):\n${top.slice(0, 20).map(c => { const hasPoc = (c.refs || []).some(r => isDirectExploitRef(r)) || (f.exploitPoCs?.[c.id.toUpperCase()]?.length || 0) > 0; return `${esc(c.id)}${c.kev ? ` 🔥KEV${c.kevDue ? `(due ${esc(c.kevDue.slice(0, 10))})` : ""}` : ""}${c.cvss ? ` · CVSS ${c.cvss}` : ""}${c.severity ? ` (${c.severity})` : ""}${c.epss !== undefined ? ` · EPSS ${(c.epss * 100).toFixed(1)}%${c.percentile !== undefined ? ` (p${(c.percentile * 100).toFixed(0)})` : ""}` : ""}${c.cwe ? ` · ${esc(c.cwe)}` : ""}${c.published ? ` · ${esc(c.published.slice(0, 10))} (wiek ${cveAge(c.published)})` : ""} · PoC: ${hasPoc ? "TAK (zweryfikowany poniżej)" : "brak bezpośredniego PoC"}${c.title ? ` · ${esc(c.title.slice(0, 120))}` : ""}`; }).join("\n")}`);
     const descLines = top.slice(0, 5).filter(c => c.description).map(c => `${esc(c.id)}: ${esc((c.description || "").slice(0, 220))}`);
     if (descLines.length) vulns.push(`\n📝 Opisy CVE (skrót, NVD/CIRCL):\n${descLines.join("\n")}`);
     const classify = (c: CveMeta) => { const sv = (c.severity || "").toUpperCase(); if (sv.includes("CRIT") || (c.cvss || 0) >= 9) return "critical"; if (sv.includes("HIGH") || (c.cvss || 0) >= 7) return "high"; if (sv.includes("MED") || (c.cvss || 0) >= 4) return "medium"; if (sv.includes("LOW")) return "low"; return "info"; };
@@ -6949,12 +6938,7 @@ function buildCveLinks(f: Facts): Card | null {
   const links: string[] = [];
   const add = (label: string, url: string) => links.push(`<a class="ext" href="${esc(url)}" target="_blank" rel="noopener noreferrer">${esc(label)}</a>`);
   for (const id of ids.slice(0, 12)) {
-    const meta = f.cveDetails?.find(c => c.id === id);
-    const isKev = meta?.kev;
     for (const l of f.exploitPoCs?.[id] || []) add(`${id} ✅ (${l.source}: ${l.label.slice(0, 44)})`, exploitDownloadHref(l.url));
-    add(`${id}${isKev ? " 🔥" : ""} (NVD)`, `https://nvd.nist.gov/vuln/detail/${id}`);
-    add(`${id} (CVE.org)`, `https://www.cve.org/CVERecord?id=${id}`);
-    add(`${id} (Rapid7 DB)`, `https://www.rapid7.com/db/vulnerabilities/${id.toLowerCase()}/`);
   }
   if (f.cveDetails?.some(c => c.refs?.length)) {
     const interesting = f.cveDetails
@@ -6962,7 +6946,10 @@ function buildCveLinks(f: Facts): Card | null {
       .slice(0, 10);
     for (const ref of interesting) add(`${ref.cve} (${exploitRefLabel(ref.url)})`, ref.url);
   }
-  return { title: "🔗 CVE — źródła i PoC", rows: [{ k: "Otwórz", v: links.join(" · "), html: true }, { k: "Offline (Kali / msfconsole)", v: "searchsploit <CVE> — lokalna baza Exploit-DB. W msfconsole: search cve:<rrrr-nnnn> (np. search cve:2021-44228), potem use <moduł> i set RHOSTS <cel>. Po pobraniu exploitu sprawdź wersję docelową w nagłówku pliku i przetestuj najpierw w labie/stagingu. W Burp Suite: payload z PoC do Repeatera (1:1), Intruder tylko na parametrze wskazanym w PoC." }] };
+  const rows: Row[] = [];
+  if (links.length) rows.push({ k: "Otwórz (tylko pobrania exploitów)", v: links.join(" · "), html: true });
+  rows.push({ k: "Offline (Kali / msfconsole)", v: "searchsploit <CVE> — lokalna baza Exploit-DB. W msfconsole: search cve:<rrrr-nnnn> (np. search cve:2021-44228), potem use <moduł> i set RHOSTS <cel>. Po pobraniu exploitu sprawdź wersję docelową w nagłówku pliku i przetestuj najpierw w labie/stagingu. W Burp Suite: payload z PoC do Repeatera (1:1), Intruder tylko na parametrze wskazanym w PoC." });
+  return { title: "🔗 CVE — źródła i PoC", rows };
 }
 function buildLinks(f: Facts): Card {
   const links: string[] = [];
