@@ -3516,11 +3516,10 @@ async function addVerifiedExploits(facts: Facts): Promise<void> {
     }
     const edbDdgPromise = jinaText(`https://html.duckduckgo.com/html/?q=${encodeURIComponent(`site:exploit-db.com/exploits "${id}"`)}`, 6000).catch(() => null);
     const msfDdgPromise = jinaText(`https://html.duckduckgo.com/html/?q=${encodeURIComponent(`site:rapid7.com/db/modules "${id}"`)}`, 6000).catch(() => null);
-    const [advResp, repoResp, osvResp, edbText, msfPaths] = await Promise.all([
+    const [advResp, repoResp, osvResp, msfPaths] = await Promise.all([
       getJson(`https://api.github.com/advisories?cve_id=${encodeURIComponent(id)}`, { headers: ghHeaders }).catch(() => null),
       idx < 3 ? getJson(`https://api.github.com/search/repositories?q=${encodeURIComponent(id + " exploit")}&per_page=10&sort=stars&order=desc`, { headers: ghHeaders }).catch(() => null) : Promise.resolve(null),
       getJson(`https://api.osv.dev/v1/vulns/${encodeURIComponent(id)}`).catch(() => null),
-      jinaText(`https://www.exploit-db.com/search?cve=${encodeURIComponent(id)}`, 6000).catch(() => null),
       msfModulePaths().catch(() => [] as string[]),
     ]);
     const adv = Array.isArray(advResp) ? advResp[0] : null;
@@ -3554,6 +3553,7 @@ async function addVerifiedExploits(facts: Facts): Promise<void> {
       push({ source: type === "EXPLOIT" ? "OSV EXPLOIT" : "OSV refs", label: host, url, versionMatch: exploitVersionMatch(facts, url) });
     }
     for (const alias of osvResp?.aliases || []) if (/^GHSA-[A-Z0-9]+$/i.test(String(alias))) push({ source: "OSV/GHSA", label: String(alias), url: `https://github.com/advisories/${alias}` });
+    const edbText = [...byUrl.values()].some(l => l.url.includes("exploit-db.com/exploits/")) ? null : await jinaText(`https://www.exploit-db.com/search?cve=${encodeURIComponent(id)}`, 6000).catch(() => null);
     if (edbText) {
       const seen = new Set<string>();
       for (const m of edbText.matchAll(/\[([^\]]{3,120})\]\((?:https:\/\/www\.exploit-db\.com)?(\/exploits\/(\d+)[^)\s]*)\)/g)) {
@@ -3606,7 +3606,7 @@ async function addVerifiedExploits(facts: Facts): Promise<void> {
         await mapLimit(cands, 4, async path => {
           checkedPaths.add(path);
           const rawContent = await getText(`https://raw.githubusercontent.com/rapid7/metasploit-framework/master/${path}`).catch(() => null);
-          if (rawContent && (rawContent.includes(id) || rawContent.includes(idPart))) pushMsfModule(path, viaTitle);
+          if (rawContent && (rawContent.includes(id) || rawContent.includes(idPart) || rawContent.toLowerCase().includes(cveSlug))) pushMsfModule(path, viaTitle);
           return null;
         });
       };
