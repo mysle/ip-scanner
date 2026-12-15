@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>IP Scanner — rozszerzony skaner IP</title>
   <style>
-    :root { --bg:#0a0e14; --card:#0f1620; --accent:#39ff14; --text:#d4ffe0; --muted:#7fbf8a; --border:#1f3a2a; --glow:#39ff14; }
+    :root { --bg:#000000; --card:#000000; --accent:#39ff14; --text:#4ade80; --muted:#4ade80; --border:#1f3a2a; --glow:#39ff14; }
     * { box-sizing: border-box; }
     body { margin:0; font-family: system-ui, sans-serif; background:var(--bg); color:var(--text); }
     .container { max-width: 1280px; margin: 0 auto; padding: 24px; }
@@ -16,6 +16,7 @@
     .bar input { flex:1 1 240px; min-width:0; padding:12px 14px; border-radius:8px; border:1px solid var(--border); background:var(--card); color:var(--text); font-size:16px; }
     .bar button { flex:0 0 auto; padding:12px 20px; border-radius:8px; border:none; background:var(--accent); color:#0b0f14; font-weight:700; cursor:pointer; min-height:44px; }
     .bar button:disabled { opacity:.6; cursor:not-allowed; }
+    .bar input::placeholder { color:#2f7a44; }
     .grid { display:grid; grid-template-columns: repeat(auto-fit, minmax(260px,1fr)); gap:16px; }
     @media (max-width: 600px) {
       .container { padding:12px; }
@@ -36,7 +37,7 @@
     .key::after { content:":"; }
     .val { text-align:right; word-break:break-all; color:#4ade80; }
     #results { background:#000; padding:16px; border-radius:12px; border:1px solid #1a3a1a; }
-    .card { background:#050a05; border:1px solid #1a3a1a; }
+    .card { background:#000000; border:1px solid #1a3a1a; }
     .card h3 { color:#4ade80; font-family: "Courier New", monospace; }
     .status { color:#4ade80; margin-bottom:12px; font-family: "Courier New", monospace; font-size:14px; }
     .error { color:#f87171; }
@@ -77,24 +78,25 @@
     .surface-card { border-left:4px solid var(--accent); }
     .surface-card h3 { font-size:16px; }
     .surface-card .row { border-bottom-color:#173a4d; }
-    .surface-card .row-head { background:rgba(74,222,128,.07); border-left:3px solid var(--accent); }
-    .surface-card .row-vuln { background:rgba(248,113,113,.05); border-left:3px solid #f87171; }
-    .surface-card .row-tool { background:rgba(57,255,20,.05); border-left:3px solid var(--accent); }
-    .surface-card code { background:#0a1f12; border:1px solid var(--border); border-radius:4px; padding:0 4px; color:#a7f3c9; overflow-wrap:anywhere; }
+    .surface-card .row-head { background:transparent; border-left:3px solid var(--accent); }
+    .surface-card .row-vuln { background:transparent; border-left:3px solid #f87171; }
+    .surface-card .row-tool { background:transparent; border-left:3px solid var(--accent); }
+    .surface-card code { background:#000000; border:1px solid var(--border); border-radius:4px; padding:0 4px; color:#a7f3c9; overflow-wrap:anywhere; }
     .surface-card .key { background:rgba(74,222,128,.10); border:1px solid rgba(74,222,128,.35); border-radius:999px; padding:2px 8px; align-self:start; line-height:1.35; }
-    .surface-card .row-dns { background:rgba(167,139,250,.06); border-left:3px solid #a78bfa; }
-    .surface-card .row-osint { background:rgba(45,212,191,.05); border-left:3px solid #2dd4bf; }
-    .surface-card .row-plain { background:#050a05; border-left:3px solid var(--border); }
+    .surface-card .row-dns { background:transparent; border-left:3px solid #a78bfa; }
+    .surface-card .row-osint { background:transparent; border-left:3px solid #2dd4bf; }
+    .surface-card .row-plain { background:#000000; border-left:3px solid var(--border); }
     .surface-card .row-plain, .surface-card .row-plain .key, .surface-card .row-plain .val, .surface-card .row-plain .val a.ext { color:#4ade80; }
     .surface-card .cmd-wrap { display:inline-flex; gap:6px; align-items:center; flex-wrap:wrap; }
     .surface-card .cmd-copy { padding:2px 8px; border-radius:999px; border:1px solid var(--accent); background:transparent; color:var(--accent); cursor:pointer; font:inherit; font-size:12px; }
     .surface-card .cmd-copy:hover { background:var(--accent); color:#041007; }
-    .badge { display:inline-block; padding:0 6px; border-radius:4px; font-size:11px; line-height:1.7; font-weight:700; letter-spacing:.04em; border:1px solid currentColor; vertical-align:middle; }
+    .badge { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; line-height:1.7; font-weight:800; letter-spacing:.05em; border:1.5px solid currentColor; vertical-align:middle; text-transform:uppercase; }
+    .badge::before { content:""; display:inline-block; width:7px; height:7px; border-radius:50%; background:currentColor; margin-right:6px; vertical-align:1px; }
     .badge.critical { color:#f87171; background:rgba(248,113,113,.14); }
     .badge.high { color:#fb923c; background:rgba(251,146,60,.14); }
     .badge.medium { color:#facc15; background:rgba(250,204,21,.14); }
     .badge.low { color:#4ade80; background:rgba(74,222,128,.14); }
-    .badge.info { color:#93c5fd; background:rgba(147,197,253,.14); }
+    .badge.info { color:#7fbf8a; background:rgba(127,191,138,.10); }
     @media (max-width: 600px) {
       .dns-card .row, .dnsbl-card .row, .robots-card .row, .tech-card .row, .http-header-card .row, .wide-card .row { grid-template-columns:1fr; gap:2px; }
     }
@@ -109,7 +111,7 @@
       <button id="scan">Skanuj</button>
     </div>
     <div id="status" class="status"></div>
-    <div id="progress" style="height:4px;background:#1a3a1a;border-radius:2px;margin-bottom:16px;overflow:hidden;"><div id="progress-bar" style="height:100%;width:0%;background:#4ade80;transition:width .3s;"></div></div>
+    <div id="progress" style="height:4px;background:#000000;border:1px solid #1a3a1a;border-radius:2px;margin-bottom:16px;overflow:hidden;"><div id="progress-bar" style="height:100%;width:0%;background:#4ade80;transition:width .3s;"></div></div>
     <div id="results" class="grid" style="grid-template-columns:1fr;"></div>
   </div>
   <script type="module" src="/src/main.ts"></script>
