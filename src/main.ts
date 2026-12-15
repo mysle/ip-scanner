@@ -3514,6 +3514,8 @@ async function addVerifiedExploits(facts: Facts): Promise<void> {
       try { const u = new URL(r); if (u.hostname.includes("github.com") && !exploitVersionMatch(facts, r) && !new RegExp(`${id.slice(4)}|${id.toLowerCase().replace(/-/g, "_")}`, "i").test(r)) continue; } catch {}
       push({ source: "referencje CVE", label: exploitRefLabel(r), url: r });
     }
+    const edbDdgPromise = jinaText(`https://html.duckduckgo.com/html/?q=${encodeURIComponent(`site:exploit-db.com/exploits "${id}"`)}`, 6000).catch(() => null);
+    const msfDdgPromise = jinaText(`https://html.duckduckgo.com/html/?q=${encodeURIComponent(`site:rapid7.com/db/modules "${id}"`)}`, 6000).catch(() => null);
     const [advResp, repoResp, osvResp, edbText, msfPaths] = await Promise.all([
       getJson(`https://api.github.com/advisories?cve_id=${encodeURIComponent(id)}`, { headers: ghHeaders }).catch(() => null),
       idx < 3 ? getJson(`https://api.github.com/search/repositories?q=${encodeURIComponent(id + " exploit")}&per_page=10&sort=stars&order=desc`, { headers: ghHeaders }).catch(() => null) : Promise.resolve(null),
@@ -3559,7 +3561,7 @@ async function addVerifiedExploits(facts: Facts): Promise<void> {
         push({ source: /metasploit/i.test(m[1]) ? "Exploit-DB (MSF)" : "Exploit-DB", label: m[1].trim().slice(0, 90), url: `https://www.exploit-db.com${m[2]}`, note: `EDB-ID ${m[3]}`, versionMatch: exploitVersionMatch(facts, m[1]) });
       }
     }
-    const edbDdgText = [...byUrl.values()].some(l => l.source.startsWith("Exploit-DB")) ? null : await jinaText(`https://html.duckduckgo.com/html/?q=${encodeURIComponent(`site:exploit-db.com/exploits "${id}"`)}`, 6000).catch(() => null);
+    const edbDdgText = [...byUrl.values()].some(l => l.source.startsWith("Exploit-DB")) ? null : await edbDdgPromise;
     if (edbDdgText) {
       const seenDdg = new Set<string>();
       for (const m of edbDdgText.matchAll(/\[([^\]]{3,140})\]\(https:\/\/duckduckgo\.com\/l\/\?uddg=([^&)\s]+)[^)]*\)/g)) {
@@ -3571,7 +3573,7 @@ async function addVerifiedExploits(facts: Facts): Promise<void> {
         if (seenDdg.size >= 4) break;
       }
     }
-    const msfText = [...byUrl.values()].some(l => l.source.startsWith("Metasploit")) ? null : await jinaText(`https://html.duckduckgo.com/html/?q=${encodeURIComponent(`site:rapid7.com/db/modules "${id}"`)}`, 6000).catch(() => null);
+    const msfText = [...byUrl.values()].some(l => l.source.startsWith("Metasploit")) ? null : await msfDdgPromise;
     if (msfText) {
       const seen = new Set<string>();
       for (const m of msfText.matchAll(/\[([^\]]{3,140})\]\(https:\/\/duckduckgo\.com\/l\/\?uddg=([^&)\s]+)[^)]*\)/g)) {
