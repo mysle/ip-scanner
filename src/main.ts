@@ -1497,10 +1497,7 @@ async function probeShodan(ip: string, facts: Facts, out: Card[]) {
   const tagRiskText = riskyTags.length
     ? riskyTags.map(tag => `${tag} — ${SHODAN_TAG_INFO[tag]?.info || "sygnał Shodana"} ${sevBadge(SHODAN_TAG_INFO[tag]?.risk || "info")}`).join("\n")
     : "Brak tagów wskazujących bezpośrednio na kompromitację, podatność lub nietypową ekspozycję.";
-  const cveLinks = vulns.slice(0, 15).map(id => [
-    linkHtml(`https://nvd.nist.gov/vuln/detail/${id}`, `${id} NVD`),
-    linkHtml(`https://www.cve.org/CVERecord?id=${encodeURIComponent(id)}`, "CVE.org"),
-  ].join(" ")).join("\n");
+  const cveLinks = vulns.slice(0, 15).map(id => esc(id)).join(", ");
   const parsedCpes = cpes.map(cpe => {
     const parsed = parseCpe(cpe);
     const tokens = cpeTokens(cpe);
@@ -6069,7 +6066,7 @@ function addTechnologiesCard(facts: Facts, out: Card[]): void {
     const prefix = `cpe:2.3:a:${vendor}:${product}:`;
     const entries = Object.entries(facts.cpeCves || {}).filter(([key]) => key.startsWith(prefix));
     const ids = uniq(entries.flatMap(([, list]) => list));
-    techCveLines.push(`${tech.name} ${tech.version}${ids.length ? ` — ${ids.length} CVE: ${ids.slice(0, 10).join(", ")}${ids.length > 10 ? " …" : ""}` : " — brak dopasowań CPE/CVE w tej sesji"}\n   ${ids.length ? ids.slice(0, 3).map(cveId => linkHtml(`https://nvd.nist.gov/vuln/detail/${cveId}`, cveId)).join(" · ") + (ids.length > 3 ? ` · …(+${ids.length - 3}) — zweryfikowane PoC: karta Attack surface → Podatności i exploity` : "") : "brak bezpośrednich linków CVE dla tej wersji w tej sesji"}`);
+    techCveLines.push(`${tech.name} ${tech.version}${ids.length ? ` — ${ids.length} CVE: ${ids.slice(0, 10).join(", ")}${ids.length > 10 ? " …" : ""}` : " — brak dopasowań CPE/CVE w tej sesji"}\n   ${ids.length ? "zweryfikowane pobrania exploitów do tych CVE: karta Attack surface → Podatności i exploity" : "brak CVE dla tej wersji w tej sesji"}`);
   }
   if (techCveLines.length) rows.push({ k: "Technologie ↔ CVE (mapowanie CPE)", v: `${uniq(techCveLines).join("\n")}\nPuste dopasowanie nie oznacza braku podatności — NVD może nie mieć wpisu lub wersja może być błędnie wykryta.`, html: true });
   const layers: Array<[string, string[]]> = [
@@ -6743,7 +6740,7 @@ function buildAttackSurface(f: Facts): Card | null {
         const prodTok = pocTokens.find(w => !["exploit", "module", "github", "rapid7", "packetstorm", "metasploit"].includes(w)) || [...`${c.title || ""}`.toLowerCase().split(/[^a-z0-9_]+/), ...(f.cpes || []).flatMap(cpe => { const parsed = parseCpe(cpe); return parsed ? parsed.product.toLowerCase().split(/[^a-z0-9]+/) : []; }), ...(f.technologies || []).flatMap(t => t.name.toLowerCase().split(/[^a-z0-9]+/))].find(w => w.length >= 4) || c.id.toLowerCase();
         const srcNames = [...new Set(links.map(l => l.source))].join(", ");
         const msfLink = links.find(l => l.source.startsWith("Metasploit (GitHub)"));
-        const hintLine = msfLink ? `\n  Podpowiedź: MSF${msfUseHint(msfLink.url, f.hostname || f.ip)} · źródła: ${esc(srcNames)}` : hasMsf ? `\n  Podpowiedź: moduł MSF na liście powyżej · źródła: ${esc(srcNames)}` : `\n  Podpowiedź: brak modułu z tym CVE w drzewie frameworka — w konsoli: search ${esc(prodTok)} (następnie use MODUŁ ; set RHOSTS ${esc(f.hostname || f.ip || "CEL")} ; check) · źródła: ${esc(srcNames)}`;
+        const hintLine = msfLink ? `\n  Podpowiedź: MSF${msfUseHint(msfLink.url, f.hostname || f.ip)} · źródła: ${esc(srcNames)}` : hasMsf ? `\n  Podpowiedź: moduł MSF na liście powyżej · źródła: ${esc(srcNames)}` : `\n  Podpowiedź: brak modułu z tym CVE w drzewie frameworka — w konsoli: search cve:${esc(c.id.toLowerCase())} / search ${esc(prodTok)} (następnie use MODUŁ ; set RHOSTS ${esc(f.hostname || f.ip || "CEL")} ; check) · źródła: ${esc(srcNames)}`;
         return `${esc(c.id)} (✅ ${links.length} bezpośrednich, istniejących stron):\n${links.slice(0, 6).map(l => `  • [${esc(l.source)}] ${linkHtml(exploitDownloadHref(l.url), l.label)}${l.note ? ` — ${esc(l.note)}` : ""}${l.versionMatch ? " · 🎯 prawdopodobnie dla tej wersji" : ""}${msfUseHint(l.url, f.hostname || f.ip)} · ${esc(burpTipFor(l, `${c.title || ""} ${(c.description || "").slice(0, 300)}`))}`).join("\n")}${hintLine}`;
       }).join("\n");
       const srcCounts = new Map<string, number>();
@@ -6944,7 +6941,7 @@ function buildCveLinks(f: Facts): Card | null {
     const interesting = f.cveDetails
       .flatMap(c => (c.refs || []).filter(r => isDirectExploitRef(r)).map(r => ({ cve: c.id, url: r })))
       .slice(0, 10);
-    for (const ref of interesting) add(`${ref.cve} (${exploitRefLabel(ref.url)})`, ref.url);
+    for (const ref of interesting) add(`${ref.cve} (${exploitRefLabel(ref.url)})`, exploitDownloadHref(ref.url));
   }
   const rows: Row[] = [];
   if (links.length) rows.push({ k: "Otwórz (tylko pobrania exploitów)", v: links.join(" · "), html: true });
