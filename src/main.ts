@@ -3629,7 +3629,8 @@ async function addVerifiedExploits(facts: Facts): Promise<void> {
         if (cands2.length) await verifyMsfCandidates(cands2, true);
       }
       if (![...byUrl.values()].some(l => l.source.startsWith("Metasploit"))) {
-        const nameCandidates = msfPaths.filter(path => !checkedPaths.has(path) && scorePath(path) >= 15).sort((a, b) => scorePath(b) - scorePath(a)).slice(0, 3);
+        const distinctiveTokens = tokens.filter(t => !["apache", "microsoft", "oracle", "ibm", "cisco", "linux", "windows", "server", "http", "https"].includes(t));
+        const nameCandidates = distinctiveTokens.length ? msfPaths.filter(path => !checkedPaths.has(path) && distinctiveTokens.some(t => path.toLowerCase().includes(t))).sort((a, b) => scorePath(b) - scorePath(a)).slice(0, 3) : [];
         for (const path of nameCandidates) push({ source: "Metasploit (kandydat po nazwie)", label: path.split("/").pop()?.replace(/\.rb$/, "") || path, url: `https://github.com/rapid7/metasploit-framework/blob/master/${path}`, note: "kandydat po nazwie pliku — CVE NIEpotwierdzone w treści modułu; sprawdź opis i check w msfconsole", versionMatch: exploitVersionMatch(facts, path) });
       }
     }
@@ -6756,13 +6757,13 @@ function buildAttackSurface(f: Facts): Card | null {
     {
       const verifiedLines = top.slice(0, 6).map(c => {
         const links = f.exploitPoCs?.[c.id.toUpperCase()] || [];
-        if (!links.length) return `${esc(c.id)}: brak zweryfikowanego bezpośredniego PoC w tym biegu (opis podatności powyżej; ręcznie: searchsploit ${esc(c.id)} · msfconsole: search cve:${esc(cveNumber(c.id))} · use MODUŁ ; set RHOSTS ${esc(f.hostname || f.ip || "<cel>")} ; check).`;
+        if (!links.length) return `${esc(c.id)}: brak zweryfikowanego bezpośredniego PoC w tym biegu (opis podatności powyżej; ręcznie: searchsploit ${esc(c.id)} · msfconsole: search cve:${esc(cveNumber(c.id))} ; jeśli pusto: search PRODUKT · use MODUŁ ; set RHOSTS ${esc(f.hostname || f.ip || "<cel>")} ; check).`;
         const hasMsf = links.some(l => l.source.startsWith("Metasploit"));
         const pocTokens = links.flatMap(l => l.label.toLowerCase().split(/[^a-z0-9_]+/)).filter(w => w.length >= 5).sort((a, b) => b.length - a.length);
         const prodTok = pocTokens.find(w => !["exploit", "module", "github", "rapid7", "packetstorm", "metasploit"].includes(w)) || [...`${c.title || ""}`.toLowerCase().split(/[^a-z0-9_]+/), ...(f.cpes || []).flatMap(cpe => { const parsed = parseCpe(cpe); return parsed ? parsed.product.toLowerCase().split(/[^a-z0-9]+/) : []; }), ...(f.technologies || []).flatMap(t => t.name.toLowerCase().split(/[^a-z0-9]+/))].find(w => w.length >= 4) || c.id.toLowerCase();
         const srcNames = [...new Set(links.map(l => l.source))].join(", ");
         const msfLink = links.find(l => l.source.startsWith("Metasploit (GitHub)"));
-        const hintLine = msfLink ? `\n  Podpowiedź: MSF${msfUseHint(msfLink.url, f.hostname || f.ip)} · źródła: ${esc(srcNames)}` : hasMsf ? `\n  Podpowiedź: moduł MSF na liście powyżej · źródła: ${esc(srcNames)}` : `\n  Podpowiedź: brak modułu z tym CVE w drzewie frameworka — w konsoli: search cve:${esc(cveNumber(c.id))} / search ${esc(prodTok)} (następnie use MODUŁ ; set RHOSTS ${esc(f.hostname || f.ip || "CEL")} ; check) · źródła: ${esc(srcNames)}`;
+        const hintLine = msfLink ? `\n  Podpowiedź: MSF${msfUseHint(msfLink.url, f.hostname || f.ip)} · źródła: ${esc(srcNames)}` : hasMsf ? `\n  Podpowiedź: moduł MSF na liście powyżej · źródła: ${esc(srcNames)}` : `\n  Podpowiedź: brak modułu z tym CVE w drzewie frameworka — w konsoli: search cve:${esc(cveNumber(c.id))} ; jeśli pusto: search ${esc(prodTok)} ; search type:exploit ${esc(prodTok)} (następnie use MODUŁ ; set RHOSTS ${esc(f.hostname || f.ip || "CEL")} ; check) · źródła: ${esc(srcNames)}`;
         return `${esc(c.id)} (✅ ${links.length} bezpośrednich, istniejących stron):\n${links.slice(0, 6).map(l => `  • [${esc(l.source)}] ${linkHtml(exploitDownloadHref(l.url), l.label)}${l.note ? ` — ${esc(l.note)}` : ""}${l.versionMatch ? " · 🎯 prawdopodobnie dla tej wersji" : ""}${msfUseHint(l.url, f.hostname || f.ip)} · ${esc(burpTipFor(l, `${c.title || ""} ${(c.description || "").slice(0, 300)}`))}`).join("\n")}${hintLine}`;
       }).join("\n");
       const srcCounts = new Map<string, number>();
