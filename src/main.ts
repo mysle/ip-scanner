@@ -3617,8 +3617,6 @@ async function addVerifiedExploits(facts: Facts): Promise<void> {
       const checkedPaths = new Set<string>();
       const pushMsfModule = (path: string, viaTitle = false) => {
         push({ source: "Metasploit (GitHub)", label: path.split("/").pop()?.replace(/\.rb$/, "") || path, url: `https://github.com/rapid7/metasploit-framework/blob/master/${path}`, note: path.startsWith("modules/auxiliary/") ? `moduł pomocniczy MSF: ${path} — CVE potwierdzone w pliku` : viaTitle ? `moduł MSF dopasowany po znalezionym PoC: ${path} — CVE potwierdzone w pliku` : `moduł MSF: ${path} — CVE potwierdzone w pliku`, versionMatch: exploitVersionMatch(facts, path) });
-        const r7Path = path.replace(/^modules\/exploits\//, "exploit/").replace(/^modules\/auxiliary\//, "auxiliary/");
-        if (r7Path !== path) push({ source: "Metasploit (Rapid7 DB)", label: r7Path, url: `https://www.rapid7.com/db/modules/${r7Path.replace(/\.rb$/, "")}/`, note: "ten sam moduł MSF w Rapid7 DB", versionMatch: exploitVersionMatch(facts, path) });
       };
       const verifyMsfCandidates = async (cands: string[], viaTitle = false) => {
         await mapLimit(cands, 4, async path => {
@@ -3649,7 +3647,7 @@ async function addVerifiedExploits(facts: Facts): Promise<void> {
       }
       deduped.push(l);
     }
-    return deduped.slice(0, 10);
+    return deduped.filter(l => isDownloadableExploitUrl(l.url)).slice(0, 10);
   };
   facts.exploitPoCs = {};
   await mapLimit(targets, 2, async (cve, idx) => { facts.exploitPoCs![cve.id.toUpperCase()] = await collectForCve(cve, idx).catch(() => []); return null; });
@@ -3676,6 +3674,10 @@ function isDirectExploitRef(r: string): boolean {
 function exploitDownloadHref(url: string): string {
   const gh = url.match(/^https:\/\/github\.com\/([^/]+)\/([^/]+)\/blob\/([^/]+)\/(.+)$/);
   return gh ? `https://raw.githubusercontent.com/${gh[1]}/${gh[2]}/${gh[3]}/${gh[4]}` : url;
+}
+/** Czy URL prowadzi wprost do pobrania exploita lub strony exploita (EDB/Packet Storm/plik GitHub) — bez dokumentacji, advisories i korzeni repozytoriów. */
+function isDownloadableExploitUrl(url: string): boolean {
+  return /exploit-db\.com\/exploits\/\d+/.test(url) || /packetstorm(?:security\.com|\.news)\/files\/\d+\//.test(url) || /github\.com\/[^/\s]+\/[^/\s]+\/blob\//.test(url) || /raw\.githubusercontent\.com\//.test(url);
 }
 /** Precyzyjna etykieta odnośnika referencji CVE: owner/repo/plik, Exploit-DB #id, moduł Rapid7 albo host. */
 function exploitRefLabel(r: string): string {
