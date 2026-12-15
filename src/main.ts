@@ -6763,7 +6763,7 @@ function buildAttackSurface(f: Facts): Card | null {
         const prodTok = pocTokens.find(w => !["exploit", "module", "github", "rapid7", "packetstorm", "metasploit"].includes(w)) || [...`${c.title || ""}`.toLowerCase().split(/[^a-z0-9_]+/), ...(f.cpes || []).flatMap(cpe => { const parsed = parseCpe(cpe); return parsed ? parsed.product.toLowerCase().split(/[^a-z0-9]+/) : []; }), ...(f.technologies || []).flatMap(t => t.name.toLowerCase().split(/[^a-z0-9]+/))].find(w => w.length >= 4) || c.id.toLowerCase();
         const srcNames = [...new Set(links.map(l => l.source))].join(", ");
         const msfLink = links.find(l => l.source.startsWith("Metasploit (GitHub)"));
-        const hintLine = msfLink ? `\n  Podpowiedź: MSF${msfUseHint(msfLink.url, f.hostname || f.ip)} · źródła: ${esc(srcNames)}` : hasMsf ? `\n  Podpowiedź: moduł MSF na liście powyżej · źródła: ${esc(srcNames)}` : `\n  Podpowiedź: brak modułu z tym CVE w drzewie frameworka — w konsoli: search cve:${esc(cveNumber(c.id))} ; jeśli pusto: search ${esc(cveNumber(c.id))} ; search ${esc(prodTok)} ; search type:exploit ${esc(prodTok)} (następnie use MODUŁ ; set RHOSTS ${esc(f.hostname || f.ip || "CEL")} ; check) · źródła: ${esc(srcNames)}`;
+        const hintLine = msfLink ? `\n  Podpowiedź: MSF${msfUseHint(msfLink.url, f.hostname || f.ip)} · źródła: ${esc(srcNames)}` : hasMsf ? `\n  Podpowiedź: moduł MSF na liście powyżej · źródła: ${esc(srcNames)}` : `\n  Podpowiedź: brak modułu MSF dla tego CVE (zweryfikowano drzewo frameworka) — zacznij od pobranego PoC powyżej; opcjonalnie w konsoli: search cve:${esc(cveNumber(c.id))} ; jeśli pusto: search ${esc(cveNumber(c.id))} ; search ${esc(prodTok)} ; search type:exploit ${esc(prodTok)} (następnie use MODUŁ ; set RHOSTS ${esc(f.hostname || f.ip || "CEL")} ; check) · źródła: ${esc(srcNames)}`;
         return `${esc(c.id)} (✅ ${links.length} bezpośrednich, istniejących stron):\n${links.slice(0, 6).map(l => `  • [${esc(l.source)}] ${linkHtml(exploitDownloadHref(l.url), l.label)}${l.note ? ` — ${esc(l.note)}` : ""}${l.versionMatch ? " · 🎯 prawdopodobnie dla tej wersji" : ""}${msfUseHint(l.url, f.hostname || f.ip)} · ${esc(burpTipFor(l, `${c.title || ""} ${(c.description || "").slice(0, 300)}`))}`).join("\n")}${hintLine}`;
       }).join("\n");
       const srcCounts = new Map<string, number>();
@@ -6988,7 +6988,9 @@ function buildAttackSurface(f: Facts): Card | null {
         const genericTok = ["apache", "microsoft", "oracle", "ibm", "cisco", "linux", "windows", "server", "http", "https", "remote", "code", "execution", "vulnerability", "allows", "attacker", "users", "version", "versions", "through"];
         const tok = tokPool.find(w => w.includes("_")) || tokPool.find(w => /\d/.test(w) && !genericTok.includes(w)) || tokPool.find(w => w.length >= 5 && !genericTok.includes(w)) || "";
         if (tok) msfBlock.push(`search ${tok}`, `search type:exploit ${tok}`);
-        msfBlock.push("# brak modułu z tym CVE w drzewie frameworka (sprawdzono zawartość plików) — jeśli search coś znajdzie: use MODUŁ ; set RHOSTS <cel> ; check");
+        const fixM = (c.description || "").match(/upgrade to (?:version )?([0-9][0-9.]*)/i) || (c.description || "").match(/fixed in (?:version )?([0-9][0-9.]*)/i);
+        if (fixM) msfBlock.push(`# poprawka dostawcy z opisu CVE: wersja ${fixM[1]} (porównaj z wykrytą wersją celu)`);
+        msfBlock.push("# brak modułu MSF dla tego CVE (zweryfikowano drzewo frameworka) — jeśli search coś znajdzie: use MODUŁ ; set RHOSTS <cel> ; check");
       }
     }
     if (msfBlock.length) add("⌨️ msfconsole — gotowa sekwencja dla CVE", msfBlock.join("\n") + "\nWklejaj linie po jednej; 'check' dla modułów exploit z jego obsługą (auxiliary: run).");
