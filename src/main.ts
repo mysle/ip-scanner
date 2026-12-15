@@ -139,7 +139,7 @@ const CONFIG = {
   TIMEOUT_MS: 8000,
   CVE_LIMIT: 15,
   CVE_DETAIL_LIMIT: 2,
-  CPE_CVE_LIMIT: 2,
+  CPE_CVE_LIMIT: 3,
   JINA_TIMEOUT_MS: 7000,
 };
 const $ = <T extends HTMLElement>(sel: string) => document.querySelector(sel) as T;
@@ -5592,7 +5592,7 @@ async function addCpeCveIntel(facts: Facts, out: Card[]): Promise<void> {
     }
   }
   if (!targets.length) return;
-  // CPE_CVE_LIMIT is capped at 2, which stays below NVD's public rate limit,
+  // CPE_CVE_LIMIT is capped at 3, which stays below NVD's public rate limit,
   // so both lookups can run concurrently instead of sleeping between them.
   const results = await mapLimit(targets, CONFIG.CPE_CVE_LIMIT, async t => {
     const res = await nvdByCpe(t.match);
@@ -7058,6 +7058,7 @@ function buildAttackSurface(f: Facts): Card | null {
     if ((f.openPorts || []).includes(9200)) termCmds.push(`Elasticsearch: curl -sk http://${hostT}:9200/ (info o klastrze bez logowania = wyciek; nie pobieraj indeksów)`);
     if ((f.openPorts || []).includes(8086)) termCmds.push(`InfluxDB: curl -s http://${hostT}:8086/ping (nagłówek X-Influxdb-Version z wersją; zapytania tylko w RoE)`);
     if ((f.openPorts || []).includes(7474)) termCmds.push(`Neo4j: curl -sk https://${hostT}:7474/ (discovery JSON bez logowania = wyciek informacji o usłudze)`);
+    if ((f.openPorts || []).includes(9042)) termCmds.push(`Cassandra wersja: cqlsh -h ${hostT} -e "SELECT release_version FROM system.local" (błąd uwierzytelnienia też pokazuje wersję — nie zgaduj haseł)`);
     if (termCmds.length) add("⌨️ Komendy terminalowe (curl/dig/openssl/nmap)", termCmds.join("\n") + "\nWykonuj tylko w zatwierdzonym zakresie; kolejność: odczyt (banner/nagłówki/cert) → potwierdzenie wersji → dopiero testy z PoC.");
   }
   const burp: string[] = [];
@@ -7114,7 +7115,7 @@ function buildAttackSurface(f: Facts): Card | null {
     if (f.dnssecOk === false) ev.push("Brak potwierdzenia DNSSEC (AD) — zapisz: dig +dnssec SOA <domena> (flaga AD w nagłówku)");
     if (f.certWildcard) ev.push(`Certyfikaty wildcard w CT: ${f.certWildcard} — zapisz: openssl s_client (daty/issuer/SAN) na żywo`);
     if (f.httpRedirects?.length) ev.push(`Łańcuch przekierowań HTTP: ${f.httpRedirects.join(" → ")} — zapisz: curl -sI http://<host>/ (Location per hop)`);
-    { const dbEvPorts = (f.openPorts || []).filter(p9 => [3306, 5432, 6379, 27017, 9200, 1433, 1521, 5984, 9042, 8086, 7474].includes(p9)); if (dbEvPorts.length) ev.push(`Bazy danych na publicznych portach: ${dbEvPorts.join(", ")} — zapisz: banner/wersja per port (nmap -sV) i czy wymagają uwierzytelnienia`); }
+    { const dbEvPorts = (f.openPorts || []).filter(p9 => [3306, 5432, 6379, 27017, 9200, 1433, 1521, 5984, 9042, 8086, 7474].includes(p9)); const dbVers = (f.portDetails || []).filter(p9 => dbEvPorts.includes(p9.port) && p9.version).map(p9 => `${p9.port}: ${p9.product || p9.service} ${p9.version}`); if (dbEvPorts.length) ev.push(`Bazy danych na publicznych portach: ${dbEvPorts.join(", ")}${dbVers.length ? ` · wersje z bannera: ${dbVers.join("; ")} (porównaj z progami CVE)` : ""} — zapisz: banner/wersja per port (nmap -sV) i czy wymagają uwierzytelnienia`); }
     if (!f.dmarcPolicy || /^(none|brak)/i.test(f.dmarcPolicy) || f.dmarcTestMode) ev.push(`DMARC (${f.dmarcTestMode ? "tryb testowy t=y" : f.dmarcPolicy || "brak"}) — zapisz: dig +short TXT _dmarc.${f.baseDomain || f.hostname || "<domena>"}`);
     if (ev.length) add("🧾 Dowody (evidence) — kluczowe obserwacje", ev.map(line => `• ${line}`).join("\n") + "\nZałącz zrzuty/odpowiedzi z kart źródłowych jako dowody w raporcie końcowym.");
   }
