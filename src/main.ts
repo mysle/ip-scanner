@@ -8,7 +8,7 @@ type SubdomainHit = {
 type CveMeta = {
   id: string; cvss?: number; severity?: string; epss?: number; percentile?: number;
   title?: string; description?: string; cwe?: string; published?: string; refs?: string[];
-  kev?: boolean; kevDue?: string; kevAdded?: string; kevRansomware?: string;
+  kev?: boolean; kevDue?: string; kevAdded?: string; kevRansomware?: string; affected?: string[];
 };
 type Tech = { name: string; version?: string; category?: string; source: string };
 /** Zweryfikowany, bezpośredni link do istniejącego exploita/PoC/modułu MSF (nie strona wyszukiwarki). */
@@ -3467,6 +3467,33 @@ function detectKev(record: any): boolean {
     return /"type"\s*:\s*"kev"/.test(s) || s.includes("added to cisa kev");
   } catch { return false; }
 }
+/** Zakresy podatnych wersji z konfiguracji NVD (CPE cpeMatch vulnerable), np. "cpe:... <2.4.66". */
+function affectedRangesFromNvd(vuln: any): string[] | undefined {
+  const out: string[] = [];
+  for (const cfg of vuln?.configurations || []) for (const node of cfg.nodes || []) for (const m of node.cpeMatch || []) {
+    if (!m.vulnerable) continue;
+    const parts: string[] = [];
+    if (m.versionStartIncluding) parts.push(`>=${m.versionStartIncluding}`);
+    if (m.versionStartExcluding) parts.push(`>${m.versionStartExcluding}`);
+    if (m.versionEndIncluding) parts.push(`<=${m.versionEndIncluding}`);
+    if (m.versionEndExcluding) parts.push(`<${m.versionEndExcluding}`);
+    const range = parts.length ? parts.join(" ") : (m.version || "");
+    const label = range ? `${m.criteria || "CPE"} ${range}` : (m.criteria || "");
+    if (label && !out.includes(label)) out.push(label);
+  }
+  return out.length ? out.slice(0, 3) : undefined;
+}
+/** Zakresy podatnych wersji z CNA affected[] (status affected, lessThan). */
+function affectedRangesFromCna(cna: any): string[] | undefined {
+  const out: string[] = [];
+  for (const aff of cna?.affected || []) for (const v of aff.versions || []) {
+    if (v.status !== "affected" && v.lessThan === undefined) continue;
+    const range = v.lessThan ? `<${v.lessThan}` : (v.version || "");
+    const label = range ? `${aff.product || aff.vendor || "produkt"} ${range}` : "";
+    if (label && !out.includes(label)) out.push(label);
+  }
+  return out.length ? out.slice(0, 3) : undefined;
+}
 function parseCveOrgRecord(id: string, rec: any): CveMeta | null {
   const cna = rec?.containers?.cna;
   if (!cna) return null;
@@ -3482,6 +3509,7 @@ function parseCveOrgRecord(id: string, rec: any): CveMeta | null {
     kevDue: (() => { const m = JSON.stringify(rec).match(/"dueDate"\s*:\s*"([^"]+)"/); return m ? m[1] : undefined; })(),
     kevAdded: (() => { const m = JSON.stringify(rec).match(/"dateAdded"\s*:\s*"([^"]+)"/); return m ? m[1] : undefined; })(),
     kevRansomware: (() => { const m = JSON.stringify(rec).match(/"knownRansomwareCampaignUse"\s*:\s*"([^"]+)"/i); return m ? m[1] : undefined; })(),
+    affected: affectedRangesFromCna(cna),
   };
 }
 
@@ -3773,7 +3801,7 @@ async function addCveEnrichment(facts: Facts, out: Card[]): Promise<void> {
       const cvss = parseNvdCvss(vuln.metrics);
       const description = (vuln.descriptions || []).find((x: any) => x.lang === "en")?.value || "";
       const cwe = (vuln.weaknesses || []).flatMap((w: any) => w.description || []).map((x: any) => x.value).find(Boolean);
-      return { id, cvss: cvss.score, severity: cvss.severity, title: description.slice(0, 220), description, cwe, published: vuln.published, refs: (vuln.references || []).map((r: any) => r.url).filter(Boolean), kev } as CveMeta;
+      return { id, cvss: cvss.score, severity: cvss.severity, title: description.slice(0, 220), description, cwe, published: vuln.published, refs: (vuln.references || []).map((r: any) => r.url).filter(Boolean), kev, affected: affectedRangesFromNvd(vuln) } as CveMeta;
     }
     const parsedCircl = circlMap.get(id);
     if (parsedCircl) return parsedCircl;
@@ -3802,6 +3830,7 @@ async function addCveEnrichment(facts: Facts, out: Card[]): Promise<void> {
     if (cve.cvss !== undefined) bits.push(`CVSS ${cve.cvss}${cve.severity ? ` ${cve.severity}` : ""}`);
     if (cve.epss !== undefined) bits.push(`EPSS ${(cve.epss * 100).toFixed(2)}%${cve.percentile !== undefined ? ` (p${(cve.percentile * 100).toFixed(1)})` : ""}`);
     if (cve.cwe) bits.push(String(cve.cwe).slice(0, 60));
+    if (cve.affected?.length) bits.push(`podatne: ${cve.affected[0].slice(0, 60)}`);
     const suffix = cve.title ? ` — ${cve.title}` : "";
     rows.push({ k: cve.id, v: `${bits.join(" · ")}${suffix}`.slice(0, 600) || "—" });
   }
@@ -6747,7 +6776,7 @@ function buildAttackSurface(f: Facts): Card | null {
   if (f.cpes?.length) vulns.push(`CPE: ${f.cpes.slice(0, 15).join(", ")}${f.cpes.length > 15 ? " …" : ""}`);
   if (f.cveDetails?.length) {
     const top = [...f.cveDetails].sort((a, b) => (b.kev ? 1 : 0) - (a.kev ? 1 : 0) || (b.cvss || 0) - (a.cvss || 0) || (b.epss || 0) - (a.epss || 0));
-    vulns.push(`CVE (top ${Math.min(top.length, 20)}):\n${top.slice(0, 20).map(c => { const hasPoc = (c.refs || []).some(r => isDirectExploitRef(r)) || (f.exploitPoCs?.[c.id.toUpperCase()]?.length || 0) > 0; return `${esc(c.id)}${c.kev ? ` 🔥KEV${c.kevDue ? `(due ${esc(c.kevDue.slice(0, 10))})` : ""}` : ""}${c.cvss ? ` · CVSS ${c.cvss}` : ""}${c.severity ? ` (${c.severity})` : ""}${c.epss !== undefined ? ` · EPSS ${(c.epss * 100).toFixed(1)}%${c.percentile !== undefined ? ` (p${(c.percentile * 100).toFixed(0)})` : ""}` : ""}${c.cwe ? ` · ${esc(c.cwe)}` : ""}${c.published ? ` · ${esc(c.published.slice(0, 10))} (wiek ${cveAge(c.published)})` : ""} · PoC: ${hasPoc ? "TAK (zweryfikowany poniżej)" : "brak bezpośredniego PoC"}${c.title ? ` · ${esc(c.title.slice(0, 120))}` : ""}`; }).join("\n")}`);
+    vulns.push(`CVE (top ${Math.min(top.length, 20)}):\n${top.slice(0, 20).map(c => { const hasPoc = (c.refs || []).some(r => isDirectExploitRef(r)) || (f.exploitPoCs?.[c.id.toUpperCase()]?.length || 0) > 0; return `${esc(c.id)}${c.kev ? ` 🔥KEV${c.kevDue ? `(due ${esc(c.kevDue.slice(0, 10))})` : ""}` : ""}${c.cvss ? ` · CVSS ${c.cvss}` : ""}${c.severity ? ` (${c.severity})` : ""}${c.epss !== undefined ? ` · EPSS ${(c.epss * 100).toFixed(1)}%${c.percentile !== undefined ? ` (p${(c.percentile * 100).toFixed(0)})` : ""}` : ""}${c.cwe ? ` · ${esc(c.cwe)}` : ""}${c.published ? ` · ${esc(c.published.slice(0, 10))} (wiek ${cveAge(c.published)})` : ""}${c.affected?.length ? ` · podatne: ${esc(c.affected.slice(0, 2).join("; "))}` : ""} · PoC: ${hasPoc ? "TAK (zweryfikowany poniżej)" : "brak bezpośredniego PoC"}${c.title ? ` · ${esc(c.title.slice(0, 120))}` : ""}`; }).join("\n")}`);
     const descLines = top.slice(0, 5).filter(c => c.description).map(c => `${esc(c.id)}: ${esc((c.description || "").slice(0, 220))}`);
     if (descLines.length) vulns.push(`\n📝 Opisy CVE (skrót, NVD/CIRCL):\n${descLines.join("\n")}`);
     const classify = (c: CveMeta) => { const sv = (c.severity || "").toUpperCase(); if (sv.includes("CRIT") || (c.cvss || 0) >= 9) return "critical"; if (sv.includes("HIGH") || (c.cvss || 0) >= 7) return "high"; if (sv.includes("MED") || (c.cvss || 0) >= 4) return "medium"; if (sv.includes("LOW")) return "low"; return "info"; };
@@ -6989,7 +7018,8 @@ function buildAttackSurface(f: Facts): Card | null {
         const tok = tokPool.find(w => w.includes("_")) || tokPool.find(w => /\d/.test(w) && !genericTok.includes(w)) || tokPool.find(w => w.length >= 5 && !genericTok.includes(w)) || "";
         if (tok) msfBlock.push(`search ${tok}`, `search type:exploit ${tok}`);
         const fixM = (c.description || "").match(/upgrade to (?:version )?([0-9][0-9.]*)/i) || (c.description || "").match(/fixed in (?:version )?([0-9][0-9.]*)/i);
-        if (fixM) msfBlock.push(`# poprawka dostawcy z opisu CVE: wersja ${fixM[1]} (porównaj z wykrytą wersją celu)`);
+        const fixVer = fixM?.[1] || (c.affected || []).map(a => a.match(/<([0-9][0-9.]*)/)?.[1]).find(Boolean);
+        if (fixVer) msfBlock.push(`# poprawka dostawcy: wersja ${fixVer} (${fixM ? "z opisu CVE" : "z konfiguracji CPE/NVD"}; porównaj z wykrytą wersją celu)`);
         msfBlock.push("# brak modułu MSF dla tego CVE (zweryfikowano drzewo frameworka) — jeśli search coś znajdzie: use MODUŁ ; set RHOSTS <cel> ; check");
       }
     }
