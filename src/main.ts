@@ -1061,7 +1061,7 @@ function buildCardElement(c: Card): HTMLElement {
     card.innerHTML = `<h3>${esc(c.title)}</h3>` + c.rows.map(r => `<div class="map">${r.v}</div>`).join("");
   } else {
     card.innerHTML = `<h3>${esc(c.title)}</h3>` + c.rows.map(r => {
-      const cls = c.title.includes("Attack surface") ? (/Burp|Arsenał|Playbook|Komendy terminalowe/i.test(r.k) ? " row-tool" : /Podatności|exploit/i.test(r.k) ? " row-vuln" : /Podsumowanie|Inwentarz|Dowody|Kolejność|Rekomendacje|Metodologia/i.test(r.k) ? " row-head" : "") : "";
+      const cls = c.title.includes("Attack surface") ? (/Burp|Arsenał|Playbook|Komendy terminalowe/i.test(r.k) ? " row-tool" : /Podatności|exploit/i.test(r.k) ? " row-vuln" : /Podsumowanie|Inwentarz|Dowody|Kolejność|Rekomendacje|Metodologia/i.test(r.k) ? " row-head" : /DNS|subdomen|TLS/i.test(r.k) ? " row-dns" : /OSINT|reputac|BGP|RPKI|Peering/i.test(r.k) ? " row-osint" : "") : "";
       return `<div class="row${cls}"><span class="key">${esc(r.k)}</span><span class="val">${r.html ? r.v : esc(r.v)}</span></div>`;
     }).join("");
   }
@@ -1106,6 +1106,14 @@ function buildCardElement(c: Card): HTMLElement {
       setTimeout(() => URL.revokeObjectURL(a.href), 1000);
     });
     wrap.append(btn, dl, mdBtn, htmlBtn); card.prepend(wrap);
+    card.addEventListener("click", ev => {
+      const cmdBtn = (ev.target as HTMLElement).closest(".cmd-copy") as HTMLButtonElement | null;
+      if (!cmdBtn) return;
+      const txtCmd = cmdBtn.dataset.cmd || "";
+      const doneCmd = () => { const orig = cmdBtn.textContent; cmdBtn.textContent = "✓"; setTimeout(() => { cmdBtn.textContent = orig; }, 1600); };
+      if (navigator.clipboard?.writeText) navigator.clipboard.writeText(txtCmd).then(doneCmd, doneCmd);
+      else { const ta = document.createElement("textarea"); ta.value = txtCmd; document.body.appendChild(ta); ta.select(); try { document.execCommand("copy"); } catch {} ta.remove(); doneCmd(); }
+    });
   }
   return card;
 }
@@ -6542,6 +6550,20 @@ function buildAttackSurface(f: Facts): Card | null {
       + (vectors.length ? `Główne wektory wejścia wg danych pasywnych: ${vectors.join("; ")}. ` : "Z danych pasywnych nie wynika krytyczny wektor wejścia — utrzymaj monitoring i okresowy rescanning. ")
       + `Kolejność pracy pentestera: najpierw własność DNS/usługi (takeover, AXFR), potem znane podatności z dostępnym PoC (KEV/CVE + wersje), dalej ekspozycja usług i paneli, na końcu wektory aplikacyjne (formularze, endpointy, CORS/cookies). Szczegóły i komendy: sekcje poniżej oraz karta Priorytety.`;
     add("📋 Podsumowanie wykonawcze", summary);
+    {
+      const chips: string[] = [];
+      const scoreCls = (f.surfaceScore || 0) >= 80 ? "critical" : (f.surfaceScore || 0) >= 60 ? "high" : (f.surfaceScore || 0) >= 40 ? "medium" : "info";
+      if (f.surfaceScore !== undefined) chips.push(`<span class="badge ${scoreCls}">ocena ${esc(f.surfaceGrade || surfaceGradeOf(f.surfaceScore).grade)} · ${f.surfaceScore}/100</span>`);
+      if (f.kevCves?.length) chips.push(`<span class="badge critical">KEV: ${f.kevCves.length}</span>`);
+      if (confirmedT) chips.push(`<span class="badge critical">takeover: ${confirmedT}</span>`);
+      else if (danglingT) chips.push(`<span class="badge high">dangling CNAME: ${danglingT}</span>`);
+      if (critPorts) chips.push(`<span class="badge critical">porty krytyczne: ${critPorts}</span>`);
+      if (f.openAdminPanels?.length) chips.push(`<span class="badge high">panele admin: ${f.openAdminPanels.length}</span>`);
+      if (f.htmlSecrets?.length) chips.push(`<span class="badge high">sekrety w HTML: ${f.htmlSecrets.length}</span>`);
+      if (eolN) chips.push(`<span class="badge medium">EOL: ${eolN}</span>`);
+      if (f.dnsblListed?.length) chips.push(`<span class="badge medium">DNSBL: ${f.dnsblListed.length}</span>`);
+      if (chips.length > 1) add("📊 Szybki przegląd celu", chips.join(" "), true);
+    }
     const inv: string[] = [];
     inv.push(`Host/IP/PTR: ${[f.hostname, f.ip, f.ptr].filter(Boolean).join(" · ") || "—"}`);
     if (f.webUrls?.length) inv.push(`Adresy web (porty): ${f.webUrls.slice(0, 10).join(", ")}`);
@@ -6923,7 +6945,7 @@ function buildAttackSurface(f: Facts): Card | null {
     try { if (f.httpFinalUrl) originA = new URL(f.httpFinalUrl).origin; } catch {}
     const portsA = (f.openPorts || []).slice().sort((a, b) => a - b).join(",");
     const isWp = !!f.wpChecks?.length || (f.technologies || []).some(t => /wordpress/i.test(t.name));
-    const toolLine = (tool: string, purpose: string, cmd: string, proof: string) => arsenal.push(`<b>🔧 ${esc(tool)}</b> — ${esc(purpose)}<br><code>${esc(cmd)}</code> → dowód: ${esc(proof)}`);
+    const toolLine = (tool: string, purpose: string, cmd: string, proof: string) => arsenal.push(`<b>🔧 ${esc(tool)}</b> — ${esc(purpose)}<br><span class="cmd-wrap"><code>${esc(cmd)}</code><button type="button" class="cmd-copy" data-cmd="${esc(cmd)}">Kopiuj</button></span> → dowód: ${esc(proof)}`);
     toolLine("nmap", "potwierdzenie usług i wersji z pasywnego fingerprintu (zanim cokolwiek zexploitujesz)", `nmap -sV -sC -Pn ${portsA ? `-p ${portsA}` : "-p 80,443"} ${hostA}`, "output -sV: banner i wersja per port do raportu");
     if (f.httpFinalUrl || f.webUrls?.length) toolLine("whatweb", "fingerprint aplikacji webowej do korelacji z kartami technologii", `whatweb ${originA}`, "wykryte technologie CMS/framework");
     if (f.hostname || f.baseDomain) toolLine("subfinder + httpx", "aktywne subdomeny i żywej usługi vs pasywne CT (tylko w RoE)", `subfinder -d ${baseA} -silent | httpx -silent -title -status-code -tech-detect`, "żywe hosty z tytułami i technologiami do kolejki testów");
@@ -6939,6 +6961,8 @@ function buildAttackSurface(f: Facts): Card | null {
     if ((f.openPorts || []).some(p9 => [445, 139].includes(p9))) toolLine("smbclient / enum4linux-ng", "udziały SMB i enumeracja przy dostępie anonimowym", `smbclient -L //${hostA} -N`, "udostępnione zasoby albo odmowa dostępu");
     if ((f.openPorts || []).some(p9 => [2375, 2376, 9200, 9300, 3000, 9090].includes(p9))) toolLine("curl (API usług)", "anonimowy dostęp do API monitoringu/kontenerów bez logowania", `curl -sk http://${hostA}:2375/version · curl -sk http://${hostA}:9200/`, "odpowiedź API bez uwierzytelnienia");
     if (f.zoneTransfer?.length || takeoverCount(f) > 0) toolLine("dig", "AXFR i łańcuchy CNAME subdomen (przejęcie/porzucone usługi)", `dig AXFR @<NS> ${baseA} · dig +short CNAME <subdomena>`, "rekordy strefy i cele CNAME do weryfikacji własności");
+    if ((f.pageInfo?.assets || []).some(a => /\.js($|\?)/i.test(a))) toolLine("retire.js", "przestarzałe biblioteki JS wykryte w nazwach plików", `retire --jspath <pobrany-katalog-JS> --outputformat json`, "podatne wersje bibliotek z CVE");
+    if ((f.openPorts || []).includes(22)) toolLine("ssh-audit", "konfiguracja SSH (algorytmy i host key)", `ssh-audit ${hostA}`, "ocena dozwolonych algorytmów SSH");
     if (arsenal.length) add("🧰 Arsenał pentestera — narzędzia na ten cel (odczyt → potwierdzenie wersji → PoC)", arsenal.join("<br>") + "<br><i>Narzędzia aktywne (ffuf/nuclei/WPScan) uruchamiaj wyłącznie w uzgodnionym zakresie i tempie; komendę, czas i wynik zapisuj jako dowód. Burp Suite: szczegółowy workflow w sekcji poniżej.</i>", true);
   }
   add("🧾 Metodologia, źródła i ograniczenia", "Dane pasywne (bez aktywnego exploitowania): Shodan InternetDB, RIPEstat/BGP, RDAP, Google/Cloudflare DoH, CT-logi (crt.sh, certspotter), AlienVault OTX, HackerTarget, DNSBL, NVD + CIRCL CVE Search + CVE.org, endoflife.date, katalog WordPress.org. Interpretacja: wersja z bannera ≠ dowód podatności — każdą obserwację potwierdź bezpośrednio na zasobie (nmap -sV/curl/dig/Burp Repeater) i sprawdź aktualność; wyniki reputacyjne i historyczne (OTX/BGP) bywają nieaktualne lub dotyczą współdzielonej infrastruktury.");
