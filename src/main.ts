@@ -6972,6 +6972,27 @@ function buildAttackSurface(f: Facts): Card | null {
   }
   add("🧾 Metodologia, źródła i ograniczenia", "Dane pasywne (bez aktywnego exploitowania): Shodan InternetDB, RIPEstat/BGP, RDAP, Google/Cloudflare DoH, CT-logi (crt.sh, certspotter), AlienVault OTX, HackerTarget, DNSBL, NVD + CIRCL CVE Search + CVE.org, endoflife.date, katalog WordPress.org. Interpretacja: wersja z bannera ≠ dowód podatności — każdą obserwację potwierdź bezpośrednio na zasobie (nmap -sV/curl/dig/Burp Repeater) i sprawdź aktualność; wyniki reputacyjne i historyczne (OTX/BGP) bywają nieaktualne lub dotyczą współdzielonej infrastruktury.");
   add("⚠️ Bezpieczeństwo testów PoC (rules of engagement)", "1) Tylko w pisemnym zakresie (RoE) i na stagingu/kopii, jeśli produkcja. 2) Najpierw nieinwazyjny dowód (wersja/echo/sleep z PoC), bez destrukcji danych, DoS i brute-force. 3) Małe tempo, jedna zmienna naraz, zapisuj żądanie/odpowiedź jako dowód (Burp Save items / export). 4) Po potwierdzeniu zatrzymaj się i raportuj — pełne przejęcie tylko gdy RoE wyraźnie to dopuszcza.");
+  {
+    const msfBlock: string[] = [];
+    for (const c of f.cveDetails?.slice(0, 2) || []) {
+      const links = f.exploitPoCs?.[c.id.toUpperCase()] || [];
+      const msfLink = links.find(l => l.source.startsWith("Metasploit (GitHub)"));
+      msfBlock.push(`# ${c.id}`, `search cve:${cveNumber(c.id)}`);
+      if (msfLink) {
+        const modPath = msfLink.url.match(/metasploit-framework\/blob\/[^/]+\/modules\/(.*)\.rb$/)?.[1]?.replace(/^exploits\//, "exploit/");
+        if (modPath) msfBlock.push(`use ${modPath}`, `set RHOSTS ${f.hostname || f.ip || "<cel>"}`, msfLink.url.includes("/auxiliary/") ? "run" : "check");
+        else msfBlock.push(`search ${cveNumber(c.id)}`);
+      } else {
+        msfBlock.push(`search ${cveNumber(c.id)}`);
+        const tokPool = `${c.title || ""} ${(c.description || "").slice(0, 300)}`.toLowerCase().split(/[^a-z0-9_]+/).filter(w => w.length >= 4);
+        const genericTok = ["apache", "microsoft", "oracle", "ibm", "cisco", "linux", "windows", "server", "http", "https", "remote", "code", "execution", "vulnerability", "allows", "attacker", "users", "version", "versions", "through"];
+        const tok = tokPool.find(w => w.includes("_")) || tokPool.find(w => /\d/.test(w) && !genericTok.includes(w)) || tokPool.find(w => w.length >= 5 && !genericTok.includes(w)) || "";
+        if (tok) msfBlock.push(`search ${tok}`, `search type:exploit ${tok}`);
+        msfBlock.push("# brak modułu z tym CVE w drzewie frameworka (sprawdzono zawartość plików) — jeśli search coś znajdzie: use MODUŁ ; set RHOSTS <cel> ; check");
+      }
+    }
+    if (msfBlock.length) add("⌨️ msfconsole — gotowa sekwencja dla CVE", msfBlock.join("\n") + "\nWklejaj linie po jednej; 'check' dla modułów exploit z jego obsługą (auxiliary: run).");
+  }
   add("🧪 Burp Suite — jak wykorzystać te dane", burp.map((line, idx) => `${idx + 1}. ${line.replace(/^\d+\.\s+/, "")}`).join("\n"));
   if (next.length) add("Szybkie testy / next steps", next.join("\n"));
 
