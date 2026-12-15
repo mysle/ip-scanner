@@ -136,11 +136,11 @@ type Facts = {
   _geoSources?: number;
 };
 const CONFIG = {
-  TIMEOUT_MS: 12000,
+  TIMEOUT_MS: 8000,
   CVE_LIMIT: 15,
   CVE_DETAIL_LIMIT: 2,
   CPE_CVE_LIMIT: 2,
-  JINA_TIMEOUT_MS: 9000,
+  JINA_TIMEOUT_MS: 7000,
 };
 const $ = <T extends HTMLElement>(sel: string) => document.querySelector(sel) as T;
 function isIP(s: string): boolean {
@@ -3169,7 +3169,7 @@ async function addDnsblIntel(ip: string, hostname: string | undefined, facts: Fa
     else if (special) rows.push({ k: "IP", v: "ℹ️ Adres prywatny, specjalny lub testowy — reputacja publicznych DNSBL nie ma tu miarodajnego zastosowania." });
     else {
       const reversed = ip.split(".").reverse().join(".");
-      const results = await mapLimit(DNSBL_IP_ZONES, 6, async z => ({ z, r: await checkDnsbl(`${reversed}.${z.zone}`, z.zone) }));
+      const results = await mapLimit(DNSBL_IP_ZONES, 10, async z => ({ z, r: await checkDnsbl(`${reversed}.${z.zone}`, z.zone) }));
       for (const { z, r } of results) checks.push({ target: ip, kind: "IP", qname: `${reversed}.${z.zone}`, zone: z.zone, name: z.name, meta: z, result: r });
     }
   } else {
@@ -3180,7 +3180,7 @@ async function addDnsblIntel(ip: string, hostname: string | undefined, facts: Fa
     const base = baseDomainOf(host);
     const domains = uniq([host, base]);
     for (const domain of domains) {
-      const results = await mapLimit(DNSBL_DOMAIN_ZONES, 4, async z => ({ z, r: await checkDnsbl(`${domain}.${z.zone}`, z.zone) }));
+      const results = await mapLimit(DNSBL_DOMAIN_ZONES, 8, async z => ({ z, r: await checkDnsbl(`${domain}.${z.zone}`, z.zone) }));
       for (const { z, r } of results) checks.push({ target: domain, kind: "Domena", qname: `${domain}.${z.zone}`, zone: z.zone, name: z.name, meta: z, result: r });
     }
   } else rows.push({ k: "Domena", v: "Nie podano domeny — sprawdzono tylko adres IP." });
@@ -4442,7 +4442,7 @@ const TAKEOVER_HTTP_SIGNATURES: Array<[RegExp, string]> = [
   [/No website found|website not found|There isn['’]t a website here/i, "hosting — brak witryny"],
 ];
 async function verifyTakeoverHttp(host: string): Promise<{ evidence?: string; title?: string; status?: string }> {
-  const text = await jinaText(`https://${host}/`);
+  const text = await jinaText(`https://${host}/`, 4500);
   if (!text) return {};
   const title = /<title>([^<]{1,140})<\/title>/i.exec(text)?.[1]?.replace(/\s+/g, " ").trim();
   const status = /HTTP\/[\d.]+\s+(\d{3})/.exec(text.slice(0, 400))?.[1];
@@ -4520,10 +4520,10 @@ async function addCommonSubdomains(hostname: string, facts: Facts, out: Card[]):
   // Jina zwraca null dla błędów HTTP, w tym 404/410 i niedostępnych witryn.
   // HTTPS is tried in parallel for all hosts; only hosts without an HTTPS page
   // fall back to HTTP, so one probe per host in the common case.
-  const httpsResults = await mapLimit(resolved, 8, async hit => ({ hit, ok: !!(await jinaText(`https://${hit.name}/`)) }));
+  const httpsResults = await mapLimit(resolved, 16, async hit => ({ hit, ok: !!(await jinaText(`https://${hit.name}/`, 4000)) }));
   const httpsFound = httpsResults.filter(r => r && r.ok).map(r => r.hit);
   const needsHttp = httpsResults.filter(r => r && !r.ok).map(r => r.hit);
-  const httpFound = (await mapLimit(needsHttp, 8, async hit => (await jinaText(`http://${hit.name}/`)) ? hit : null)).filter(Boolean) as SubdomainHit[];
+  const httpFound = (await mapLimit(needsHttp, 16, async hit => (await jinaText(`http://${hit.name}/`, 4000)) ? hit : null)).filter(Boolean) as SubdomainHit[];
   const found = [...httpsFound, ...httpFound];
   if (!found.length && !wildcard.length) return;
   found.sort((a, b) => a.name.localeCompare(b.name));
@@ -4574,13 +4574,13 @@ async function addSubdomainTakeoverIntel(hostname: string, facts: Facts, out: Ca
   const entryTargets = real.filter(h => !verifyTargets.includes(h) && !h.httpTitle && !h.evidence && ENTRY_POINT_GROUPS.some(g => g.names.includes(h.name.split(".")[0]))).slice(0, 10);
   // Takeover signatures and entry-point titles are independent probes.
   const [verified, entryProbes] = await Promise.all([
-    mapLimit(verifyTargets, 6, async hit => {
+    mapLimit(verifyTargets, 10, async hit => {
       const chain = hit.cnameChain || [];
       const targetHost = !hit.ips.length && chain.length ? chain[chain.length - 1] : hit.name;
       const v = await verifyTakeoverHttp(targetHost);
       return { hit, v };
     }),
-    mapLimit(entryTargets, 6, async hit => {
+    mapLimit(entryTargets, 10, async hit => {
       const chain = hit.cnameChain || [];
       const targetHost = !hit.ips.length && chain.length ? chain[chain.length - 1] : hit.name;
       const v = await verifyTakeoverHttp(targetHost);
@@ -4804,7 +4804,7 @@ async function addHttpHeadersIntel(hostname: string | undefined, ip: string, fac
   const sourceParts: string[] = [];
   for (const qstr of [candidates[0], candidates[1], authority]) {
     const candidate = qstr.startsWith("http") ? qstr : candidates[0];
-    const htText = await getText(`https://api.hackertarget.com/httpheaders/?q=${encodeURIComponent(qstr)}`, 25_000).catch(() => null);
+    const htText = await getText(`https://api.hackertarget.com/httpheaders/?q=${encodeURIComponent(qstr)}`, 12_000).catch(() => null);
     if (!htText || /^(?:error|api count exceeded|valid key required|too many|quota|invalid)/i.test(htText.trim())) {
       failure = htText ? `HackerTarget nie zwrócił nagłówków dla ${candidate} (limit zapytań lub brak odpowiedzi).` : `Nie udało się połączyć z HackerTarget dla ${candidate}.`;
       continue;
@@ -4828,7 +4828,7 @@ async function addHttpHeadersIntel(hostname: string | undefined, ip: string, fac
     let foundHtml = false;
     for (const bodyUrl of [`https://api.allorigins.win/raw?url=${encodeURIComponent(candidate)}`, `https://api.codetabs.com/v1/proxy?quest=${encodeURIComponent(candidate)}`]) {
       try {
-        const resp = await fetchWithTimeout(bodyUrl, 25_000, { method: "GET", credentials: "omit", headers: { Accept: "text/html,application/xhtml+xml;q=0.9,*/*;q=0.5" } });
+        const resp = await fetchWithTimeout(bodyUrl, 10_000, { method: "GET", credentials: "omit", headers: { Accept: "text/html,application/xhtml+xml;q=0.9,*/*;q=0.5" } });
         if (!resp.ok) { await resp.body?.cancel().catch(() => {}); continue; }
         const body = await readResponsePrefix(resp, 524_288);
         if (!body) continue;
@@ -5684,7 +5684,7 @@ function tryParseJson(body: string): any | null {
   return null;
 }
 async function addWellKnownIntel(hostname: string, facts: Facts, out: Card[]): Promise<void> {
-  const results = await mapLimit(WELL_KNOWN_PATHS, 4, async (item) => ({ item, body: await jinaText(`https://${hostname}${item.path}`) }));
+  const results = await mapLimit(WELL_KNOWN_PATHS, 8, async (item) => ({ item, body: await jinaText(`https://${hostname}${item.path}`) }));
   const found: NonNullable<Facts["wellKnown"]> = [];
   const rows: Row[] = [];
   for (const { item, body } of results) {
