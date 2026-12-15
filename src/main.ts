@@ -5565,6 +5565,7 @@ async function addCpeCveIntel(facts: Facts, out: Card[]): Promise<void> {
     labels.add(key);
     targets.push({ label, match });
   };
+  const cpeCandidates: Array<{ label: string; match: string; prio: number }> = [];
   for (const cpe of facts.cpes || []) {
     const parsed = parseCpe(cpe);
     const tokens = cpeTokens(cpe);
@@ -5572,9 +5573,12 @@ async function addCpeCveIntel(facts: Facts, out: Card[]): Promise<void> {
     // Do not silently turn an OS/device CPE into an application CPE or replace its vendor.
     if (!parsed?.version || !tokens || tokens.part !== "a" || !tokens.vendor || !tokens.product) continue;
     const match = `cpe:2.3:a:${tokens.vendor}:${tokens.product}:${tokens.version}`;
-    pushTarget(`${parsed.product} ${parsed.version} (CPE: ${tokens.vendor}:${tokens.product})`, match);
-    if (targets.length >= CONFIG.CPE_CVE_LIMIT) break;
+    const hay = `${tokens.vendor} ${tokens.product}`.toLowerCase();
+    const prio = /postgres|mysql|maria|mongo|redis|elastic|mssql|oracle|couch|cassandra|influx/.test(hay) ? 0 : /apache|tomcat|nginx|httpd|wordpress|drupal|joomla|magento|jetty|iis/.test(hay) ? 1 : 2;
+    cpeCandidates.push({ label: `${parsed.product} ${parsed.version} (CPE: ${tokens.vendor}:${tokens.product})`, match, prio });
   }
+  cpeCandidates.sort((a, b) => a.prio - b.prio);
+  for (const cand of cpeCandidates) { pushTarget(cand.label, cand.match); if (targets.length >= CONFIG.CPE_CVE_LIMIT) break; }
   if (targets.length < CONFIG.CPE_CVE_LIMIT) {
     for (const t of facts.technologies || []) {
       if (!t.version) continue;
@@ -6887,6 +6891,7 @@ function buildAttackSurface(f: Facts): Card | null {
   if (f.dmarcInherited) dns.push("DMARC dziedziczony: ten host nie ma własnego wpisu _dmarc — obowiązuje polityka domeny organizacyjnej (sp/np z rekordu nadrzędnego).");
   if ((f.spfLookupCount || 0) > 10) dns.push("SPF w praktyce: powyżej 10 lookupów DNS odbiorcy zwracają błąd sprawdzania (permerror) i SPF przestaje działać — uprość rekord (mniej include/redirect).");
   if (f.dnssecOk === false) dns.push("DNSSEC w praktyce: brak potwierdzenia AD u resolvera — sprawdzaj delegację (DS u rejestratora) i łańcuch zaufania; bez DNSSEC odpowiedzi DNS są słabiej chronione przed podmianą po drodze.");
+  if (f.mxRecords?.length) dns.push("MX w praktyce: kolejność priorytetów decyduje, który serwer odbiera pocztę przy awarii głównego — zapomniane/tanie hosty MX bywają celem przejęcia subdomeny albo cichego przechowywania poczty.");
   if (dns.length) add("DNS, subdomeny i TLS", dns.join("\n"));
 
   const vulns: string[] = [];
@@ -6974,6 +6979,7 @@ function buildAttackSurface(f: Facts): Card | null {
   if (f.otxRelated?.length) osint.push("Pentester (ATT&CK z OTX): techniki z pulsów użyj jako hipotez do sprawdzenia w logach (np. T1190/T1071), nie jako dowodu na tym hoście.");
   if (f.otxCountries?.length || f.otxIndustries?.length) osint.push("Pentester (kontekst geograficzny/branżowy OTX): kraje i branże z pulsów to profil kampanii, nie lokalizacja tego hosta — nie wnioskuj o właścicielu z samych pulsów.");
   if (f.otxHttp?.length) osint.push("Pentester (historia HTTP z OTX): historyczne porty/tytuły/banner porównaj z bieżącym nmap -sV — zmiana tytułu lub serwera może wskazywać migrację usługi; zweryfikuj, czy stare porty nadal odpowiadają.");
+  if (f.otxRelated?.length) osint.push("Pentester (ATT&CK z OTX): techniki z pulsów użyj jako hipotez do sprawdzenia w logach (np. T1190/T1071), nie jako dowodu na tym hoście.");
   if (osint.length) add("OSINT i reputacja", osint.join("\n"));
 
   const next: string[] = [];
@@ -7046,6 +7052,9 @@ function buildAttackSurface(f: Facts): Card | null {
     if ((f.openPorts || []).includes(3306)) termCmds.push(`MySQL wersja: nmap -sV -Pn -p 3306 ${hostT} · mysql -h ${hostT} -P 3306 -e "SELECT VERSION()" (bez hasła zobaczysz tylko błąd logowania z wersją serwera — nie zgaduj haseł)`);
     if ((f.openPorts || []).includes(6379)) termCmds.push(`Redis: redis-cli -h ${hostT} -p 6379 ping (PONG bez hasła = krytyczna ekspozycja)`);
     if ((f.openPorts || []).includes(27017)) termCmds.push(`MongoDB: mongosh --quiet "mongodb://${hostT}:27017" --eval "db.version()" (błąd uwierzytelnienia też pokazuje wersję serwera)`);
+    if ((f.openPorts || []).includes(1433)) termCmds.push(`MSSQL wersja: nmap -sV -Pn -p 1433 ${hostT} · sqlcmd -S ${hostT},1433 -Q "SELECT @@VERSION" -l 5 (błąd logowania też pokazuje wersję — nie zgaduj haseł)`);
+    if ((f.openPorts || []).includes(5984)) termCmds.push(`CouchDB: curl -s http://${hostT}:5984/ (wersja/uuid bez logowania; nie pobieraj baz danych)`);
+    if ((f.openPorts || []).includes(9200)) termCmds.push(`Elasticsearch: curl -sk http://${hostT}:9200/ (info o klastrze bez logowania = wyciek; nie pobieraj indeksów)`);
     if (termCmds.length) add("⌨️ Komendy terminalowe (curl/dig/openssl/nmap)", termCmds.join("\n") + "\nWykonuj tylko w zatwierdzonym zakresie; kolejność: odczyt (banner/nagłówki/cert) → potwierdzenie wersji → dopiero testy z PoC.");
   }
   const burp: string[] = [];
