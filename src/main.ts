@@ -1463,12 +1463,23 @@ const PORT_COMMANDS: Record<number, string> = {
   61616: "nmap -Pn -p {port} --script http-title {host} · sprawdź panel ActiveMQ i domyślne konto admin/admin",
 };
 const COMMON_PORT_NUMBERS = new Set<number>([21, 22, 23, 25, 53, 80, 110, 143, 443, 445, 465, 587, 993, 995, 1433, 1521, 3306, 3389, 5432, 5900, 6379, 8080, 8443, 9200, 27017]);
+const shodanCache = new Map<string, Promise<{ status: number; data: any } | null>>();
 async function probeShodan(ip: string, facts: Facts, out: Card[]) {
-  let res: Response;
-  try {
-    res = await fetchWithTimeout(`https://internetdb.shodan.io/${encodeURIComponent(ip)}`);
-  } catch { return; }
-  if (res.status === 404) {
+  let cached = shodanCache.get(ip);
+  if (!cached) {
+    cached = (async () => {
+      try {
+        const res = await fetchWithTimeout(`https://internetdb.shodan.io/${encodeURIComponent(ip)}`, 5000);
+        if (res.status === 404) return { status: 404, data: null };
+        if (!res.ok) return null;
+        return { status: res.status, data: await res.json().catch(() => null) };
+      } catch { return null; }
+    })();
+    shodanCache.set(ip, cached);
+  }
+  const got = await cached;
+  if (!got) return;
+  if (got.status === 404) {
     out.push({ title: "Shodan InternetDB", rows: [
       { k: "Info", v: "Brak danych w Shodan InternetDB dla tego IP — host nie był widziany w publicznych skanach lub jest filtrowany." },
       { k: "Link", v: `<a class="ext" href="https://www.shodan.io/host/${esc(encodeURIComponent(ip))}" target="_blank" rel="noopener noreferrer">Shodan — pełny raport</a>`, html: true },
@@ -1476,8 +1487,8 @@ async function probeShodan(ip: string, facts: Facts, out: Card[]) {
     ] });
     return;
   }
-  if (!res.ok) return;
-  const d = await res.json();
+  const d = got.data;
+  if (!d) return;
   const ports: number[] = Array.isArray(d.ports) ? d.ports.map(Number).filter(Number.isFinite).sort((a: number, b: number) => a - b) : [];
   const vulns: string[] = Array.isArray(d.vulns) ? uniq(d.vulns.map((x: unknown) => String(x).toUpperCase())) : [];
   const hosts: string[] = Array.isArray(d.hostnames) ? d.hostnames.map(String) : [];
@@ -1981,7 +1992,7 @@ async function addRoutingHistoryIntel(ip: string, facts: Facts, out: Card[]): Pr
   facts.bgpOriginChanges = Math.max(0, origins.length - 1);
   facts.bgpTimeline = originStats.slice(0, 15).map(o => ({ origin: o.origin, prefixCount: o.prefixCount, first: o.firstSeen || undefined, last: o.lastSeen || undefined, events: o.events }));
   facts.bgpOriginTimeline = chronoTimeline;
-  const originHolders = await mapLimit(origins.slice(0, 8), 4, async origin => {
+  const originHolders = await mapLimit(origins.slice(0, 8), 8, async origin => {
     const d = await getJson(`https://stat.ripe.net/data/as-overview/data.json?resource=${encodeURIComponent(origin)}`);
     return { origin, holder: asStr(d?.data?.holder) || asStr(d?.data?.description) || asStr(d?.data?.name), announced: d?.data?.announced };
   });
