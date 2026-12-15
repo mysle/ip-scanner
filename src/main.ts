@@ -3511,7 +3511,11 @@ async function addVerifiedExploits(facts: Facts): Promise<void> {
     const byUrl = new Map<string, ExploitLink>();
     const push = (l: ExploitLink) => { if (!l.url || !/^https?:\/\//i.test(l.url)) return; const key = l.url.replace(/^https?:\/\//i, "").replace(/^www\./i, "").replace(/\/$/, "").toLowerCase(); if (!byUrl.has(key)) byUrl.set(key, l); };
     // referencje z rekordu CVE wskazujace PoC/exploity
-    for (const r of cve.refs || []) if (isDirectExploitRef(r)) push({ source: "referencje CVE", label: exploitRefLabel(r), url: r });
+    for (const r of cve.refs || []) {
+      if (!isDirectExploitRef(r)) continue;
+      try { const u = new URL(r); if (u.hostname.includes("github.com") && !exploitVersionMatch(facts, r) && !new RegExp(`${id.slice(4)}|${id.toLowerCase().replace(/-/g, "_")}`, "i").test(r)) continue; } catch {}
+      push({ source: "referencje CVE", label: exploitRefLabel(r), url: r });
+    }
     const [advResp, repoResp, osvResp, edbText, r7vulnText, msfPaths] = await Promise.all([
       getJson(`https://api.github.com/advisories?cve_id=${encodeURIComponent(id)}`, { headers: ghHeaders }).catch(() => null),
       idx < 3 ? getJson(`https://api.github.com/search/repositories?q=${encodeURIComponent(id + " exploit")}&per_page=10&sort=stars&order=desc`, { headers: ghHeaders }).catch(() => null) : Promise.resolve(null),
@@ -3531,15 +3535,15 @@ async function addVerifiedExploits(facts: Facts): Promise<void> {
         const text = `${item.full_name || ""} ${item.description || ""} ${(item.topics || []).join(" ")}`;
         const lt = text.toLowerCase();
         const cveHit = lt.includes(id.toLowerCase()) || lt.includes(idPartLow) || lt.includes(slugLow);
-        const prodHit = (facts.technologies || []).some(t => t.name.toLowerCase().split(/[^a-z0-9]+/).filter(w => w.length > 3).some(w => lt.includes(w)));
-        if (!cveHit && !prodHit) continue;
+        const versionHit = exploitVersionMatch(facts, text);
+        if (!cveHit && !versionHit) continue;
         let linkUrl = item.html_url; let linkNote = `★ ${item.stargazers_count ?? 0}`;
         if (pushedRepos === 0 && item.full_name) {
           const contents = await getJson(`https://api.github.com/repos/${item.full_name}/contents/`, { headers: ghHeaders }).catch(() => null);
           const pocFile = (Array.isArray(contents) ? contents : []).find((x: any) => x?.type === "file" && x?.html_url && new RegExp(`poc|exploit|payload|${idPartLow}|${slugLow}`, "i").test(x.name || ""));
           if (pocFile?.html_url) { linkUrl = pocFile.html_url; linkNote = `★ ${item.stargazers_count ?? 0} · plik PoC: ${pocFile.name}`; }
         }
-        push({ source: "GitHub PoC", label: item.full_name || item.html_url, url: linkUrl, note: `${linkNote}${cveHit ? "" : " · bez CVE w nazwie/opisie — sprawdź ręcznie"}`, versionMatch: exploitVersionMatch(facts, text) });
+        push({ source: "GitHub PoC", label: item.full_name || item.html_url, url: linkUrl, note: `${linkNote}${cveHit ? "" : " · bez CVE w nazwie/opisie — sprawdź ręcznie"}`, versionMatch: versionHit });
         pushedRepos++;
       }
     }
@@ -6726,7 +6730,10 @@ function buildAttackSurface(f: Facts): Card | null {
         const hasMsf = links.some(l => l.source.startsWith("Metasploit"));
         const pocTokens = links.flatMap(l => l.label.toLowerCase().split(/[^a-z0-9_]+/)).filter(w => w.length >= 5).sort((a, b) => b.length - a.length);
         const prodTok = pocTokens.find(w => !["exploit", "module", "github", "rapid7", "packetstorm", "metasploit"].includes(w)) || [...`${c.title || ""}`.toLowerCase().split(/[^a-z0-9_]+/), ...(f.cpes || []).flatMap(cpe => { const parsed = parseCpe(cpe); return parsed ? parsed.product.toLowerCase().split(/[^a-z0-9]+/) : []; }), ...(f.technologies || []).flatMap(t => t.name.toLowerCase().split(/[^a-z0-9]+/))].find(w => w.length >= 4) || c.id.toLowerCase();
-        return `${esc(c.id)} (✅ ${links.length} bezpośrednich, istniejących stron):\n${links.slice(0, 6).map(l => `  • [${esc(l.source)}] ${linkHtml(exploitDownloadHref(l.url), l.label)}${l.note ? ` — ${esc(l.note)}` : ""}${l.versionMatch ? " · 🎯 prawdopodobnie dla tej wersji" : ""}${msfUseHint(l.url, f.hostname || f.ip)} · ${esc(burpTipFor(l, `${c.title || ""} ${(c.description || "").slice(0, 300)}`))}`).join("\n")}${hasMsf ? "" : `\n  MSF: brak modułu z tym CVE w drzewie frameworka — w konsoli: search ${esc(prodTok)} (następnie use MODUŁ ; set RHOSTS ${esc(f.hostname || f.ip || "CEL")} ; check)`}`;
+        const srcNames = [...new Set(links.map(l => l.source))].join(", ");
+        const msfLink = links.find(l => l.source.startsWith("Metasploit (GitHub)"));
+        const hintLine = msfLink ? `\n  Podpowiedź: MSF${msfUseHint(msfLink.url, f.hostname || f.ip)} · źródła: ${esc(srcNames)}` : hasMsf ? `\n  Podpowiedź: moduł MSF na liście powyżej · źródła: ${esc(srcNames)}` : `\n  Podpowiedź: brak modułu z tym CVE w drzewie frameworka — w konsoli: search ${esc(prodTok)} (następnie use MODUŁ ; set RHOSTS ${esc(f.hostname || f.ip || "CEL")} ; check) · źródła: ${esc(srcNames)}`;
+        return `${esc(c.id)} (✅ ${links.length} bezpośrednich, istniejących stron):\n${links.slice(0, 6).map(l => `  • [${esc(l.source)}] ${linkHtml(exploitDownloadHref(l.url), l.label)}${l.note ? ` — ${esc(l.note)}` : ""}${l.versionMatch ? " · 🎯 prawdopodobnie dla tej wersji" : ""}${msfUseHint(l.url, f.hostname || f.ip)} · ${esc(burpTipFor(l, `${c.title || ""} ${(c.description || "").slice(0, 300)}`))}`).join("\n")}${hintLine}`;
       }).join("\n");
       const srcCounts = new Map<string, number>();
       for (const links of Object.values(f.exploitPoCs || {})) for (const l of links) srcCounts.set(l.source, (srcCounts.get(l.source) || 0) + 1);
