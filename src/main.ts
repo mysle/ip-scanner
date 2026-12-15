@@ -4793,7 +4793,7 @@ async function addRobotsSecurityTxt(hostname: string, facts: Facts, out: Card[])
 }
 async function addHttpHeadersIntel(hostname: string | undefined, ip: string, facts: Facts, out: Card[]): Promise<void> {
   // Źródła bez kluczy API: HackerTarget HTTP Headers (status + nagłówki + przekierowania),
-  // AllOrigins RAW / Codetabs Proxy (treść strony do analizy HTML, limit odczytu 256 KB).
+  // AllOrigins RAW / Codetabs Proxy (treść strony do analizy HTML, limit odczytu 512 KB).
   const authority = hostname || (ip.includes(":") ? `[${ip}]` : ip);
   const candidates = [`https://${authority}`, `http://${authority}`];
   let used = "", failure = "Nie udało się pobrać nagłówków ani treści strony z bezpłatnych źródeł bez kluczy (HackerTarget/AllOrigins/Codetabs).";
@@ -4802,8 +4802,9 @@ async function addHttpHeadersIntel(hostname: string | undefined, ip: string, fac
   let usedHackerTarget = false;
   let fallbackRedirects: string[] = [];
   const sourceParts: string[] = [];
-  for (const candidate of candidates) {
-    const htText = await getText(`https://api.hackertarget.com/httpheaders/?q=${encodeURIComponent(candidate)}`, 25_000).catch(() => null);
+  for (const qstr of [candidates[0], candidates[1], authority]) {
+    const candidate = qstr.startsWith("http") ? qstr : candidates[0];
+    const htText = await getText(`https://api.hackertarget.com/httpheaders/?q=${encodeURIComponent(qstr)}`, 25_000).catch(() => null);
     if (!htText || /^(?:error|api count exceeded|valid key required|too many|quota|invalid)/i.test(htText.trim())) {
       failure = htText ? `HackerTarget nie zwrócił nagłówków dla ${candidate} (limit zapytań lub brak odpowiedzi).` : `Nie udało się połączyć z HackerTarget dla ${candidate}.`;
       continue;
@@ -4829,14 +4830,15 @@ async function addHttpHeadersIntel(hostname: string | undefined, ip: string, fac
       try {
         const resp = await fetchWithTimeout(bodyUrl, 25_000, { method: "GET", credentials: "omit", headers: { Accept: "text/html,application/xhtml+xml;q=0.9,*/*;q=0.5" } });
         if (!resp.ok) { await resp.body?.cancel().catch(() => {}); continue; }
-        const body = await readResponsePrefix(resp, 262_144);
+        const body = await readResponsePrefix(resp, 524_288);
         if (!body) continue;
-        if (!pageBody) pageBody = body;
+        if (!pageBody) { pageBody = body; const bs = bodyUrl.includes("allorigins") ? "AllOrigins RAW" : "Codetabs Proxy"; if (!sourceParts.includes(bs)) sourceParts.push(bs); }
         if (/<html|<!doctype\s+html|<head|<body/i.test(body.slice(0, 2000))) { pageBody = body; foundHtml = true; sourceParts.push(bodyUrl.includes("allorigins") ? "AllOrigins RAW" : "Codetabs Proxy"); break; }
       } catch { continue; }
     }
     if (foundHtml) break;
   }
+  if (!finalStatus && pageBody) { finalStatus = "nieznany (pobrano tylko treść strony)"; used ||= candidates[0]; }
   const headerSourceLabel = uniq(sourceParts).join(" + ") || "HackerTarget HTTP Headers";
 
   if (!used || !finalStatus) {
@@ -5360,10 +5362,10 @@ async function addHttpHeadersIntel(hostname: string | undefined, ip: string, fac
   if (waf) facts.waf = mergeSignal(facts.waf, waf);
   const rows: Row[] = [{ k: "Badany adres", v: used }];
   rows.push({ k: "Status końcowy", v: finalStatus });
-  rows.push({ k: "Pobranie", v: `${headerSourceLabel} · HackerTarget śledzi przekierowania (łańcuch w kartach); treść strony pobierana z limitem odczytu 256 KB; sprawdzany HTTPS, a następnie HTTP` });
+  rows.push({ k: "Pobranie", v: `${headerSourceLabel} · HackerTarget śledzi przekierowania (łańcuch w kartach); treść strony pobierana z limitem odczytu 512 KB; sprawdzany HTTPS, a następnie HTTP` });
   if (fallbackRedirects.length) rows.push({ k: "Przekierowania", v: fallbackRedirects.join("\n") });
   if (contentType) rows.push({ k: "Typ odpowiedzi", v: contentType });
-  if (first("content-length")) rows.push({ k: "Rozmiar odpowiedzi", v: `${first("content-length")} B${pageBody.length >= 262_144 ? " · odczytano tylko początek strony" : ""}` });
+  if (first("content-length")) rows.push({ k: "Rozmiar odpowiedzi", v: `${first("content-length")} B${pageBody.length >= 524_288 ? " · odczytano tylko początek strony" : ""}` });
   if (server) rows.push({ k: "Serwer / banner", v: server });
   if (powered) rows.push({ k: "X-Powered-By", v: powered });
   if (facts.httpTitle) rows.push({ k: "Tytuł strony", v: facts.httpTitle });
