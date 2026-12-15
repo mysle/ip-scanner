@@ -3552,8 +3552,8 @@ async function addVerifiedExploits(facts: Facts): Promise<void> {
       try { const u = new URL(r); if (u.hostname.includes("github.com") && !exploitVersionMatch(facts, r) && !new RegExp(`${id.slice(4)}|${id.toLowerCase().replace(/-/g, "_")}`, "i").test(r)) continue; } catch {}
       push({ source: "referencje CVE", label: exploitRefLabel(r), url: r });
     }
-    const edbDdgPromise = jinaText(`https://html.duckduckgo.com/html/?q=${encodeURIComponent(`site:exploit-db.com/exploits "${id}"`)}`, 6000).catch(() => null);
-    const msfDdgPromise = jinaText(`https://html.duckduckgo.com/html/?q=${encodeURIComponent(`site:rapid7.com/db/modules "${id}"`)}`, 6000).catch(() => null);
+    const edbDdgPromise = jinaText(`https://html.duckduckgo.com/html/?q=${encodeURIComponent(`site:exploit-db.com/exploits "${id}"`)}`, 4500).catch(() => null);
+    const msfDdgPromise = jinaText(`https://html.duckduckgo.com/html/?q=${encodeURIComponent(`site:rapid7.com/db/modules "${id}"`)}`, 4500).catch(() => null);
     const [advResp, repoResp, osvResp, msfPaths] = await Promise.all([
       getJson(`https://api.github.com/advisories?cve_id=${encodeURIComponent(id)}`, { headers: ghHeaders }).catch(() => null),
       idx < 3 ? getJson(`https://api.github.com/search/repositories?q=${encodeURIComponent(id + " exploit")}&per_page=10&sort=stars&order=desc`, { headers: ghHeaders }).catch(() => null) : Promise.resolve(null),
@@ -3591,7 +3591,7 @@ async function addVerifiedExploits(facts: Facts): Promise<void> {
       push({ source: type === "EXPLOIT" ? "OSV EXPLOIT" : "OSV refs", label: host, url, versionMatch: exploitVersionMatch(facts, url) });
     }
     for (const alias of osvResp?.aliases || []) if (/^GHSA-[A-Z0-9]+$/i.test(String(alias))) push({ source: "OSV/GHSA", label: String(alias), url: `https://github.com/advisories/${alias}` });
-    const edbText = [...byUrl.values()].some(l => l.url.includes("exploit-db.com/exploits/")) ? null : await jinaText(`https://www.exploit-db.com/search?cve=${encodeURIComponent(id)}`, 6000).catch(() => null);
+    const edbText = [...byUrl.values()].some(l => l.url.includes("exploit-db.com/exploits/")) ? null : await jinaText(`https://www.exploit-db.com/search?cve=${encodeURIComponent(id)}`, 4500).catch(() => null);
     if (edbText) {
       const seen = new Set<string>();
       for (const m of edbText.matchAll(/\[([^\]]{3,120})\]\((?:https:\/\/www\.exploit-db\.com)?(\/exploits\/(\d+)[^)\s]*)\)/g)) {
@@ -3787,7 +3787,7 @@ async function addCveEnrichment(facts: Facts, out: Card[]): Promise<void> {
   const sorted = cves.slice().sort((a, b) => Number(epssMap.get(b)?.epss || 0) - Number(epssMap.get(a)?.epss || 0));
   // CIRCL: rekord CVE dla każdego ID — daje KEV, CVSS, opis i referencje bez klucza i z CORS.
   const circlMap = new Map<string, CveMeta>();
-  await mapLimit(cves, 4, async (id) => {
+  await mapLimit(cves, 8, async (id) => {
     const rec = await getJson(`https://cve.circl.lu/api/vulnerability/${encodeURIComponent(id)}`);
     const parsed = parseCveOrgRecord(id, rec);
     if (parsed) circlMap.set(id, parsed);
@@ -4143,7 +4143,7 @@ async function addEmailSecurityIntel(hostname: string, facts: Facts, out: Card[]
     doh(hostname, "DNSKEY"),
     doh(hostname, "DS"),
     doh(hostname, "MX"),
-    mapLimit(dkimSelectors, 6, async sel => ({ sel, response: await doh(`${sel}._domainkey.${hostname}`, "TXT") })),
+    mapLimit(dkimSelectors, 12, async sel => ({ sel, response: await doh(`${sel}._domainkey.${hostname}`, "TXT") })),
   ]);
   const dnsReadable = (response: any) => Boolean(response && [0, 3].includes(Number(response.Status)));
   const spfRecords = txtValues(txt).filter(v => /^v=spf1(?:\s|$)/i.test(v));
@@ -4517,7 +4517,7 @@ async function addCommonSubdomains(hostname: string, facts: Facts, out: Card[]):
   // once both results are available.
   const [wildcard, rawResolved] = await Promise.all([
     detectWildcard(hostname),
-    mapLimit(COMMON_SUBDOMAINS, 20, async sub => probeSubdomain(hostname, sub)),
+    mapLimit(COMMON_SUBDOMAINS, 32, async sub => probeSubdomain(hostname, sub)),
   ]);
   if (wildcard.length) facts.wildcardDns = wildcard.join(", ");
   let suppressed = 0;
@@ -4571,7 +4571,7 @@ async function addSubdomainTakeoverIntel(hostname: string, facts: Facts, out: Ca
     ...(facts.discoveredSubdomains || []).filter(n => n !== host && n.endsWith(`.${host}`)),
   ]).filter(n => n !== host && n.endsWith(`.${host}`) && !n.startsWith("*.")).slice(0, 180);
   if (!candidates.length) return;
-  const results = await mapLimit(candidates, 20, async name => {
+  const results = await mapLimit(candidates, 32, async name => {
     const cached = commonMap.get(name);
     if (cached) return cached;
     return probeFqdn(name);
@@ -4829,11 +4829,11 @@ async function addHttpHeadersIntel(hostname: string | undefined, ip: string, fac
     });
     return true;
   };
-  const htTexts = await Promise.all([candidates[0], candidates[1]].map(qstr => getText(`https://api.hackertarget.com/httpheaders/?q=${encodeURIComponent(qstr)}`, 12_000).catch(() => null)));
+  const htTexts = await Promise.all([candidates[0], candidates[1]].map(qstr => getText(`https://api.hackertarget.com/httpheaders/?q=${encodeURIComponent(qstr)}`, 8_000).catch(() => null)));
   let htApplied = false;
   for (let hi = 0; hi < htTexts.length && !htApplied; hi++) { const t = htTexts[hi]; if (htUsable(t) && applyHtText(t as string)) { used = candidates[hi]; htApplied = true; } }
   if (!htApplied) {
-    const bareText = await getText(`https://api.hackertarget.com/httpheaders/?q=${encodeURIComponent(authority)}`, 12_000).catch(() => null);
+    const bareText = await getText(`https://api.hackertarget.com/httpheaders/?q=${encodeURIComponent(authority)}`, 8_000).catch(() => null);
     if (htUsable(bareText) && applyHtText(bareText as string)) { used = candidates[0]; htApplied = true; }
     else failure = bareText ? "HackerTarget nie zwrócił nagłówków (limit zapytań lub brak odpowiedzi)." : "Nie udało się połączyć z HackerTarget.";
   }
@@ -4841,7 +4841,7 @@ async function addHttpHeadersIntel(hostname: string | undefined, ip: string, fac
     let foundHtml = false;
     const bodyResults = await Promise.all([`https://api.allorigins.win/raw?url=${encodeURIComponent(candidate)}`, `https://api.codetabs.com/v1/proxy?quest=${encodeURIComponent(candidate)}`].map(async bodyUrl => {
       try {
-        const resp = await fetchWithTimeout(bodyUrl, 10_000, { method: "GET", credentials: "omit", headers: { Accept: "text/html,application/xhtml+xml;q=0.9,*/*;q=0.5" } });
+        const resp = await fetchWithTimeout(bodyUrl, 7_000, { method: "GET", credentials: "omit", headers: { Accept: "text/html,application/xhtml+xml;q=0.9,*/*;q=0.5" } });
         if (!resp.ok) { await resp.body?.cancel().catch(() => {}); return null; }
         const body = await readResponsePrefix(resp, 524_288);
         return body ? { bodyUrl, body } : null;
@@ -5886,7 +5886,7 @@ async function addEolIntel(facts: Facts, out: Card[]): Promise<void> {
   }
   const items = Array.from(picked.values()).slice(0, 8);
   if (!items.length) return;
-  const results = await mapLimit(items, 4, async (item) => ({ item, data: await getJson(`https://endoflife.date/api/${item.slug}.json`) }));
+  const results = await mapLimit(items, 8, async (item) => ({ item, data: await getJson(`https://endoflife.date/api/${item.slug}.json`) }));
   const rows: Row[] = [];
   const eolStatus: NonNullable<Facts["eolStatus"]> = [];
   let eolCount = 0;
