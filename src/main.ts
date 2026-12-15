@@ -4803,39 +4803,46 @@ async function addHttpHeadersIntel(hostname: string | undefined, ip: string, fac
   let usedHackerTarget = false;
   let fallbackRedirects: string[] = [];
   const sourceParts: string[] = [];
-  for (const qstr of [candidates[0], candidates[1], authority]) {
-    const candidate = qstr.startsWith("http") ? qstr : candidates[0];
-    const htText = await getText(`https://api.hackertarget.com/httpheaders/?q=${encodeURIComponent(qstr)}`, 12_000).catch(() => null);
-    if (!htText || /^(?:error|api count exceeded|valid key required|too many|quota|invalid)/i.test(htText.trim())) {
-      failure = htText ? `HackerTarget nie zwrócił nagłówków dla ${candidate} (limit zapytań lub brak odpowiedzi).` : `Nie udało się połączyć z HackerTarget dla ${candidate}.`;
-      continue;
-    }
+  const htUsable = (txt: string | null) => !!txt && !/^(?:error|api count exceeded|valid key required|too many|quota|invalid)/i.test(txt.trim());
+  const applyHtText = (htText: string): boolean => {
     const blocks = parseHttpHeaderBlocks(htText);
     const finalBlock = blocks[blocks.length - 1];
-    if (finalBlock && Object.keys(finalBlock.headers).length) {
-      headers = { ...finalBlock.headers };
-      finalStatus = finalBlock.status;
-      used = candidate;
-      usedHackerTarget = true;
-      sourceParts.push("HackerTarget HTTP Headers");
-      fallbackRedirects = blocks.slice(0, -1).map(block => {
-        const location = block.headers.location?.[0];
-        return `${block.status}${location ? ` → ${location}` : ""}`;
-      });
-      break;
-    }
+    if (!finalBlock || !Object.keys(finalBlock.headers).length) return false;
+    headers = { ...finalBlock.headers };
+    finalStatus = finalBlock.status;
+    usedHackerTarget = true;
+    sourceParts.push("HackerTarget HTTP Headers");
+    fallbackRedirects = blocks.slice(0, -1).map(block => {
+      const location = block.headers.location?.[0];
+      return `${block.status}${location ? ` → ${location}` : ""}`;
+    });
+    return true;
+  };
+  const htTexts = await Promise.all([candidates[0], candidates[1]].map(qstr => getText(`https://api.hackertarget.com/httpheaders/?q=${encodeURIComponent(qstr)}`, 12_000).catch(() => null)));
+  let htApplied = false;
+  for (let hi = 0; hi < htTexts.length && !htApplied; hi++) { const t = htTexts[hi]; if (htUsable(t) && applyHtText(t as string)) { used = candidates[hi]; htApplied = true; } }
+  if (!htApplied) {
+    const bareText = await getText(`https://api.hackertarget.com/httpheaders/?q=${encodeURIComponent(authority)}`, 12_000).catch(() => null);
+    if (htUsable(bareText) && applyHtText(bareText as string)) { used = candidates[0]; htApplied = true; }
+    else failure = bareText ? "HackerTarget nie zwrócił nagłówków (limit zapytań lub brak odpowiedzi)." : "Nie udało się połączyć z HackerTarget.";
   }
   for (const candidate of used ? [used, ...candidates.filter(c => c !== used)] : candidates) {
     let foundHtml = false;
-    for (const bodyUrl of [`https://api.allorigins.win/raw?url=${encodeURIComponent(candidate)}`, `https://api.codetabs.com/v1/proxy?quest=${encodeURIComponent(candidate)}`]) {
+    const bodyResults = await Promise.all([`https://api.allorigins.win/raw?url=${encodeURIComponent(candidate)}`, `https://api.codetabs.com/v1/proxy?quest=${encodeURIComponent(candidate)}`].map(async bodyUrl => {
       try {
         const resp = await fetchWithTimeout(bodyUrl, 10_000, { method: "GET", credentials: "omit", headers: { Accept: "text/html,application/xhtml+xml;q=0.9,*/*;q=0.5" } });
-        if (!resp.ok) { await resp.body?.cancel().catch(() => {}); continue; }
+        if (!resp.ok) { await resp.body?.cancel().catch(() => {}); return null; }
         const body = await readResponsePrefix(resp, 524_288);
-        if (!body) continue;
-        if (!pageBody) { pageBody = body; const bs = bodyUrl.includes("allorigins") ? "AllOrigins RAW" : "Codetabs Proxy"; if (!sourceParts.includes(bs)) sourceParts.push(bs); }
-        if (/<html|<!doctype\s+html|<head|<body/i.test(body.slice(0, 2000))) { pageBody = body; foundHtml = true; sourceParts.push(bodyUrl.includes("allorigins") ? "AllOrigins RAW" : "Codetabs Proxy"); break; }
-      } catch { continue; }
+        return body ? { bodyUrl, body } : null;
+      } catch { return null; }
+    }));
+    const htmlHit = bodyResults.find(r => r && /<html|<!doctype\s+html|<head|<body/i.test(r.body.slice(0, 2000)));
+    const anyBody = htmlHit || bodyResults.find(Boolean);
+    if (anyBody) {
+      pageBody = anyBody.body;
+      const bs = anyBody.bodyUrl.includes("allorigins") ? "AllOrigins RAW" : "Codetabs Proxy";
+      if (!sourceParts.includes(bs)) sourceParts.push(bs);
+      foundHtml = !!htmlHit;
     }
     if (foundHtml) break;
   }
