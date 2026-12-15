@@ -6608,6 +6608,23 @@ function buildAttackSurface(f: Facts): Card | null {
     if (f.httpFinalUrl) inv.push(`Final URL aplikacji: ${f.httpFinalUrl}`);
     if (inv.length > 1) add("🗂️ Inwentarz celu (hosty i usługi)", inv.join("\n"));
     if (f.scanDelta) add("🔄 Zmiany od poprzedniego skanu (porównanie lokalne)", f.scanDelta);
+    {
+      const interp: string[] = [];
+      if (confirmedT) interp.push("Potwierdzone przejęcie subdomeny = atakujący może podstawić treść pod zaufaną domeną (phishing, zaufanie cookies) — odzyskaj zasób hostingowy albo usuń rekord DNS natychmiast.");
+      else if (danglingT) interp.push("Porzucone CNAME/delegacje NS to zaproszenie do przejęcia: jeśli usługa hostingowa zwolniła nazwę, przejmie ją pierwszy lepszy — usuń osierocone rekordy albo przywróć usługi.");
+      if (f.zoneTransfer?.length) interp.push("Otwarty AXFR oddaje atakującemu pełną mapę strefy (hosty dev/wewnętrzne, rekordy SRV/TXT) za darmo — ogranicz transfery strefy do zaufanych serwerów secondary.");
+      if (f.kevCves?.length) interp.push(`Wpisy CISA KEV (${f.kevCves.length}) to podatności aktywnie wykorzystywane w internecie — traktuj je jak otwarte drzwi: najpierw potwierdzenie wersji, potem check/PoC z sekcji podatności.`);
+      else if ((f.cveDetails || []).some(c => (c.cvss || 0) >= 9)) interp.push("CVE o ocenie krytycznej z PoC poniżej: najpierw potwierdzenie wersji bannera/pliku, potem check w MSF albo jedno żądanie w Burp Repeaterze — nie od razu exploit.");
+      if (critPorts) interp.push("Usługi o krytycznym ryzyku wystawione publicznie to bezpośrednia powierzchnia logowań i znanych exploitów — VPN/IP allowlist i uwierzytelnianie w pierwszej kolejności.");
+      if (f.openAdminPanels?.length) interp.push("Publiczne panele administracyjne to cel nr 1 dla credential stuffing — MFA, IP allowlist/VPN i silne hasła przed kolejnymi testami.");
+      if (f.htmlSecrets?.length) interp.push("Sekret/token w HTML jest widoczny dla każdego gościa (często klucz do API) — zweryfikuj charakter wartości i rotuj prawdziwe klucze; nie używaj cudzego sekretu do testów.");
+      if (eolN) interp.push("Wersje po EOL nie otrzymują poprawek bezpieczeństwa — nawet drobny błąd w takim komponencie zostaje otwarty na zawsze; zaplanuj migrację i ogranicz ekspozycję.");
+      if (wpStale) interp.push("Nieaktualne wtyczki/motywy WordPress to najczęstszy wektor wejścia do stron WP — aktualizacje i CVE per komponent (WPScan) przed fuzzingiem.");
+      if (f.dnsblListed?.length) interp.push("Wpisy DNSBL zwykle oznaczają wcześniejsze nadużycia (spam, kompromitacja, otwarte proxy) — skoreluj z logami poczty i serwera, zanim wnioskujesz o delistę.");
+      if (f.otxMalwareCount) interp.push("Powiązania malware w OTX mogą oznaczać zainfekowany host albo współdzielone IP hostingowe — sprawdź procesy i ruch wychodzący, zanim nazwiesz to infekcją.");
+      if (f.corsIssues?.length || f.cookieIssues?.length) interp.push("CORS i flagi cookies same w sobie rzadko są wejściem, ale ułatwiają kradzież sesji i XSS — testuj je w Burpie dopiero po wektorach z PoC.");
+      if (interp.length) add("🧭 Interpretacja pentesterska (co to oznacza w praktyce)", interp.slice(0, 6).map(line => `• ${line}`).join("\n"));
+    }
   }
 
   const infra: string[] = [];
