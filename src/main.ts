@@ -3655,6 +3655,26 @@ async function addVerifiedExploits(facts: Facts): Promise<void> {
   };
   facts.exploitPoCs = {};
   await mapLimit(targets, 2, async (cve, idx) => { facts.exploitPoCs![cve.id.toUpperCase()] = await collectForCve(cve, idx).catch(() => []); return null; });
+  {
+    const targetIds = new Set(targets.map(t => t.id.toUpperCase()));
+    const extraTargets = sortedCves.filter(c => !targetIds.has(c.id.toUpperCase())).slice(0, Math.max(0, 12 - targets.length));
+    await mapLimit(extraTargets, 4, async cve => {
+      const id = cve.id.toUpperCase();
+      const osv = await getJson(`https://api.osv.dev/v1/vulns/${encodeURIComponent(id)}`).catch(() => null);
+      const links: ExploitLink[] = []; const seen = new Set<string>();
+      const pushX = (l: ExploitLink) => { const key = l.url.replace(/^https?:\/\//i, "").replace(/^www\./i, "").replace(/\/$/, "").toLowerCase(); if (/^https?:\/\//i.test(l.url) && !seen.has(key)) { seen.add(key); links.push(l); } };
+      for (const ref of osv?.references || []) {
+        const url = ref?.url; if (!url) continue;
+        const type = String(ref.type || "").toUpperCase();
+        if (type !== "EXPLOIT" && !isDirectExploitRef(url)) continue;
+        let host = url; try { host = new URL(url).hostname.replace(/^www\./, ""); } catch {}
+        pushX({ source: type === "EXPLOIT" ? "OSV EXPLOIT" : "OSV refs", label: host, url, versionMatch: exploitVersionMatch(facts, url) });
+      }
+      for (const r of cve.refs || []) if (isDirectExploitRef(r)) pushX({ source: "referencje CVE", label: exploitRefLabel(r), url: r });
+      facts.exploitPoCs![id] = links.filter(l => isDownloadableExploitUrl(l.url)).slice(0, 10);
+      return null;
+    });
+  }
 }
 /** Komenda msfconsole dla linku do modułu MSF (GitHub blob / Rapid7 DB): poprawna skladnia `use exploit/...` (+ set RHOSTS <cel>). */
 function msfUseHint(url: string, target?: string): string {
@@ -3676,6 +3696,8 @@ function isDirectExploitRef(r: string): boolean {
 }
 /** Link do pobrania pliku exploita: GitHub blob -> raw.githubusercontent (bezpośrednie pobranie), inne URL bez zmian. */
 function exploitDownloadHref(url: string): string {
+  const edb = url.match(/exploit-db\.com\/exploits\/(\d+)/);
+  if (edb) return `https://www.exploit-db.com/download/${edb[1]}`;
   const gh = url.match(/^https:\/\/github\.com\/([^/]+)\/([^/]+)\/blob\/([^/]+)\/(.+)$/);
   return gh ? `https://raw.githubusercontent.com/${gh[1]}/${gh[2]}/${gh[3]}/${gh[4]}` : url;
 }
@@ -6929,7 +6951,7 @@ function buildCveLinks(f: Facts): Card | null {
   for (const id of ids.slice(0, 12)) {
     const meta = f.cveDetails?.find(c => c.id === id);
     const isKev = meta?.kev;
-    for (const l of f.exploitPoCs?.[id] || []) add(`${id} ✅ (${l.source}: ${l.label.slice(0, 44)})`, l.url);
+    for (const l of f.exploitPoCs?.[id] || []) add(`${id} ✅ (${l.source}: ${l.label.slice(0, 44)})`, exploitDownloadHref(l.url));
     add(`${id}${isKev ? " 🔥" : ""} (NVD)`, `https://nvd.nist.gov/vuln/detail/${id}`);
     add(`${id} (CVE.org)`, `https://www.cve.org/CVERecord?id=${id}`);
     add(`${id} (Rapid7 DB)`, `https://www.rapid7.com/db/vulnerabilities/${id.toLowerCase()}/`);
