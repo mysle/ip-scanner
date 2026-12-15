@@ -1060,9 +1060,10 @@ function buildCardElement(c: Card): HTMLElement {
   if (c.title === "Mapa") {
     card.innerHTML = `<h3>${esc(c.title)}</h3>` + c.rows.map(r => `<div class="map">${r.v}</div>`).join("");
   } else {
-    card.innerHTML = `<h3>${esc(c.title)}</h3>` + c.rows.map(r =>
-      `<div class="row"><span class="key">${esc(r.k)}</span><span class="val">${r.html ? r.v : esc(r.v)}</span></div>`
-    ).join("");
+    card.innerHTML = `<h3>${esc(c.title)}</h3>` + c.rows.map(r => {
+      const cls = c.title.includes("Attack surface") ? (/Burp|Arsenał|Playbook|Komendy terminalowe/i.test(r.k) ? " row-tool" : /Podatności|exploit/i.test(r.k) ? " row-vuln" : /Podsumowanie|Inwentarz|Dowody|Kolejność|Rekomendacje|Metodologia/i.test(r.k) ? " row-head" : "") : "";
+      return `<div class="row${cls}"><span class="key">${esc(r.k)}</span><span class="val">${r.html ? r.v : esc(r.v)}</span></div>`;
+    }).join("");
   }
   if (c.title === "🗺️ Attack surface — dla pentestera" || c.title === "🧭 Priorytety (dane pasywne)" || c.title === "🔗 CVE — źródła i PoC") {
     const strip = (html: string) => { const d = document.createElement("div"); d.innerHTML = html; return d.textContent || ""; };
@@ -6914,6 +6915,32 @@ function buildAttackSurface(f: Facts): Card | null {
   if (f.pageInfo?.endpoints?.length || f.pageInfo?.forms) kill.push("Web: endpointy/formularze z JS — Burp: autoryzacja/IDOR (zmiana tokenu i ID), CSRF, walidacja; metody PUT/DELETE tylko w RoE.");
   if (f.corsIssues?.length || f.cookieIssues?.length || (f.securityScore !== undefined && f.securityScore < 75)) kill.push("Hardening web: CORS (Origin w Repeaterze), flagi cookies sesyjnych, nagłówki bezpieczeństwa — kolejność po wektorach z PoC.");
   if (kill.length) add("🎯 Kolejność działań pentestera (od największego wpływu)", kill.map((line, idx) => `${idx + 1}. ${line}`).join("\n"));
+  {
+    const arsenal: string[] = [];
+    const hostA = f.hostname || (f.ip && f.ip.includes(":") ? `[${f.ip}]` : f.ip || "<cel>");
+    const baseA = f.baseDomain || f.hostname || "<domena>";
+    let originA = `https://${hostA}`;
+    try { if (f.httpFinalUrl) originA = new URL(f.httpFinalUrl).origin; } catch {}
+    const portsA = (f.openPorts || []).slice().sort((a, b) => a - b).join(",");
+    const isWp = !!f.wpChecks?.length || (f.technologies || []).some(t => /wordpress/i.test(t.name));
+    const toolLine = (tool: string, purpose: string, cmd: string, proof: string) => arsenal.push(`<b>🔧 ${esc(tool)}</b> — ${esc(purpose)}<br><code>${esc(cmd)}</code> → dowód: ${esc(proof)}`);
+    toolLine("nmap", "potwierdzenie usług i wersji z pasywnego fingerprintu (zanim cokolwiek zexploitujesz)", `nmap -sV -sC -Pn ${portsA ? `-p ${portsA}` : "-p 80,443"} ${hostA}`, "output -sV: banner i wersja per port do raportu");
+    if (f.httpFinalUrl || f.webUrls?.length) toolLine("whatweb", "fingerprint aplikacji webowej do korelacji z kartami technologii", `whatweb ${originA}`, "wykryte technologie CMS/framework");
+    if (f.hostname || f.baseDomain) toolLine("subfinder + httpx", "aktywne subdomeny i żywej usługi vs pasywne CT (tylko w RoE)", `subfinder -d ${baseA} -silent | httpx -silent -title -status-code -tech-detect`, "żywe hosty z tytułami i technologiami do kolejki testów");
+    if (f.cveDetails?.length) {
+      const ids = f.cveDetails.slice(0, 3).map(c => c.id);
+      const nucleiPart = (f.httpFinalUrl || f.webUrls?.length) ? ` · nuclei -id ${ids.map(x => x.toLowerCase()).join(",")} -u ${originA}` : "";
+      toolLine("searchsploit / msfconsole / nuclei", "exploity do CVE z sekcji Podatności (najpierw wersja, potem check/PoC)", `searchsploit ${ids[0]} · msfconsole: search cve:${cveNumber(ids[0])}${nucleiPart}`, "output searchsploit/msf + wynik check lub odpowiedź Repeatera");
+    }
+    if (f.pageInfo?.sourceMaps?.length || f.htmlSecrets?.length) toolLine("gitleaks / trufflehog", "sekrety w pobranych plikach JS/source mapach (po pobraniu przez Burp)", `gitleaks detect --source <katalog-z-pobranej-aplikacji>`, "trafienia sekretów (zredagowane) + plan rotacji");
+    if (f.pageInfo?.endpoints?.length || f.pageInfo?.forms) toolLine("ffuf (SecLists)", "odkrywanie treści na ujawnionych endpointach — niski rate, tylko w RoE", `ffuf -u ${originA}/FUZZ -w /usr/share/seclists/Discovery/Web-Content/common.txt -mc 200,204,301,302,403 -t 20`, "nieoczekiwane ścieżki/statusy do weryfikacji w Burpie");
+    if (isWp) toolLine("WPScan", "aktualność wtyczek/motywów WordPress wg CVE (z tokenem API, umiarkowane tempo)", `wpscan --url ${originA} --enumerate p,t --plugins-detection aggressive`, "lista wrażliwych komponentów z wersjami");
+    if (f.tlsLatest || f.webUrls?.length) toolLine("testssl.sh / sslyze", "konfiguracja TLS na żywo vs certyfikat z CT", `testssl.sh --full ${hostA}:443`, "protokoły, szyfry i ważność certyfikatu");
+    if ((f.openPorts || []).some(p9 => [445, 139].includes(p9))) toolLine("smbclient / enum4linux-ng", "udziały SMB i enumeracja przy dostępie anonimowym", `smbclient -L //${hostA} -N`, "udostępnione zasoby albo odmowa dostępu");
+    if ((f.openPorts || []).some(p9 => [2375, 2376, 9200, 9300, 3000, 9090].includes(p9))) toolLine("curl (API usług)", "anonimowy dostęp do API monitoringu/kontenerów bez logowania", `curl -sk http://${hostA}:2375/version · curl -sk http://${hostA}:9200/`, "odpowiedź API bez uwierzytelnienia");
+    if (f.zoneTransfer?.length || takeoverCount(f) > 0) toolLine("dig", "AXFR i łańcuchy CNAME subdomen (przejęcie/porzucone usługi)", `dig AXFR @<NS> ${baseA} · dig +short CNAME <subdomena>`, "rekordy strefy i cele CNAME do weryfikacji własności");
+    if (arsenal.length) add("🧰 Arsenał pentestera — narzędzia na ten cel (odczyt → potwierdzenie wersji → PoC)", arsenal.join("<br>") + "<br><i>Narzędzia aktywne (ffuf/nuclei/WPScan) uruchamiaj wyłącznie w uzgodnionym zakresie i tempie; komendę, czas i wynik zapisuj jako dowód. Burp Suite: szczegółowy workflow w sekcji poniżej.</i>", true);
+  }
   add("🧾 Metodologia, źródła i ograniczenia", "Dane pasywne (bez aktywnego exploitowania): Shodan InternetDB, RIPEstat/BGP, RDAP, Google/Cloudflare DoH, CT-logi (crt.sh, certspotter), AlienVault OTX, HackerTarget, DNSBL, NVD + CIRCL CVE Search + CVE.org, endoflife.date, katalog WordPress.org. Interpretacja: wersja z bannera ≠ dowód podatności — każdą obserwację potwierdź bezpośrednio na zasobie (nmap -sV/curl/dig/Burp Repeater) i sprawdź aktualność; wyniki reputacyjne i historyczne (OTX/BGP) bywają nieaktualne lub dotyczą współdzielonej infrastruktury.");
   add("⚠️ Bezpieczeństwo testów PoC (rules of engagement)", "1) Tylko w pisemnym zakresie (RoE) i na stagingu/kopii, jeśli produkcja. 2) Najpierw nieinwazyjny dowód (wersja/echo/sleep z PoC), bez destrukcji danych, DoS i brute-force. 3) Małe tempo, jedna zmienna naraz, zapisuj żądanie/odpowiedź jako dowód (Burp Save items / export). 4) Po potwierdzeniu zatrzymaj się i raportuj — pełne przejęcie tylko gdy RoE wyraźnie to dopuszcza.");
   add("🧪 Burp Suite — jak wykorzystać te dane", burp.map((line, idx) => `${idx + 1}. ${line.replace(/^\d+\.\s+/, "")}`).join("\n"));
