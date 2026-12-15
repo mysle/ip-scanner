@@ -6138,6 +6138,7 @@ function addTechnologiesCard(facts: Facts, out: Card[]): void {
     if (techs.some(t => t.category === "Serwer WWW")) techInterp.push("Serwer webowy: wersja z bannera to hipoteza (WAF/proxy może ją ukrywać lub fałszować) — potwierdź ją nmap -sV oraz nagłówkami, dopiero potem dopasowuj CVE/EOL.");
     if (techs.some(t => t.category === "Frontend / biblioteki" || t.category === "Framework JS")) techInterp.push("Frontend/biblioteki JS: przestarzała biblioteka z wersją w nazwie pliku to częsty wektor XSS — zweryfikuj retire.js i CVE per biblioteka.");
     if (techs.some(t => /java|tomcat|struts|spring/i.test(t.name))) techInterp.push("Stos Java: deserializacja i frameworki (Struts/Spring) to klasyczne wektory RCE — wersję potwierdzaj plikami aplikacji (np. WAR), nie tylko bannerem serwera.");
+    if (techs.some(t => /postgres|mysql|maria|mongo|redis|elastic/i.test(t.name))) techInterp.push("Bazy danych w stosie: wersję bannera zestaw z CVE i EOL gałęzi (nmap -sV); publiczny port bazy bez uwierzytelniania to finding krytyczny niezależnie od wersji.");
     if (techInterp.length) rows.push({ k: "🧭 Interpretacja stosu (pentester)", v: techInterp.map(line => `• ${line}`).join("\n") });
   }
   {
@@ -6711,10 +6712,19 @@ function buildAttackSurface(f: Facts): Card | null {
         5900: "VNC(5900): czy wymaga hasła (banner) — publiczny VNC traktuj jak otwartą konsolę.",
         111: "RPCbind(111): rpcinfo -p — usługi RPC wystawione na zewnątrz zwykle zbędnie.",
         161: "SNMP(161): odczyt sysDescr jako dowód wersji; community strings testuj tylko w RoE/labie.",
+        1433: "MSSQL(1433): nmap -sV (wersja) + czy wymaga uwierzytelnienia Windows/SQL; publiczny MSSQL bez auth to krytyczne.",
+        1521: "Oracle(1521): banner listenera z wersją; ogranicz do sieci aplikacji/VPN.",
+        5984: "CouchDB(5984): GET / bez logowania pokazuje wersję i nazwę bazy — odczyt bez auth = krytyczne.",
+        9042: "Cassandra(9042): banner protokołu binarnego z wersją; auth wymagane, port tylko z sieci aplikacji.",
+        8086: "InfluxDB(8086): GET /ping bez auth pokazuje wersję; API zapisu bez tokena = krytyczne.",
         53: "DNS(53): recursion/AXFR — szczegóły w sekcji DNS/subdomeny/TLS.",
       };
       for (const [portStr, txt] of Object.entries(portTips)) { const pn = Number(portStr); if (details.some(p9 => p9.port === pn)) tips.push(`• ${pn}: ${txt}`); }
       if (tips.length) tips.unshift("Kolejność: najpierw porty krytyczne/wysokie (komendy w sekcji Komendy weryfikacji portów), potem pozostałe usługi; dla każdego portu zapisz banner i wersję z nmap -sV/whatweb jako dowód.");
+      {
+        const dbVers = (f.portDetails || []).filter(p9 => p9.version && /postgres|mysql|maria|mongo|redis|elastic/i.test(`${p9.product || ""} ${p9.service || ""}`)).map(p9 => `${p9.port}: ${p9.product || p9.service} ${p9.version}`);
+        if (dbVers.length) tips.push(`• Bazy z wersją z bannera: ${dbVers.join(" · ")} — porównaj każdą wersję z progami CVE z sekcji Podatności; stara/nieaktualna gałąź oznacz jako osobny finding EOL.`);
+      }
       if (tips.length) add("🔎 Porty/usługi — co sprawdzić na celu", tips.join("\n"));
     }
     {
@@ -6822,6 +6832,7 @@ function buildAttackSurface(f: Facts): Card | null {
   try { if (f.httpFinalUrl && f.hostname && new URL(f.httpFinalUrl).hostname !== f.hostname.toLowerCase()) web.push(`Pentester (przekierowanie między hostami): cel kończy na ${new URL(f.httpFinalUrl).hostname} zamiast ${f.hostname} — potwierdź, czy to oczekiwana migracja/CDN, i obejmij oba hosty zakresem Burpa.`); } catch {}
   if (f.pageInfo?.metaRefresh) web.push(`Pentester (meta refresh: ${f.pageInfo.metaRefresh}): sprawdź cel przekierowania — parametr url/next/return bywa podatny na open redirect (test w Burpie na własnych danych).`);
   if (f.httpRedirects?.length) web.push(`Łańcuch przekierowań HTTP: ${f.httpRedirects.join(" · ")} — każdy hop zweryfikuj jako oczekiwany cel (inaczej: możliwy open redirect / stara migracja).`);
+  try { if (f.pageInfo?.canonical && f.hostname && new URL(f.pageInfo.canonical).hostname !== f.hostname.toLowerCase()) web.push(`Pentester (kanoniczny URL na innym hoście: ${f.pageInfo.canonical}): sprawdź spójność migracji/duplikacji treści i obejmij oba hosty zakresem.`); } catch {}
   add("Aplikacja webowa", web.join("\n"));
 
   const dns: string[] = [];
@@ -6962,6 +6973,7 @@ function buildAttackSurface(f: Facts): Card | null {
   if (f.otxAuthors?.length) osint.push(`Pentester (autorzy pulsów OTX): ${f.otxAuthors.slice(0, 5).join(", ")} — kto pierwszy raportował te IOC; daty pulsów mówią, jak świeży jest sygnał (stary puls ≠ aktywne zagrożenie).`);
   if (f.otxRelated?.length) osint.push("Pentester (ATT&CK z OTX): techniki z pulsów użyj jako hipotez do sprawdzenia w logach (np. T1190/T1071), nie jako dowodu na tym hoście.");
   if (f.otxCountries?.length || f.otxIndustries?.length) osint.push("Pentester (kontekst geograficzny/branżowy OTX): kraje i branże z pulsów to profil kampanii, nie lokalizacja tego hosta — nie wnioskuj o właścicielu z samych pulsów.");
+  if (f.otxHttp?.length) osint.push("Pentester (historia HTTP z OTX): historyczne porty/tytuły/banner porównaj z bieżącym nmap -sV — zmiana tytułu lub serwera może wskazywać migrację usługi; zweryfikuj, czy stare porty nadal odpowiadają.");
   if (osint.length) add("OSINT i reputacja", osint.join("\n"));
 
   const next: string[] = [];
@@ -7031,6 +7043,9 @@ function buildAttackSurface(f: Facts): Card | null {
       if ((f.openPorts || []).length) termCmds.push(`Szybki pełny skan portów (tylko RoE): nmap -Pn -p- --open --min-rate 1000 ${hostT}`);
     }
     if ((f.openPorts || []).includes(5432) || (f.portDetails || []).some(p9 => p9.port === 5432)) termCmds.push(`PostgreSQL wersja: nmap -sV -Pn -p 5432 ${hostT} — porównaj z progami CVE z sekcji Podatności (starsze CVE mają tam graniczne wersje poprawek)`);
+    if ((f.openPorts || []).includes(3306)) termCmds.push(`MySQL wersja: nmap -sV -Pn -p 3306 ${hostT} · mysql -h ${hostT} -P 3306 -e "SELECT VERSION()" (bez hasła zobaczysz tylko błąd logowania z wersją serwera — nie zgaduj haseł)`);
+    if ((f.openPorts || []).includes(6379)) termCmds.push(`Redis: redis-cli -h ${hostT} -p 6379 ping (PONG bez hasła = krytyczna ekspozycja)`);
+    if ((f.openPorts || []).includes(27017)) termCmds.push(`MongoDB: mongosh --quiet "mongodb://${hostT}:27017" --eval "db.version()" (błąd uwierzytelnienia też pokazuje wersję serwera)`);
     if (termCmds.length) add("⌨️ Komendy terminalowe (curl/dig/openssl/nmap)", termCmds.join("\n") + "\nWykonuj tylko w zatwierdzonym zakresie; kolejność: odczyt (banner/nagłówki/cert) → potwierdzenie wersji → dopiero testy z PoC.");
   }
   const burp: string[] = [];
@@ -7086,6 +7101,7 @@ function buildAttackSurface(f: Facts): Card | null {
     if (f.dnssecOk === false) ev.push("Brak potwierdzenia DNSSEC (AD) — zapisz: dig +dnssec SOA <domena> (flaga AD w nagłówku)");
     if (f.certWildcard) ev.push(`Certyfikaty wildcard w CT: ${f.certWildcard} — zapisz: openssl s_client (daty/issuer/SAN) na żywo`);
     if (f.httpRedirects?.length) ev.push(`Łańcuch przekierowań HTTP: ${f.httpRedirects.join(" → ")} — zapisz: curl -sI http://<host>/ (Location per hop)`);
+    { const dbEvPorts = (f.openPorts || []).filter(p9 => [3306, 5432, 6379, 27017, 9200, 1433, 1521, 5984].includes(p9)); if (dbEvPorts.length) ev.push(`Bazy danych na publicznych portach: ${dbEvPorts.join(", ")} — zapisz: banner/wersja per port (nmap -sV) i czy wymagają uwierzytelnienia`); }
     if (ev.length) add("🧾 Dowody (evidence) — kluczowe obserwacje", ev.map(line => `• ${line}`).join("\n") + "\nZałącz zrzuty/odpowiedzi z kart źródłowych jako dowody w raporcie końcowym.");
   }
   {
@@ -7110,6 +7126,7 @@ function buildAttackSurface(f: Facts): Card | null {
     if (f.dmarcTestMode || (f.dmarcPolicy && /^(none|brak)/i.test(f.dmarcPolicy))) fix.push("DMARC krok po kroku: 1) dodaj skrzynkę raportów rua i zbierz raporty przez 2–4 tygodnie, 2) popraw SPF/DKIM dla wszystkich źródeł poczty, 3) ustaw p=quarantine i gözlem ruch, 4) zakończ na p=reject; wyłącz tryb testowy t=y po analizie.");
     if (f.pageInfo?.sourceMaps?.length) fix.push("Source mapy: wyłącz ich publikację na produkcji (budowanie bez sourcemap albo wysyłanie map tylko na serwer błędów) — mapa ujawnia kod źródłowy aplikacji.");
     if (f.httpRedirects?.length) fix.push("Przekierowania: udokumentuj każdy hop (cel końcowy ma być oczekiwany); zbędne łańcuchy (wiele 301 pod rząd) skróć do jednego przekierowania na ostateczny adres HTTPS.");
+    if ((f.openPorts || []).some(p9 => [3306, 5432, 6379, 27017, 9200, 1433, 1521, 5984].includes(p9))) fix.push("Bazy danych: zamknij porty baz danych przed internetem (dostęp tylko z sieci aplikacji/VPN/bastionu), włącz uwierzytelnianie i TLS; publiczna baza bez auth = natychmiastowa eskalacja.");
     if (fix.length) add("🛠️ Rekomendacje naprawcze (dla właściciela systemu)", fix.map((line, idx) => `${idx + 1}. ${line}`).join("\n"));
   }
   const kill: string[] = [];
@@ -7131,6 +7148,7 @@ function buildAttackSurface(f: Facts): Card | null {
   if (f.dnsblListed?.length) kill.push("Reputacja DNSBL: znajdź przyczynę w logach poczty/formularzy, usuń ją i dopiero wtedy składaj delisty. Dowód: czyste logi + potwierdzenia delisty.");
   if (f.pageInfo?.sourceMaps?.length) kill.push("Source mapy: pobierz z HTTP history i przeszukaj źródła (gitleaks) przed testem funkcjonalnym. Dowód: lista sekretów/endpointów z mapy.");
   if (f.httpRedirects?.length) kill.push("Łańcuch przekierowań: przejdź każdy hop (curl -sI) i potwierdź cel końcowy. Dowód: lista 301/302 z nagłówkami Location.");
+  if ((f.openPorts || []).some(p9 => [3306, 5432, 6379, 27017, 9200, 1433, 1521, 5984].includes(p9))) kill.push("Bazy danych na publicznych portach: najpierw ustal wersję i czy wymagają hasła (banner + logowanie własnym kontem testowym). Dowód: wersja z nmap -sV i wynik próby połączenia bez danych.");
   if (kill.length) add("🎯 Kolejność działań pentestera (od największego wpływu)", kill.map((line, idx) => `${idx + 1}. ${line}`).join("\n"));
   {
     const arsenal: string[] = [];
@@ -7173,6 +7191,7 @@ function buildAttackSurface(f: Facts): Card | null {
     if (f.hostname || f.baseDomain) toolLine("amass", "enumeracja subdomen w trybie passive (uzupełnienie CT/OSINT)", `amass enum -passive -d ${baseA}`, "lista subdomen do porównania z CT i DNS brute");
     if (f.waybackUrls?.length) toolLine("waybackurls / gau", "historyczne URL-e z Internet Archive do diffu żywych ścieżek", `waybackurls ${baseA} | tee wayback-urls.txt`, "stare ścieżki/parametry nadal odpowiadające na żywo (Burp)");
     if (f.tlsLatest || f.webUrls?.length) toolLine("sslscan", "konfiguracja TLS (alternatywa/weryfikacja testssl)", `sslscan --show-certificate ${hostA}:443`, "raport sslscan: protokoły, szyfry i certyfikat");
+    if ((f.openPorts || []).some(p9 => [3306, 5432, 6379, 27017, 9200, 1433, 1521, 5984].includes(p9))) toolLine("nmap (skrypty baz)", "wersje i uwierzytelnianie usług bazodanowych z listy otwartych portów", `nmap -sV -Pn -p ${(f.openPorts || []).filter(p9 => [3306, 5432, 6379, 27017, 9200, 1433, 1521, 5984].includes(p9)).join(",")} ${hostA}`, "banner/wersja per port + czy wymagane jest hasło");
     if (arsenal.length) add("🧰 Arsenał pentestera — narzędzia na ten cel (odczyt → potwierdzenie wersji → PoC)", arsenal.join("<br>") + "<br><i>Narzędzia aktywne (ffuf/nuclei/WPScan) uruchamiaj wyłącznie w uzgodnionym zakresie i tempie; komendę, czas i wynik zapisuj jako dowód. Burp Suite: szczegółowy workflow w sekcji poniżej.</i>", true);
   }
   add("🧾 Metodologia, źródła i ograniczenia", "CO ROBI SKANER (pasywnie, bez exploitowania): zbiera fakty z publicznych źródeł (Shodan InternetDB, RIPEstat/BGP, RDAP, DoH Google/Cloudflare, logi CT crt.sh/certspotter, AlienVault OTX, HackerTarget, DNSBL, NVD/CIRCL/CVE.org, endoflife.date, WordPress.org) oraz odczytuje nagłówki, HTML i certyfikaty usług webowych.\nCZEGO NIE ROBI: nie loguje się na konta, nie łamie haseł, nie wysyła payloadów exploitów i nie wykonuje ataków — sekcje PoC i narzędzi to wskazówki do ręcznej weryfikacji w uzgodnionym zakresie.\nJAK CZYTAĆ WYNIKI: pewność obserwacji (otwarty port, nagłówek, rekord DNS) jest wysoka, ale dopasowanie CVE do wersji z bannera to hipoteza — zawsze potwierdzaj wersję drugim źródłem (nmap -sV, plik readme/changelog, odpowiedź aplikacji). Dane historyczne (OTX, BGP, Wayback, CT) mogą być nieaktualne albo dotyczyć współdzielonego hostingu — traktuj je jako wskazówki do skorelowania z logami celu.\nŚWIEŻOŚĆ: wynik jest migawką z chwili skanowania; przy podejrzeniu zmiany infrastruktury przeskanuj ponownie (porównanie z poprzednim skanem pokaże deltę). Kolejność kart odzwierciedla tok pracy pentestera: fakty pasywne, interpretacja, narzędzia weryfikacji, dopiero PoC. Kolejność kart odzwierciedla tok pracy pentestera: fakty pasywne, interpretacja, narzędzia weryfikacji, dopiero PoC. Kolejność kart odzwierciedla tok pracy pentestera: fakty pasywne, interpretacja, narzędzia weryfikacji, dopiero PoC. W praktyce pentestera: najpierw fakty pasywne (ta karta), potem potwierdzenie na żywo narzędziami z arsenału, dopiero na końcu PoC w labie/stagingu.");
