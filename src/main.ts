@@ -3628,8 +3628,12 @@ async function addVerifiedExploits(facts: Facts): Promise<void> {
         const cands2 = msfPaths.filter(path => !checkedPaths.has(path) && score2(path) >= 15).sort((a, b) => score2(b) - score2(a)).slice(0, 6);
         if (cands2.length) await verifyMsfCandidates(cands2, true);
       }
+      if (![...byUrl.values()].some(l => l.source.startsWith("Metasploit"))) {
+        const nameCandidates = msfPaths.filter(path => !checkedPaths.has(path) && scorePath(path) >= 15).sort((a, b) => scorePath(b) - scorePath(a)).slice(0, 3);
+        for (const path of nameCandidates) push({ source: "Metasploit (kandydat po nazwie)", label: path.split("/").pop()?.replace(/\.rb$/, "") || path, url: `https://github.com/rapid7/metasploit-framework/blob/master/${path}`, note: "kandydat po nazwie pliku — CVE NIEpotwierdzone w treści modułu; sprawdź opis i check w msfconsole", versionMatch: exploitVersionMatch(facts, path) });
+      }
     }
-    const rank = (src: string) => src.startsWith("Exploit-DB") ? 0 : src.startsWith("Metasploit") ? 1 : src.startsWith("OSV EXPLOIT") ? 2 : src.startsWith("GitHub PoC") ? 3 : src.startsWith("GitHub Advisory") ? 4 : 5;
+    const rank = (src: string) => src.startsWith("Exploit-DB") ? 0 : src.startsWith("Metasploit") && !src.includes("kandydat") ? 1 : src.startsWith("OSV EXPLOIT") ? 2 : src.startsWith("GitHub PoC") ? 3 : src.startsWith("Metasploit") ? 4 : src.startsWith("GitHub Advisory") ? 5 : 6;
     const sortedLinks = [...byUrl.values()].sort((a, b) => rank(a.source) - rank(b.source) || Number(b.versionMatch || false) - Number(a.versionMatch || false));
     const seenMod = new Set<string>(); const deduped: ExploitLink[] = [];
     for (const l of sortedLinks) {
