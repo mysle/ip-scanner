@@ -51,7 +51,7 @@ type Facts = {
   dnsblListed?: string[]; spamAppears?: number; spamFrequency?: number;
   torRelay?: string;
   epssMax?: number; epssCve?: string; cveDetails?: CveMeta[];
-  spfPolicy?: string; dmarcPolicy?: string; dmarcTestMode?: boolean; dmarcInherited?: boolean; soaRecord?: string; httpRedirects?: string[]; mxRecords?: string[]; caaRecords?: string[]; dnssecRecords?: string[]; dkimSelectors?: string[]; emailSecurity?: string;
+  spfPolicy?: string; dmarcPolicy?: string; dmarcTestMode?: boolean; dmarcInherited?: boolean; dmarcSp?: string; soaRecord?: string; httpRedirects?: string[]; mxRecords?: string[]; mainCname?: string; caaRecords?: string[]; dnssecRecords?: string[]; dkimSelectors?: string[]; emailSecurity?: string;
   certCount?: number; certIssuers?: string[]; certExpired?: number; certWildcard?: number;
   domainAgeDays?: number; domainExpiryDays?: number; dnsProvider?: string;
   takeoverCandidates?: string[]; commonSubdomains?: SubdomainHit[];
@@ -3195,10 +3195,10 @@ async function addDnsblIntel(ip: string, hostname: string | undefined, facts: Fa
     const domains = uniq([host, base]);
     const domTrust = await mapLimit(DNSBL_DOMAIN_ZONES, 8, async z => ({ z, reason: await evaluateZoneTrust(z, "Domena") }));
     const trustedDomainZones = domTrust.filter(x => !x.reason).map(x => x.z);
-    for (const domain of domains) {
+    await Promise.all(domains.map(async domain => {
       const results = await mapLimit(trustedDomainZones, 8, async z => ({ z, r: await checkDnsbl(`${domain}.${z.zone}`, z.zone) }));
       for (const { z, r } of results) checks.push({ target: domain, kind: "Domena", qname: `${domain}.${z.zone}`, zone: z.zone, name: z.name, meta: z, result: r });
-    }
+    }));
     for (const { z, reason } of domTrust) if (reason) { rejectedZones.push(reason); checks.push({ target: domains[0], kind: "Domena", qname: `${domains[0]}.${z.zone}`, zone: z.zone, name: z.name, meta: z, result: { state: "unavailable", codes: [], details: [], reason: `Odrzucono strefę przed sprawdzeniem: ${reason}` } }); }
   } else rows.push({ k: "Domena", v: "Nie podano domeny — sprawdzono tylko adres IP." });
   const listedChecks = checks.filter(c => c.result.state === "listed");
@@ -3570,6 +3570,7 @@ async function addVerifiedExploits(facts: Facts): Promise<void> {
       push({ source: "referencje CVE", label: exploitRefLabel(r), url: r });
     }
     const edbDdgPromise = jinaText(`https://html.duckduckgo.com/html/?q=${encodeURIComponent(`site:exploit-db.com/exploits "${id}"`)}`, 4500).catch(() => null);
+    const ghDdgPromise = jinaText(`https://html.duckduckgo.com/html/?q=${encodeURIComponent(`site:github.com "${id}" exploit`)}`, 4500).catch(() => null);
     const msfDdgPromise = jinaText(`https://html.duckduckgo.com/html/?q=${encodeURIComponent(`site:rapid7.com/db/modules "${id}"`)}`, 4500).catch(() => null);
     const [advResp, repoResp, osvResp, msfPaths] = await Promise.all([
       getJson(`https://api.github.com/advisories?cve_id=${encodeURIComponent(id)}`, { headers: ghHeaders }).catch(() => null),
@@ -3598,6 +3599,27 @@ async function addVerifiedExploits(facts: Facts): Promise<void> {
         }
         push({ source: "GitHub PoC", label: item.full_name || item.html_url, url: linkUrl, note: `${linkNote}${cveHit ? "" : " · bez CVE w nazwie/opisie — sprawdź ręcznie"}`, versionMatch: versionHit });
         pushedRepos++;
+      }
+    }
+    if (![...byUrl.values()].some(l => l.source.startsWith("GitHub PoC"))) {
+      const ghDdgText = await ghDdgPromise;
+      if (ghDdgText) {
+        const seenGh = new Set<string>();
+        for (const m of ghDdgText.matchAll(/\[([^\]]{3,140})\]\(https:\/\/duckduckgo\.com\/l\/\?uddg=([^&)\s]+)[^)]*\)/g)) {
+          let decoded = ""; try { decoded = decodeURIComponent(m[2]); } catch { continue; }
+          const mm = decoded.match(/https:\/\/github\.com\/([^/]+)\/([^/]+)\/blob\/[^/]+\/(.+)$/);
+          if (!mm) continue;
+          const file = (mm[3].split("/").pop() || "").toLowerCase();
+          const slugRe = new RegExp(`${id.slice(4)}|${id.toLowerCase().replace(/-/g, "_")}`, "i");
+          if (!/(poc|exploit|payload|shellcode|rce|inject|bypass|shell)/.test(file) && !slugRe.test(decoded)) continue;
+          const win = ghDdgText.slice(m.index || 0, (m.index || 0) + 500);
+          if (!win.includes(id) && !slugRe.test(decoded)) continue;
+          const direct = `https://github.com/${mm[1]}/${mm[2]}/blob/${decoded.split("/blob/")[1]}`;
+          if (seenGh.has(direct)) continue;
+          seenGh.add(direct);
+          push({ source: "GitHub PoC (DDG)", label: `${mm[1]}/${mm[2]}/${mm[3].split("/").pop()}`, url: direct, note: "plik PoC z wyszukiwarki (DDG)", versionMatch: exploitVersionMatch(facts, `${m[1]} ${decoded}`) });
+          if (seenGh.size >= 3) break;
+        }
       }
     }
     for (const ref of osvResp?.references || []) {
@@ -3661,7 +3683,12 @@ async function addVerifiedExploits(facts: Facts): Promise<void> {
         await mapLimit(cands, 4, async path => {
           checkedPaths.add(path);
           const rawContent = await getText(`https://raw.githubusercontent.com/rapid7/metasploit-framework/master/${path}`).catch(() => null);
-          if (rawContent && (rawContent.includes(id) || rawContent.includes(idPart) || rawContent.toLowerCase().includes(cveSlug))) pushMsfModule(path, viaTitle);
+          let confirmed = !!rawContent && (rawContent.includes(id) || rawContent.includes(idPart) || rawContent.toLowerCase().includes(cveSlug));
+          if (!confirmed) {
+            const docPath = path.replace(/^modules\/exploits\//, "documentation/modules/exploit/").replace(/^modules\/auxiliary\//, "documentation/modules/auxiliary/").replace(/\.rb$/, ".md");
+            if (docPath !== path) { const docContent = await getText(`https://raw.githubusercontent.com/rapid7/metasploit-framework/master/${docPath}`).catch(() => null); confirmed = !!docContent && (docContent.includes(id) || docContent.includes(idPart) || docContent.toLowerCase().includes(cveSlug)); }
+          }
+          if (confirmed) pushMsfModule(path, viaTitle);
           return null;
         });
       };
@@ -3998,6 +4025,7 @@ async function addDomainIntel(hostname: string, facts: Facts, out: Card[]): Prom
       facts.nameservers = ns;
       facts.dnsProvider = detectDnsProvider(ns);
     }
+    if (type === "CNAME" && records.length) facts.mainCname = records.map((a: any) => String(a.data || "").replace(/\.$/, "")).filter(Boolean).join(", ");
   }
   if (noData.length) dnsRows.push({ k: "Brak rekordu", v: `${noData.join(", ")} · odpowiedź NOERROR (brak danych tego typu)` });
   if (unavailable.length) dnsRows.push({ k: "Brak odpowiedzi", v: `${unavailable.join(", ")} · resolver nie zwrócił odpowiedzi` });
@@ -4289,6 +4317,7 @@ async function addEmailSecurityIntel(hostname: string, facts: Facts, out: Card[]
   const dkimFound = foundDkim.some(r => !r.revoked);
   const hasDmarcEnforcement = dmarcUsable && /^(reject|quarantine)$/i.test(dmarcPolicy) && dmarcTag("t") !== "y";
   facts.dmarcTestMode = !!dmarc && dmarcUsable && dmarcTag("t") === "y";
+  facts.dmarcSp = dmarcTag("sp") || undefined;
   facts.dmarcInherited = dmarcInherited;
   facts.emailSecurity = (!dnsReadable(txt) || !dnsReadable(dmarcResp)) ? "Niepełne dane DNS" : (!dmarcUsable || !spf) ? "Wymaga poprawy" : (!hasDmarcEnforcement || !dkimFound || !mtaSts || !mtaPolicy || mtaPolicyIssues.length > 0 || !spfAll || spfQualifier === "+") ? "Częściowa ochrona" : "Podstawowe mechanizmy wykryte";
   if ((dnsReadable(dmarcResp) && !dmarc) || (dmarc && /^(none|brak)/i.test(dmarcPolicy))) addRisk(facts, dmarc ? "DMARC none" : "DMARC brak");
@@ -6506,7 +6535,7 @@ function buildPriorities(f: Facts): Card | null {
   else if (f.cookieIssues?.length) add("medium", "Problemy z flagami cookies", f.cookieIssues.slice(0, 8).join("\n"), "Popraw atrybuty Secure/HttpOnly/SameSite i prefiksy cookie.");
   const riskyMethods = (f.httpMethods || []).filter(m => ["PUT", "DELETE", "TRACE", "CONNECT"].includes(m));
   if (riskyMethods.length) add("high", "Ryzykowne metody HTTP", riskyMethods.join(", "), "Wyłącz nieużywane metody na serwerze/proxy i sprawdź kontrolę dostępu. Burp Suite: w Repeaterze wyślij OPTIONS/TRACE/PUT na spokojny endpoint i porównaj statusy z GET.");
-  if ((f.dmarcPolicy && /^(none|brak)/i.test(f.dmarcPolicy)) || f.dmarcTestMode) add("medium", "DMARC nie egzekwuje polityki", `Polityka: ${f.dmarcPolicy}${f.dmarcTestMode ? " · tryb testowy t=y (nie egzekwuje)" : ""}${f.dmarcInherited ? " · rekord z domeny organizacyjnej" : ""}`, "Krok po kroku: 1) sprawdź raporty DMARC (rua) i popraw SPF/DKIM, 2) ustaw p=quarantine i obserwuj ruch, 3) docelowo p=reject; tryb testowy t=y wyłącz po analizie.");
+  if ((f.dmarcPolicy && /^(none|brak)/i.test(f.dmarcPolicy)) || f.dmarcTestMode) add("medium", "DMARC nie egzekwuje polityki", `Polityka: ${f.dmarcPolicy}${f.dmarcTestMode ? " · tryb testowy t=y (nie egzekwuje)" : ""}${f.dmarcInherited ? " · rekord z domeny organizacyjnej" : ""}${f.dmarcSp ? ` · sp=${f.dmarcSp}` : ""}`, "Krok po kroku: 1) sprawdź raporty DMARC (rua) i popraw SPF/DKIM, 2) ustaw p=quarantine i obserwuj ruch, 3) docelowo p=reject; tryb testowy t=y wyłącz po analizie.");
   if (f.spfPolicy && /^\+/.test(f.spfPolicy)) add("medium", "Permisywny SPF (+all)", "SPF kończy się mechanizmem +all", "Zmień na -all lub ~all i zweryfikuj wszystkie legalne źródła poczty.");
   if ((f.spfLookupCount || 0) > 10) add("medium", "SPF przekracza limit DNS", `${f.spfLookupCount} zapytań w odczytanym drzewie (limit 10)`, "Zredukuj liczbę mechanizmów include/redirect, aby uniknąć permerror i utraty dostarczalności.");
   if ((f.certExpired || 0) > 0) add("high", "Wygasłe certyfikaty w CT", `${f.certExpired} wygasłych certyfikatów`, "Sprawdź, czy wygasły certyfikat jest nadal używany przez usługę; odśwież łańcuch TLS.");
@@ -6539,6 +6568,7 @@ function buildPriorities(f: Facts): Card | null {
   if (f.dnssecOk === false) add("low", "Brak potwierdzenia DNSSEC (AD)", "Resolver nie potwierdził podpisu DNSSEC dla domeny.", "Podpisz strefę DNSSEC albo sprawdź delegację/DS w rejestrze; zweryfikuj samodzielnie: dig +dnssec <domena> SOA.");
   try { if (f.httpFinalUrl && f.hostname && new URL(f.httpFinalUrl).hostname !== f.hostname.toLowerCase()) add("low", "Przekierowanie na inny host", `Cel kończy na ${new URL(f.httpFinalUrl).hostname} zamiast ${f.hostname} (${f.httpFinalUrl})`, "Potwierdź, czy to oczekiwana migracja/CDN; jeśli nieoczekiwane — zweryfikuj DNS/hosting i reguły przekierowań."); } catch {}
   if (f.dnssecOk === false) add("low", "Brak potwierdzenia DNSSEC (AD)", "Resolver nie potwierdził podpisu DNSSEC dla domeny.", "Podpisz strefę DNSSEC albo sprawdź delegację/DS w rejestrze; zweryfikuj samodzielnie: dig +dnssec <domena> SOA.");
+  if (f.mainCname) add("low", "Cel za CNAME", `Nazwa celu jest aliasem CNAME → ${f.mainCname}`, "Zweryfikuj własność i usługi docelowego hosta (OSINT/reverse IP); porzucony CNAME to ryzyko przejęcia subdomeny.");
   if (!items.length) return null;
   items.sort((a, b) => SEVERITY_RANK[a.severity] - SEVERITY_RANK[b.severity] || a.label.localeCompare(b.label));
   const labelMap: Record<Priority["severity"], string> = {
@@ -6893,6 +6923,8 @@ function buildAttackSurface(f: Facts): Card | null {
   if ((f.spfLookupCount || 0) > 10) dns.push("SPF w praktyce: powyżej 10 lookupów DNS odbiorcy zwracają błąd sprawdzania (permerror) i SPF przestaje działać — uprość rekord (mniej include/redirect).");
   if (f.dnssecOk === false) dns.push("DNSSEC w praktyce: brak potwierdzenia AD u resolvera — sprawdzaj delegację (DS u rejestratora) i łańcuch zaufania; bez DNSSEC odpowiedzi DNS są słabiej chronione przed podmianą po drodze.");
   if (f.mxRecords?.length) dns.push("MX w praktyce: kolejność priorytetów decyduje, który serwer odbiera pocztę przy awarii głównego — zapomniane/tanie hosty MX bywają celem przejęcia subdomeny albo cichego przechowywania poczty.");
+  if (f.mainCname) dns.push(`CNAME celu: ${f.mainCname} — cel wskazuje inną nazwę (hosting/CDN); własność i usługi docelowego hosta zweryfikuj osobno (OSINT/reverse IP).`);
+  if (f.dmarcSp) dns.push(`DMARC sp=: polityka dla subdomen tego hosta to ${f.dmarcSp} (z rekordu DMARC) — sprawdź spójność z p= dla domeny głównej.`);
   if (dns.length) add("DNS, subdomeny i TLS", dns.join("\n"));
 
   const vulns: string[] = [];
@@ -7117,6 +7149,7 @@ function buildAttackSurface(f: Facts): Card | null {
     if (f.httpRedirects?.length) ev.push(`Łańcuch przekierowań HTTP: ${f.httpRedirects.join(" → ")} — zapisz: curl -sI http://<host>/ (Location per hop)`);
     { const dbEvPorts = (f.openPorts || []).filter(p9 => [3306, 5432, 6379, 27017, 9200, 1433, 1521, 5984, 9042, 8086, 7474].includes(p9)); const dbVers = (f.portDetails || []).filter(p9 => dbEvPorts.includes(p9.port) && p9.version).map(p9 => `${p9.port}: ${p9.product || p9.service} ${p9.version}`); if (dbEvPorts.length) ev.push(`Bazy danych na publicznych portach: ${dbEvPorts.join(", ")}${dbVers.length ? ` · wersje z bannera: ${dbVers.join("; ")} (porównaj z progami CVE)` : ""} — zapisz: banner/wersja per port (nmap -sV) i czy wymagają uwierzytelnienia`); }
     if (!f.dmarcPolicy || /^(none|brak)/i.test(f.dmarcPolicy) || f.dmarcTestMode) ev.push(`DMARC (${f.dmarcTestMode ? "tryb testowy t=y" : f.dmarcPolicy || "brak"}) — zapisz: dig +short TXT _dmarc.${f.baseDomain || f.hostname || "<domena>"}`);
+    if (f.mainCname) ev.push(`CNAME celu: ${f.mainCname} — zapisz: dig +short CNAME <host>`);
     if (ev.length) add("🧾 Dowody (evidence) — kluczowe obserwacje", ev.map(line => `• ${line}`).join("\n") + "\nZałącz zrzuty/odpowiedzi z kart źródłowych jako dowody w raporcie końcowym.");
   }
   {
@@ -7164,6 +7197,7 @@ function buildAttackSurface(f: Facts): Card | null {
   if (f.pageInfo?.sourceMaps?.length) kill.push("Source mapy: pobierz z HTTP history i przeszukaj źródła (gitleaks) przed testem funkcjonalnym. Dowód: lista sekretów/endpointów z mapy.");
   if (f.httpRedirects?.length) kill.push("Łańcuch przekierowań: przejdź każdy hop (curl -sI) i potwierdź cel końcowy. Dowód: lista 301/302 z nagłówkami Location.");
   if ((f.openPorts || []).some(p9 => [3306, 5432, 6379, 27017, 9200, 1433, 1521, 5984, 9042, 8086, 7474].includes(p9))) kill.push("Bazy danych na publicznych portach: najpierw ustal wersję i czy wymagają hasła (banner + logowanie własnym kontem testowym). Dowód: wersja z nmap -sV i wynik próby połączenia bez danych.");
+  if (f.mainCname) kill.push(`CNAME celu prowadzi do ${f.mainCname}: sprawdź własność i usługę docelową (dangling/hosting) przed testami hosta. Dowód: dig +short CNAME <host>.`);
   if (kill.length) add("🎯 Kolejność działań pentestera (od największego wpływu)", kill.map((line, idx) => `${idx + 1}. ${line}`).join("\n"));
   {
     const arsenal: string[] = [];
@@ -7244,6 +7278,7 @@ function buildAttackSurface(f: Facts): Card | null {
   if (f.dnssecOk === false) next.push("Podpisz strefę DNSSEC albo sprawdź delegację/DS u rejestratora (dig +dnssec).");
   if (f.httpRedirects?.length) next.push("Przejdź łańcuch przekierowań krok po kroku (curl -sI) i potwierdź cel końcowy każdego hopa.");
   if ((f.openPorts || []).some(p9 => [3306, 5432, 6379, 27017, 9200, 1433, 1521, 5984, 9042, 8086, 7474].includes(p9))) next.push("Dla każdej otwartej bazy ustal wersję (nmap -sV) i czy wymaga hasła; wynik zapisz jako dowód przed dalszymi testami.");
+  if (f.mainCname) next.push("Sprawdź docelowy host z CNAME celu pod kątem własności/usługi (dig +short CNAME).");
   if (next.length) add("Szybkie testy / next steps", "Zacznij od góry listy (największy wpływ). Każdy punkt to jeden konkretny test do wykonania na celu:\n" + next.join("\n"));
 
   return rows.length > 1 ? { title: "🗺️ Attack surface — dla pentestera", rows } : null;
