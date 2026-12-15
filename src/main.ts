@@ -3001,30 +3001,28 @@ const DNSBL_IP_ZONES: DnsblZone[] = [
   { zone: "b.barracudacentral.org", name: "Barracuda", category: "reputacja poczty", severity: "high", removal: "https://www.barracudacentral.org/rbl/removal-request" },
   { zone: "dnsbl-1.uceprotect.net", name: "UCEPROTECT L1", category: "pojedynczy adres / spam", severity: "medium", removal: "https://www.uceprotect.net/en/rblcheck.php" },
   { zone: "psbl.surriel.com", name: "PSBL", category: "spam / botnet", severity: "medium", removal: "https://psbl.org/remove" },
-  { zone: "all.s5h.net", name: "S5H", category: "spam / nadużycia", severity: "low", removal: "https://www.s5h.net/remove" },
+  { zone: "all.s5h.net", name: "S5H", category: "spam / nadużycia", severity: "low" },
   { zone: "dnsbl.dronebl.org", name: "DroneBL", category: "otwarte proxy / botnet / brute force", severity: "high", removal: "https://dronebl.org/lookup" },
   { zone: "rbl.efnetrbl.org", name: "EFnet RBL", category: "proxy / IRC / nadużycia", severity: "medium", removal: "https://rbl.efnetrbl.org/" },
   { zone: "bl.mailspike.net", name: "Mailspike", category: "reputacja poczty", severity: "medium", removal: "https://mailspike.org/removal.html" },
   { zone: "ips.backscatterer.org", name: "Backscatterer", category: "backscatter / błędne odbicia", severity: "low", removal: "https://www.backscatterer.org/?target=removal" },
   { zone: "dnsbl.spfbl.net", name: "SPFBL", category: "SPF / reputacja poczty", severity: "medium", removal: "https://spfbl.net/en/removal/" },
-  { zone: "ubl.lashback.com", name: "Lashback UBL", category: "wypisana poczta masowa", severity: "low", removal: "https://www.lashback.com/blacklist-removal/" },
+  { zone: "ubl.lashback.com", name: "Lashback UBL", category: "wypisana poczta masowa", severity: "low" },
   { zone: "bl.blocklist.de", name: "Blocklist.de", category: "ataki / brute force / spam", severity: "high", removal: "https://www.blocklist.de/en/requestremove.html" },
-  { zone: "rbl.interserver.net", name: "InterServer RBL", category: "spam / nadużycia", severity: "medium", removal: "https://www.interserver.net/rbl/" },
-  { zone: "dnsbl.justspam.org", name: "JustSpam", category: "spam / reputacja poczty", severity: "low", removal: "https://www.justspam.org/remove" },
-  { zone: "truncate.gbudb.net", name: "GBUdb Truncate", category: "reputacja / spam", severity: "low", removal: "https://www.gbudb.com/" },
-  { zone: "bl.nordspam.com", name: "NordSpam BL", category: "spam / reputacja", severity: "low", removal: "https://www.nordspam.com/removal.html" },
+  { zone: "rbl.interserver.net", name: "InterServer RBL", category: "spam / nadużycia", severity: "medium" },
+  { zone: "dnsbl.justspam.org", name: "JustSpam", category: "spam / reputacja poczty", severity: "low" },
+  { zone: "bl.nordspam.com", name: "NordSpam BL", category: "spam / reputacja", severity: "low" },
   { zone: "rbl.abuse.ro", name: "Abuse.ro RBL", category: "nadużycia / spam", severity: "medium", removal: "https://rbl.abuse.ro/" },
 ];
 const DNSBL_DOMAIN_ZONES: DnsblZone[] = [
   { zone: "dbl.spamhaus.org", name: "Spamhaus DBL", category: "spam / phishing / malware / botnet", severity: "critical", removal: "https://www.spamhaus.org/domain-reputation/" },
   { zone: "multi.surbl.org", name: "SURBL", category: "spam / phishing / malware / zhackowana strona", severity: "high", removal: "https://www.surbl.org/surbl-analysis" },
-  { zone: "black.uribl.com", name: "URIBL", category: "URI w treści spamu", severity: "high", removal: "https://www.uribl.com/removal.shtml" },
+  { zone: "black.uribl.com", name: "URIBL", category: "URI w treści spamu", severity: "high" },
   { zone: "dbl.spameatingmonkey.net", name: "SpamEatingMonkey DBL", category: "reputacja domeny", severity: "medium", removal: "https://www.spameatingmonkey.net/remove" },
   { zone: "uribl.spameatingmonkey.net", name: "SpamEatingMonkey URIBL", category: "URI w treści spamu", severity: "medium", removal: "https://www.spameatingmonkey.net/remove" },
   { zone: "dnsbl.spamrats.com", name: "SpamRats DBL", category: "spam / reputacja domeny", severity: "medium", removal: "https://www.spamrats.com/removal.php" },
   { zone: "rhsbl.ryms.net", name: "RYMS RHSBL", category: "reputacja domeny / poczta", severity: "low", removal: "http://ryms.net/?page=removal" },
-  { zone: "uribl.abuse.ro", name: "Abuse.ro URIBL", category: "URI w treści spamu", severity: "medium", removal: "https://uribl.abuse.ro/" },
-  { zone: "dbl.nordspam.com", name: "NordSpam DBL", category: "reputacja domeny", severity: "low", removal: "https://www.nordspam.com/removal.html" },
+  { zone: "dbl.nordspam.com", name: "NordSpam DBL", category: "reputacja domeny", severity: "low" },
 ];
 const DNSBL_SEVERITY_WEIGHT: Record<DnsblZone["severity"], number> = { critical: 30, high: 20, medium: 10, low: 5 };
 type DnsblResult = { state: "listed" | "clear" | "unavailable"; codes: string[]; details: string[]; resolver?: string; ttl?: number; response?: string; reason?: string };
@@ -3081,14 +3079,9 @@ function dnsblCodeMeaning(zone: string, code: string): string {
     return meanings[code] || "wpis Abuse.ro RBL; sprawdź kod na stronie listy";
   }
   if (zone === "dnsbl.justspam.org" && code === "127.0.0.2") return "adres zgłoszony jako źródło spamu";
-  if (zone === "truncate.gbudb.net" && code === "127.0.0.2") return "adres o bardzo niskiej reputacji w GBUdb";
   if (zone === "bl.nordspam.com" && code === "127.0.0.2") return "adres na NordSpam Blocklist";
   if (zone === "dnsbl.spamrats.com" && code === "127.0.0.2") return "domena zgłoszona jako źródło spamu";
   if (zone === "rhsbl.ryms.net" && /^127\.0\.0\.\d+$/.test(code)) return "domena o złej reputacji pocztowej (RYMS RHSBL)";
-  if (zone === "uribl.abuse.ro") {
-    const meanings: Record<string, string> = { "127.0.0.2": "domena w treści spamu", "127.0.0.3": "domena phishingowa / malware", "127.0.0.4": "domena w kampanii botnetowej" };
-    return meanings[code] || "domena na URIBL Abuse.ro";
-  }
   if (zone === "dbl.nordspam.com" && code === "127.0.0.2") return "domena na NordSpam Domain Blocklist";
   if (zone === "bl.spamcop.net" && /^127\.0\.0\.2$/.test(code)) return "adres zgłoszony jako źródło spamu (SpamCop)";
   if (zone === "dnsbl-1.uceprotect.net" && /^127\.0\.0\.\d+$/.test(code)) return "UCEPROTECT Level 1 — adres na liście spamu/nadużyć";
@@ -3104,16 +3097,11 @@ function dnsblCodeMeaning(zone: string, code: string): string {
   if (zone === "ubl.lashback.com" && /^127\.0\.0\.\d+$/.test(code)) return "adres na Lashback UBL (wypisana poczta masowa)";
   if (zone === "rbl.interserver.net" && /^127\.0\.0\.\d+$/.test(code)) return "adres na liście InterServer — spam lub nadużycia";
   if (zone === "dnsbl.justspam.org" && /^127\.0\.0\.\d+$/.test(code)) return "adres zgłoszony jako źródło spamu (JustSpam)";
-  if (zone === "truncate.gbudb.net" && /^127\.0\.0\.\d+$/.test(code)) return "adres o bardzo niskiej reputacji w GBUdb";
   if (zone === "bl.nordspam.com" && /^127\.0\.0\.\d+$/.test(code)) return "adres na NordSpam Blocklist";
   if (zone === "dbl.spameatingmonkey.net" && /^127\.0\.0\.\d+$/.test(code)) return "domena na SpamEatingMonkey DBL";
   if (zone === "uribl.spameatingmonkey.net" && /^127\.0\.0\.\d+$/.test(code)) return "domena/URI w treści spamu (SpamEatingMonkey URIBL)";
   if (zone === "dnsbl.spamrats.com" && /^127\.0\.0\.\d+$/.test(code)) return "domena zgłoszona w SpamRats";
   if (zone === "rhsbl.ryms.net" && /^127\.0\.0\.\d+$/.test(code)) return "domena o złej reputacji pocztowej (RYMS RHSBL)";
-  if (zone === "uribl.abuse.ro") {
-    const meanings: Record<string, string> = { "127.0.0.2": "domena w treści spamu", "127.0.0.3": "domena phishingowa / malware", "127.0.0.4": "domena w kampanii botnetowej" };
-    return meanings[code] || "domena na URIBL Abuse.ro";
-  }
   if (zone === "dbl.nordspam.com" && /^127\.0\.0\.\d+$/.test(code)) return "domena na NordSpam Domain Blocklist";
   if (code === "127.0.0.2") return "adres/domena znajduje się na tej liście";
   if (/^127\.255\.255\./.test(code)) return "specjalny kod błędu DNSBL — nie interpretuj go jako wpisu";
@@ -3162,6 +3150,17 @@ async function addDnsblIntel(ip: string, hostname: string | undefined, facts: Fa
   const rows: Row[] = [];
   const checks: DnsblCheck[] = [];
   rows.push({ k: "Sprawdzany cel", v: `${ip}${hostname ? ` · ${hostname}` : ""}` });
+  const rejectedZones: string[] = [];
+  const evaluateZoneTrust = async (z: DnsblZone, kind: "IP" | "Domena"): Promise<string | null> => {
+    const nsResp = await doh(z.zone, "NS").catch(() => null);
+    if (!nsResp) return `${z.zone}: brak odpowiedzi NS (strefa niedostępna)`;
+    if (Number(nsResp.Status) === 3) return `${z.zone}: strefa nie istnieje (NXDOMAIN) — lista nieaktywna`;
+    const controlQ = kind === "IP" ? `8.8.8.8.${z.zone}` : `${randomLabel()}.${z.zone}`;
+    const ctrl = await checkDnsbl(controlQ, z.zone);
+    if (ctrl.state === "listed") return `${z.zone}: zwraca wpis także dla zapytania kontrolnego (wildcard/martwa lista)`;
+    if (ctrl.state === "unavailable") return `${z.zone}: zapytanie kontrolne niedostępne (${ctrl.reason || "brak odpowiedzi"})`;
+    return null;
+  };
   if (!ip.includes(":")) {
     const octets = ip.split(".").map(Number);
     const valid = octets.length === 4 && octets.every(n => Number.isInteger(n) && n >= 0 && n <= 255);
@@ -3170,7 +3169,10 @@ async function addDnsblIntel(ip: string, hostname: string | undefined, facts: Fa
     else if (special) rows.push({ k: "IP", v: "ℹ️ Adres prywatny, specjalny lub testowy — reputacja publicznych DNSBL nie ma tu miarodajnego zastosowania." });
     else {
       const reversed = ip.split(".").reverse().join(".");
-      const results = await mapLimit(DNSBL_IP_ZONES, 10, async z => ({ z, r: await checkDnsbl(`${reversed}.${z.zone}`, z.zone) }));
+      const ipTrust = await mapLimit(DNSBL_IP_ZONES, 10, async z => ({ z, reason: await evaluateZoneTrust(z, "IP") }));
+      const trustedIpZones = ipTrust.filter(x => !x.reason).map(x => x.z);
+      for (const { z, reason } of ipTrust) if (reason) { rejectedZones.push(reason); checks.push({ target: ip, kind: "IP", qname: `${reversed}.${z.zone}`, zone: z.zone, name: z.name, meta: z, result: { state: "unavailable", codes: [], details: [], reason: `Odrzucono strefę przed sprawdzeniem: ${reason}` } }); }
+      const results = await mapLimit(trustedIpZones, 10, async z => ({ z, r: await checkDnsbl(`${reversed}.${z.zone}`, z.zone) }));
       for (const { z, r } of results) checks.push({ target: ip, kind: "IP", qname: `${reversed}.${z.zone}`, zone: z.zone, name: z.name, meta: z, result: r });
     }
   } else {
@@ -3180,10 +3182,13 @@ async function addDnsblIntel(ip: string, hostname: string | undefined, facts: Fa
     const host = hostname.toLowerCase().replace(/\.$/, "");
     const base = baseDomainOf(host);
     const domains = uniq([host, base]);
+    const domTrust = await mapLimit(DNSBL_DOMAIN_ZONES, 8, async z => ({ z, reason: await evaluateZoneTrust(z, "Domena") }));
+    const trustedDomainZones = domTrust.filter(x => !x.reason).map(x => x.z);
     for (const domain of domains) {
-      const results = await mapLimit(DNSBL_DOMAIN_ZONES, 8, async z => ({ z, r: await checkDnsbl(`${domain}.${z.zone}`, z.zone) }));
+      const results = await mapLimit(trustedDomainZones, 8, async z => ({ z, r: await checkDnsbl(`${domain}.${z.zone}`, z.zone) }));
       for (const { z, r } of results) checks.push({ target: domain, kind: "Domena", qname: `${domain}.${z.zone}`, zone: z.zone, name: z.name, meta: z, result: r });
     }
+    for (const { z, reason } of domTrust) if (reason) { rejectedZones.push(reason); checks.push({ target: domains[0], kind: "Domena", qname: `${domains[0]}.${z.zone}`, zone: z.zone, name: z.name, meta: z, result: { state: "unavailable", codes: [], details: [], reason: `Odrzucono strefę przed sprawdzeniem: ${reason}` } }); }
   } else rows.push({ k: "Domena", v: "Nie podano domeny — sprawdzono tylko adres IP." });
   const listedChecks = checks.filter(c => c.result.state === "listed");
   const unavailable = checks.filter(c => c.result.state === "unavailable").length;
@@ -3213,6 +3218,7 @@ async function addDnsblIntel(ip: string, hostname: string | undefined, facts: Fa
     .map(([cat, e]) => `${e.listed ? "🔴" : "✅"} ${cat}: ${e.listed}/${e.total}`);
   if (catRows.length) rows.push({ k: "Listy wg kategorii", v: `${catRows.join("\n")}\nKategorie zawierają zarówno listy IP, jak i domenowe; „wpis” oznacza odpowiedź listy, nie potwierdzone nadużycie.` });
   rows.splice(1, 0, { k: "Sprawdzono", v: `${checks.length} zapytań · ${new Intl.DateTimeFormat("pl-PL", { dateStyle: "medium", timeStyle: "short" }).format(new Date())}` });
+  if (rejectedZones.length) rows.push({ k: "Weryfikacja stref (kontrola)", v: `Odrzucono ${rejectedZones.length} stref jako niewiarygodne — nie wpływają na wynik:\n${rejectedZones.join("\n")}` });
   if (listed.length) rows.push({ k: "Wpisy — priorytet", v: listed.join("\n") });
   facts.dnsblListedDetails = listedChecks.map(c => ({
     target: c.target, kind: c.kind, name: c.name, zone: c.zone, severity: c.meta.severity,
@@ -6433,7 +6439,8 @@ function buildPriorities(f: Facts): Card | null {
     const detailLines = (f.dnsblListedDetails || []).slice(0, 8).map(d => `${d.kind} ${d.target} — ${d.name}${d.codes.length ? ` (kody: ${d.codes.join(", ")}${d.meanings.length ? ` — ${d.meanings.join("; ")}` : ""})` : ""}`);
     const detail = detailLines.length ? detailLines.join("\n") : `${f.dnsblListed.length} list: ${f.dnsblListed.slice(0, 8).join(", ")}`;
     const delistLinks = uniq((f.dnsblListedDetails || []).map(d => { const z = [...DNSBL_IP_ZONES, ...DNSBL_DOMAIN_ZONES].find(z2 => z2.zone === d.zone); return z?.removal ? `${esc(d.name)}: ${linkHtml(z.removal, "delista")}` : null; }).filter(Boolean) as string[]).slice(0, 6);
-    add("high", "Obecność na blacklistach", `${detail}${f.dnsblScore !== undefined ? `\nIndeks DNSBL: ${f.dnsblScore}/100` : ""}`, f.dnsblAdvice?.length ? f.dnsblAdvice.slice(0, 4).join(" ") : "Sprawdź reputację nadawcy i skrzynki; po naprawie przyczyny złóż wniosek o usunięcie.", delistLinks.length ? `<br>🧹 <b>Linki delisty:</b> ${delistLinks.join(" · ")}` : undefined);
+    const dnsblSev: Priority["severity"] = (f.dnsblListedDetails || []).some(d => d.severity === "critical") ? "critical" : (f.dnsblListedDetails || []).some(d => d.severity === "high") ? "high" : (f.dnsblListedDetails || []).some(d => d.severity === "medium") ? "medium" : "low";
+    add(dnsblSev, "Obecność na blacklistach", `${detail}${f.dnsblScore !== undefined ? `\nIndeks DNSBL: ${f.dnsblScore}/100` : ""}`, f.dnsblAdvice?.length ? f.dnsblAdvice.slice(0, 4).join(" ") : "Sprawdź reputację nadawcy i skrzynki; po naprawie przyczyny złóż wniosek o usunięcie.", delistLinks.length ? `<br>🧹 <b>Linki delisty:</b> ${delistLinks.join(" · ")}` : undefined);
   }
   else if ((f.dnsblScore || 0) >= 30) add("medium", "Wysoki indeks DNSBL", `${f.dnsblScore}/100 mimo braku wpisów w zwróconym zestawie`, "Niektóre listy blokują publiczne resolvery — zweryfikuj reputację przez własny resolver lub panel operatora.");
   if (f.corsIssues?.length) add("high", "Problemy CORS", f.corsIssues.slice(0, 6).join("\n"), "Ogranicz Access-Control-Allow-Origin do zaufanych źródeł; nie łącz wildcard z credentials. Burp Suite: w Repeaterze zmień Origin na obcy host i sprawdź, czy odpowiedź zwraca ACAO/ACAC — to potwierdza podatność.");
