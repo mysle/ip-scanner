@@ -3155,7 +3155,7 @@ async function addDnsblIntel(ip: string, hostname: string | undefined, facts: Fa
     const nsResp = await doh(z.zone, "NS").catch(() => null);
     if (!nsResp) return `${z.zone}: brak odpowiedzi NS (strefa niedostępna)`;
     if (Number(nsResp.Status) === 3) return `${z.zone}: strefa nie istnieje (NXDOMAIN) — lista nieaktywna`;
-    const controlQ = kind === "IP" ? `8.8.8.8.${z.zone}` : `${randomLabel()}.${z.zone}`;
+    const controlQ = kind === "IP" ? `7.113.0.203.${z.zone}` : `${randomLabel()}.${z.zone}`; // TEST-NET 203.0.113.7 (odwrócony) — adres dokumentacyjny, nie bywa listowany jako zrodlo spamu/resolver
     const ctrl = await checkDnsbl(controlQ, z.zone);
     if (ctrl.state === "listed") return `${z.zone}: zwraca wpis także dla zapytania kontrolnego (wildcard/martwa lista)`;
     if (ctrl.state === "unavailable") return `${z.zone}: zapytanie kontrolne niedostępne (${ctrl.reason || "brak odpowiedzi"})`;
