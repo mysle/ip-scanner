@@ -7145,8 +7145,8 @@ function buildAttackSurface(f: Facts): Card | null {
     if (f.hostname || f.baseDomain) toolLine("subfinder + httpx", "aktywne subdomeny i żywej usługi vs pasywne CT (tylko w RoE)", `subfinder -d ${baseA} -silent | httpx -silent -title -status-code -tech-detect`, "żywe hosty z tytułami i technologiami do kolejki testów");
     if (f.cveDetails?.length) {
       const ids = f.cveDetails.slice(0, 3).map(c => c.id);
-      const nucleiPart = (f.httpFinalUrl || f.webUrls?.length) ? ` · nuclei -id ${ids.map(x => x.toLowerCase()).join(",")} -u ${originA}` : "";
-      toolLine("searchsploit / msfconsole / nuclei", "exploity do CVE z sekcji Podatności (najpierw wersja, potem check/PoC)", `searchsploit ${ids[0]} · msfconsole: search cve:${cveNumber(ids[0])}${nucleiPart}`, "output searchsploit/msf + wynik check lub odpowiedź Repeatera");
+      const nucleiPart = (f.httpFinalUrl || f.webUrls?.length) ? ids.map(x => ` · nuclei -id ${x.toLowerCase()} -u ${originA}`).join("") : "";
+      toolLine("searchsploit / msfconsole / nuclei", "exploity do CVE z sekcji Podatności — nuclei uruchamiaj osobno per CVE (zestaw kilku ID bywa wyłączany przez .nuclei-ignore)", `searchsploit ${ids[0]} · msfconsole: search cve:${cveNumber(ids[0])}${nucleiPart}`, "output searchsploit/msf + wynik check lub odpowiedź Repeatera");
     }
     if (f.pageInfo?.sourceMaps?.length || f.htmlSecrets?.length) toolLine("gitleaks / trufflehog", "sekrety w pobranych plikach JS/source mapach (po pobraniu przez Burp)", `gitleaks detect --source <katalog-z-pobranej-aplikacji>`, "trafienia sekretów (zredagowane) + plan rotacji");
     if (f.pageInfo?.endpoints?.length || f.pageInfo?.forms) toolLine("ffuf (SecLists)", "odkrywanie treści na ujawnionych endpointach — niski rate, tylko w RoE", `ffuf -u ${originA}/FUZZ -w /usr/share/seclists/Discovery/Web-Content/common.txt -mc 200,204,301,302,403 -t 20`, "nieoczekiwane ścieżki/statusy do weryfikacji w Burpie");
