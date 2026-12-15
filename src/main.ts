@@ -3662,9 +3662,15 @@ function msfUseHint(url: string, target?: string): string {
   const action = mod.startsWith("exploit/") ? " ; check" : mod.startsWith("auxiliary/") ? " ; run" : "";
   return mod ? ` · msfconsole: use ${esc(mod)}${target ? ` ; set RHOSTS ${esc(target)}` : ""}${action}` : "";
 }
-/** Czy URL to bezpośrednio pobieralny exploit (strona exploitu EDB, plik Packet Storm, plik GitHub blob) — nie advisory/blog/dokumentacja/wyszukiwarka. */
+/** Czy URL to bezpośrednio pobieralny exploit (strona exploitu EDB, plik Packet Storm, plik GitHub blob o nazwie typowej dla PoC/exploita lub z numerem CVE) — nie advisory/blog/dokumentacja/wyszukiwarka/korzeń repozytorium. */
 function isDirectExploitRef(r: string): boolean {
-  return /exploit-db\.com\/exploits\/\d+/.test(r) || /packetstorm(?:security\.com|\.news)\/files\/\d+\//.test(r) || (/github\.com\/[^/\s]+\/[^/\s]+\/blob\//.test(r) && !/advisories|topics|search|issues|pulls|commit/.test(r));
+  if (/exploit-db\.com\/exploits\/\d+/.test(r)) return true;
+  if (/packetstorm(?:security\.com|\.news)\/files\/\d+\//.test(r)) return true;
+  const gh = r.match(/github\.com\/[^/\s]+\/[^/\s]+\/blob\/[^/]+\/(.+)$/);
+  if (!gh || /advisories|topics|search|issues|pulls|commit/.test(r)) return false;
+  const rest = gh[1];
+  const file = (rest.split("/").pop() || "").toLowerCase();
+  return /(poc|exploit|payload|shellcode|rce|inject|bypass|shell)/.test(file) || /\d{4}[-_]\d{4,}/.test(rest);
 }
 /** Link do pobrania pliku exploita: GitHub blob -> raw.githubusercontent (bezpośrednie pobranie), inne URL bez zmian. */
 function exploitDownloadHref(url: string): string {
@@ -6696,8 +6702,6 @@ function buildAttackSurface(f: Facts): Card | null {
     vulns.push(`CVE (top ${Math.min(top.length, 20)}):\n${top.slice(0, 20).map(c => { const hasPoc = (c.refs || []).some(r => isDirectExploitRef(r)) || (f.exploitPoCs?.[c.id.toUpperCase()]?.length || 0) > 0; return `${esc(c.id)}${c.kev ? ` 🔥KEV${c.kevDue ? `(due ${esc(c.kevDue.slice(0, 10))})` : ""}` : ""}${c.cvss ? ` · CVSS ${c.cvss}` : ""}${c.severity ? ` (${c.severity})` : ""}${c.epss !== undefined ? ` · EPSS ${(c.epss * 100).toFixed(1)}%${c.percentile !== undefined ? ` (p${(c.percentile * 100).toFixed(0)})` : ""}` : ""}${c.cwe ? ` · ${cweLinkHtml(c.cwe)}` : ""}${c.published ? ` · ${esc(c.published.slice(0, 10))} (wiek ${cveAge(c.published)})` : ""} · PoC: ${hasPoc ? "TAK (zweryfikowany poniżej)" : "brak bezpośredniego PoC"}${c.title ? ` · ${esc(c.title.slice(0, 120))}` : ""}`; }).join("\n")}`);
     const descLines = top.slice(0, 5).filter(c => c.description).map(c => `${esc(c.id)}: ${esc((c.description || "").slice(0, 220))}`);
     if (descLines.length) vulns.push(`\n📝 Opisy CVE (skrót, NVD/CIRCL):\n${descLines.join("\n")}`);
-    const pocRefs = top.flatMap(c => (c.refs || []).filter(isDirectExploitRef).map(r => ({ cve: c.id, url: r }))).filter((r, idx, arr) => arr.findIndex(x => x.url.replace(/^https?:\/\//i, "").replace(/^www\./i, "").replace(/\/$/, "").toLowerCase() === r.url.replace(/^https?:\/\//i, "").replace(/^www\./i, "").replace(/\/$/, "").toLowerCase()) === idx).slice(0, 4);
-    if (pocRefs.length) vulns.push(`\n🧩 PoC wskazane w referencjach CVE (wyłącznie linki do pobrania exploitów):\n${pocRefs.map(r => { let label = r.url; try { const u = new URL(r.url); if (u.hostname.includes("github.com")) { const segs = u.pathname.split("/").filter(Boolean); label = segs.length >= 5 ? `${segs[0]}/${segs[1]}/${segs[segs.length - 1]}` : u.pathname; } else if (u.hostname.includes("exploit-db")) label = `Exploit-DB #${u.pathname.split("/").pop()}`; else if (u.hostname.includes("rapid7")) label = u.pathname.replace("/db/modules/", ""); else if (u.hostname.includes("packetstorm")) label = `Packet Storm ${u.pathname.split("/")[2] || ""}`.trim(); else label = u.hostname; } catch {} return `${esc(r.cve)} → ${linkHtml(exploitDownloadHref(r.url), label)}${r.url.includes("github.com") ? " (pobierz plik)" : ""}`; }).join("\n")}`);
     const classify = (c: CveMeta) => { const sv = (c.severity || "").toUpperCase(); if (sv.includes("CRIT") || (c.cvss || 0) >= 9) return "critical"; if (sv.includes("HIGH") || (c.cvss || 0) >= 7) return "high"; if (sv.includes("MED") || (c.cvss || 0) >= 4) return "medium"; if (sv.includes("LOW")) return "low"; return "info"; };
     const dist = ["critical", "high", "medium", "low", "info"].map(lvl => ({ lvl, n: top.filter(c => classify(c) === lvl).length })).filter(d => d.n);
     if (dist.length) vulns.push(`\n📊 Rozkład severity (top ${Math.min(top.length, 20)} CVE): ${dist.map(d => `${d.lvl}: ${d.n}`).join(" · ")}`);
