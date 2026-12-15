@@ -1061,7 +1061,8 @@ function buildCardElement(c: Card): HTMLElement {
     card.innerHTML = `<h3>${esc(c.title)}</h3>` + c.rows.map(r => `<div class="map">${r.v}</div>`).join("");
   } else {
     card.innerHTML = `<h3>${esc(c.title)}</h3>` + c.rows.map(r => {
-      const cls = c.title.includes("Attack surface") ? (/Burp|Arsenał|Playbook|Komendy terminalowe/i.test(r.k) ? " row-tool" : /Podatności|exploit/i.test(r.k) ? " row-vuln" : /Podsumowanie|Inwentarz|Dowody|Kolejność|Rekomendacje|Metodologia/i.test(r.k) ? " row-head" : /DNS|subdomen|TLS/i.test(r.k) ? " row-dns" : /OSINT|reputac|BGP|RPKI|Peering/i.test(r.k) ? " row-osint" : "") : "";
+      const isPlainRow = /^(📋 Podsumowanie wykonawcze|🗂️ Inwentarz celu|DNS, subdomeny i TLS|Podatności i exploity)/.test(r.k);
+      const cls = c.title.includes("Attack surface") ? (isPlainRow ? " row-plain" : /Burp|Arsenał|Playbook|Komendy terminalowe/i.test(r.k) ? " row-tool" : /Podatności|exploit/i.test(r.k) ? " row-vuln" : /Podsumowanie|Inwentarz|Dowody|Kolejność|Rekomendacje|Metodologia/i.test(r.k) ? " row-head" : /DNS|subdomen|TLS/i.test(r.k) ? " row-dns" : /OSINT|reputac|BGP|RPKI|Peering/i.test(r.k) ? " row-osint" : "") : "";
       return `<div class="row${cls}"><span class="key">${esc(r.k)}</span><span class="val">${r.html ? r.v : esc(r.v)}</span></div>`;
     }).join("");
   }
