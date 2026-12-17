@@ -78,6 +78,11 @@ type Facts = {
   emailProviders?: string[]; saasServices?: string[];
   tlsLatest?: { issuer?: string; commonName?: string; notBefore?: string; notAfter?: string; names?: string[] };
   cpeCves?: Record<string, string[]>; cpeCveCount?: number;
+  /** CVE z CIRCL dopasowane tylko po vendor/produkcie (bez potwierdzenia wersji) — nie mieszaj z cpeCves. */
+  productCves?: Record<string, string[]>;
+  /** Wyniki OSV.dev dla pakietów open-source (npm/PyPI/Packagist/RubyGems/Maven) z wersją. */
+  osvFindings?: Array<{ name: string; version: string; ecosystem: string; pkg: string; id: string; aliases: string[]; cves: string[]; summary?: string; severity?: string; fixed?: string[]; refs?: Array<{ type?: string; url: string }>; published?: string; modified?: string }>;
+  osvChecked?: number;
   kevCves?: string[];
   exploitPoCs?: Record<string, ExploitLink[]>;
   /** Zweryfikowane linki do gotowych exploitów/PoC dopasowane do konkretnej aplikacji i wersji (klucz: "nazwa wersja"). */
@@ -133,6 +138,8 @@ type Facts = {
   scanDelta?: string; scanNewKev?: string[]; scanScoreDelta?: number;
   dnsblScore?: number;
   urlscanScans?: number; urlscanTech?: string[]; urlscanServers?: string[]; urlscanHosts?: string[];
+  /** Porty niestandardowe zaobserwowane w historycznych URL-ach URLScan (wskazówka, nie potwierdzenie otwartego portu). */
+  urlscanPorts?: Array<{ port: number; scheme: string; count: number }>;
   greynoise?: { classification?: string; name?: string; noise?: boolean; riot?: boolean; lastSeen?: string; link?: string };
   kevFeedCount?: number;
   _countryVotes?: Record<string, number>;
@@ -1834,6 +1841,23 @@ async function addUrlscanIntel(hostname: string | undefined, ip: string, facts: 
       if (!techs.has(key)) techs.set(key, { name, version, category: cats || "URLScan · Wappalyzer", source: "URLScan.io · Wappalyzer" });
     }
   }
+  // Porty niestandardowe z historycznych URL-i (wynik skanu, list.urls, task.url) — cenna wskazówka dla pentestera.
+  const portMap = new Map<string, { port: number; scheme: string; count: number }>();
+  const noteUrlPort = (raw: string) => {
+    try {
+      const u = new URL(raw);
+      const p = Number(u.port);
+      if (!Number.isFinite(p) || p < 1 || p > 65535) return;
+      const scheme = u.protocol.replace(":", "").toLowerCase() || "tcp";
+      const key = `${p}/${scheme}`;
+      const prev = portMap.get(key);
+      if (prev) prev.count++;
+      else portMap.set(key, { port: p, scheme, count: 1 });
+    } catch {}
+  };
+  for (const u of listUrls) noteUrlPort(u);
+  for (const r of recent) noteUrlPort(asStr(r?.task?.url) || "");
+  facts.urlscanPorts = Array.from(portMap.values()).sort((a, b) => b.count - a.count || a.port - b.port);
   for (const t of techs.values()) addTech(facts, { name: t.name, version: t.version, category: t.category, source: t.source });
   facts.urlscanTech = Array.from(techs.values()).map(t => `${t.name}${t.version ? ` ${t.version}` : ""}`);
   const base = facts.baseDomain || (hostname ? baseDomainOf(hostname) : "");
@@ -1850,6 +1874,9 @@ async function addUrlscanIntel(hostname: string | undefined, ip: string, facts: 
   rows.push({ k: "Statusy HTTP w historii", v: fmtTop(statuses) || "—" });
   rows.push({ k: "Domeny / hosty widziane w skanach", v: `W domenie celu (${hostsIn.length}): ${hostsIn.slice(0, 30).join(", ") || "—"}\nWszystkie (${listDomains.size}): ${Array.from(listDomains).slice(0, 40).join(", ") || "—"}` });
   rows.push({ k: "Adresy IP widziane w skanach", v: fmtTop(ips, 20) || "—" });
+  if (facts.urlscanPorts?.length) {
+    rows.push({ k: "🔌 Porty niestandardowe w historycznych URL-ach (URLScan)", v: `${facts.urlscanPorts.slice(0, 25).map(p => `${p.port}/${p.scheme} (${p.count}×)`).join(" · ")}\nTo wskazówka z historycznych zasobów (np. panel na :8443, API na :8080) — sprawdź aktualną dostępność nmap -sV -p ${facts.urlscanPorts.slice(0, 10).map(p => p.port).join(",")} ${hostname || ip} i nie zakładaj, że port nadal jest otwarty.` });
+  }
   rows.push({ k: "Kraje / issuery TLS", v: [fmtTop(countries, 10), fmtTop(issuers, 10)].filter(Boolean).join("\n") || "—" });
   if (techs.size) {
     rows.push({ k: "🧩 Technologie (Wappalyzer z URLScan — nazwa, wersja, kategoria)", v: Array.from(techs.values()).map(t => `• ${t.name}${t.version ? ` ${t.version}` : ""}${t.category ? ` — ${t.category}` : ""}`).join("\n") });
@@ -4803,6 +4830,114 @@ function exploitMatrixHtml(f: Facts, limit = 12): string {
   });
   return lines.join("<br>");
 }
+/** Playbook per CVE: wykryta aplikacja/wersja → bezpośrednie pobrania exploita → wyszukiwarki → krok po kroku w Burpie → dowód. */
+function cveExploitPlaybookHtml(f: Facts): string {
+  const metas = f.cveDetails || [];
+  const osvByCve = new Map<string, NonNullable<Facts["osvFindings"]>>();
+  for (const o of f.osvFindings || []) {
+    for (const c of o.cves || []) {
+      const k = c.toUpperCase();
+      osvByCve.set(k, [...(osvByCve.get(k) || []), o]);
+    }
+  }
+  const ids = uniq([
+    ...metas.map(m => m.id.toUpperCase()),
+    ...(f.kevCves || []).map(x => x.toUpperCase()),
+    ...Array.from(osvByCve.keys()),
+  ]).slice(0, 8);
+  if (!ids.length) return "";
+  const host = f.hostname || f.ip || "<cel>";
+  const apps: Array<{ name: string; version: string }> = [];
+  const seenApps = new Set<string>();
+  const pushApp = (name: string, version: string) => {
+    if (!name || !version) return;
+    const k = `${name} ${version}`.toLowerCase();
+    if (seenApps.has(k)) return;
+    seenApps.add(k);
+    apps.push({ name, version });
+  };
+  for (const t of f.technologies || []) if (t.name && t.version) pushApp(t.name, t.version);
+  for (const cpe of f.cpes || []) { const p = parseCpe(cpe); if (p?.version) pushApp(p.product.replace(/_/g, " "), p.version); }
+  const blocks: string[] = [];
+  for (const id of ids) {
+    const meta = metas.find(m => m.id.toUpperCase() === id);
+    const osv = osvByCve.get(id) || [];
+    const matched: string[] = [];
+    for (const t of apps) {
+      const tech = { name: t.name, version: t.version, source: "fingerprint" } as Tech;
+      if (techCveIds(f, tech).includes(id)) matched.push(`${t.name} ${t.version}`);
+    }
+    for (const o of osv) matched.push(`${o.name} ${o.version} (${o.ecosystem}:${o.pkg})`);
+    for (const [cpe, list] of Object.entries(f.productCves || {})) {
+      if (!list.map(x => x.toUpperCase()).includes(id)) continue;
+      const p = parseCpe(cpe);
+      if (p) matched.push(`${p.product.replace(/_/g, " ")} ${p.version} (CIRCL — dopasowanie produktu, bez potwierdzenia wersji)`);
+    }
+    const uniqMatched = uniq(matched);
+    const downloads: string[] = [];
+    const seenUrl = new Set<string>();
+    const addDl = (l: ExploitLink, prefix = "") => {
+      if (downloads.length >= 6 || seenUrl.has(l.url)) return;
+      seenUrl.add(l.url);
+      downloads.push(`${prefix}${linkHtml(exploitDownloadHref(l.url), `⤓ ${l.label}`)} <span class="muted">(${esc(l.source)}${l.versionMatch ? " · 🎯 wersja" : ""})</span>${msfUseHint(l.url, host)}`);
+    };
+    for (const l of f.exploitPoCs?.[id] || []) addDl(l);
+    for (const t of apps) if (matched.includes(`${t.name} ${t.version}`)) {
+      const key = `${t.name} ${t.version}`.toLowerCase();
+      for (const l of f.versionExploits?.[key] || []) addDl(l);
+    }
+    const fixed = uniq(osv.flatMap(o => o.fixed || []));
+    const osvRefs: Array<{ type?: string; url: string }> = [];
+    const seenRef = new Set<string>();
+    for (const o of osv) for (const r of o.refs || []) if (!seenRef.has(r.url)) { seenRef.add(r.url); osvRefs.push(r); }
+    const badges = [
+      meta?.kev ? `🔥 KEV${meta.kevDue ? ` (łatka do ${meta.kevDue.slice(0, 10)})` : ""}` : "",
+      meta?.kevRansomware ? `ransomware: ${meta.kevRansomware}` : "",
+      meta?.cvss !== undefined ? `CVSS ${meta.cvss}${meta.severity ? ` ${meta.severity}` : ""}` : "",
+      meta?.epss !== undefined ? `EPSS ${(meta.epss * 100).toFixed(2)}%` : "",
+      meta?.cwe ? `${meta.cwe}` : "",
+      meta?.published ? `publikacja ${meta.published.slice(0, 10)}` : "",
+    ].filter(Boolean);
+    let block = `<b>${esc(id)}</b>${badges.length ? ` — ${esc(badges.join(" · "))}` : ""}`;
+    if (meta?.title) block += `<br>&nbsp;&nbsp;📝 <b>Opis:</b> ${esc(meta.title)}`;
+    else if (osv.length) block += `<br>&nbsp;&nbsp;📝 <b>Opis:</b> ${esc(osv[0].summary || osv[0].id)}`;
+    const longDesc = (meta?.description || "").replace(/\s+/g, " ").trim();
+    if (longDesc && longDesc.length > (meta?.title || "").length + 40) block += `<br>&nbsp;&nbsp;📖 <b>Szczegóły:</b> ${esc(longDesc.slice(0, 420))}${longDesc.length > 420 ? " …" : ""}`;
+    if (uniqMatched.length) block += `<br>&nbsp;&nbsp;🎯 <b>Dotyczy wykrytej aplikacji/wersji:</b> ${esc(uniqMatched.slice(0, 6).join(" · "))}`;
+    else block += `<br>&nbsp;&nbsp;🎯 <b>Dopasowanie do wersji:</b> brak bezpośredniego mapowania na wykryty komponent w tej sesji — sprawdź opis CVE, CPE i wersję na żywo.`;
+    if (fixed.length) block += `<br>&nbsp;&nbsp;🩹 <b>Wersje z poprawką (OSV.dev):</b> ${esc(fixed.join(", "))} — jeśli wykryta wersja jest niższa, aktualizacja zamyka temat.`;
+    if (meta?.affected?.length) block += `<br>&nbsp;&nbsp;📐 <b>Podatne zakresy (NVD/CPE):</b> ${esc(meta.affected.slice(0, 2).join(" | ").slice(0, 260))}`;
+    if (downloads.length) block += `<br>&nbsp;&nbsp;✅ <b>Pobierz / otwórz zweryfikowany exploit/PoC:</b> ${downloads.join(" · ")}`;
+    else block += `<br>&nbsp;&nbsp;⚠️ <b>Brak zweryfikowanego bezpośredniego linku PoC w tym biegu</b> — użyj wyszukiwarek poniżej; wynik wyszukiwarki nie jest potwierdzonym exploitem, zweryfikuj kod i wersję.`;
+    block += `<br>&nbsp;&nbsp;🔎 <b>Wyszukiwarki payloadów:</b> ${cveSearchLinksHtml(id)}`;
+    const firstDl = (f.exploitPoCs?.[id] || [])[0];
+    const burpTip = firstDl
+      ? burpTipFor(firstDl, `${meta?.title || ""} ${(meta?.description || "").slice(0, 300)}`)
+      : "Repeater: najpierw potwierdź wersję (nagłówek/plik), potem odtwórz żądanie z PoC 1:1; parametr z payloadem w Intruderze tylko z małą listą; ruch msfconsole przez proxy Burpa.";
+    block += `<br>&nbsp;&nbsp;🧰 <b>Burp:</b> ${esc(burpTip)}`;
+    block += `<br>&nbsp;&nbsp;📋 <b>Krok po kroku:</b> 1) Potwierdź wersję aplikacji (nmap -sV/whatweb/plik readme) — banner to hipoteza. 2) Otwórz bezpośredni link PoC powyżej i przeczytaj warunki wstępne (auth, konfiguracja, wpływ na cel). 3) Najpierw test nieinwazyjny: <code>nmap --script vuln</code>/check modułu MSF/nuclei (jeśli szablon istnieje) lub żądanie w Repeaterze zgodne z PoC. 4) Pełny exploit uruchom najpierw na kopii/labie; na produkcji tylko w granicach RoE. 5) Zapisz dowód: żądanie + odpowiedź + czas + konto testowe + komendę terminala.`;
+    if (osv.length) {
+      const idsTxt = uniq(osv.map(o => `${o.id} (${o.ecosystem}:${o.pkg})`)).slice(0, 4).join(" · ");
+      block += `<br>&nbsp;&nbsp;📦 <b>OSV.dev:</b> ${esc(idsTxt)}${osvRefs.length ? ` · referencje: ${osvRefs.slice(0, 4).map(r => linkHtml(r.url, r.type || "advisory/patch")).join(" · ")}` : ""}`;
+    }
+    blocks.push(block);
+  }
+  const intro = `Dla każdego CVE (max 8) poniżej: opis, dopasowanie do wykrytej aplikacji/wersji, bezpośrednie pobrania zweryfikowanych PoC/exploitów (Exploit-DB, GitHub PoC, moduły MSF, Rapid7), wyszukiwarki payloadów, użycie w Burpie i konkretna kolejność testu. Linki ⤓ prowadzą do pobrania payloadu; 🔎 to wyszukiwarki (nie potwierdzony exploit). Najpierw potwierdź wersję, potem testuj nieinwazyjnie, pełny PoC tylko w RoE/labie.`;
+  return `${esc(intro)}<br><br>${blocks.join("<br><br>")}`;
+}
+/** Zwięzła lista podatności pakietów open-source z OSV.dev (CVE/GHSA, wersja, poprawka, referencje). */
+function osvFindingsHtml(f: Facts): string {
+  const findings = (f.osvFindings || []).slice(0, 24);
+  if (!findings.length) {
+    if (!(f.osvChecked || 0)) return "";
+    return `Sprawdzono ${f.osvChecked} pakietów open-source w OSV.dev — brak znanych podatności dla tych wersji (to nie dowód braku podatności; potwierdź wersję i sprawdź NVD/CIRCL).`;
+  }
+  const lines = findings.map(o => {
+    const refs = (o.refs || []).slice(0, 3).map(r => linkHtml(r.url, r.type || "źródło")).join(" · ");
+    return `<b>${esc(o.id)}</b>${o.aliases.length ? ` (${esc(o.aliases.slice(0, 5).join(", "))})` : ""} — <b>${esc(o.name)} ${esc(o.version)}</b> <span class="muted">(${esc(o.ecosystem)}:${esc(o.pkg)})</span>${o.severity ? ` · ${esc(o.severity)}` : ""}${o.fixed?.length ? ` · poprawka: ${esc(o.fixed.join(", "))}` : ""}<br>&nbsp;&nbsp;${esc((o.summary || "brak opisu").slice(0, 220))}${refs ? `<br>&nbsp;&nbsp;🔗 ${refs}` : ""}`;
+  });
+  return `<i>OSV.dev: sprawdzono ${f.osvChecked || 0} pakietów, znaleziono ${f.osvFindings?.length || 0} podatności. Mapowanie technologia→pakiet jest heurystyczne — potwierdź wersję i przeczytaj zakres podatności.</i><br>${lines.join("<br>")}`;
+}
 /** Praktyczny przewodnik konfiguracji Burp Suite pod ten cel: project/scope/proxy/sesja/Intruder/Collaborator/Logger++/BApps. */
 function burpSetupGuide(f: Facts): string {
   const host = f.hostname || f.ip || "<cel>";
@@ -7110,6 +7245,175 @@ async function circlByProduct(vendor: string, product: string): Promise<string[]
   }
   return uniq(ids).sort((a, b) => b.localeCompare(a, undefined, { numeric: true })).slice(0, 40);
 }
+/** Heurystyczne mapowanie nazw technologii wykrytych na celu → pakiety OSV.dev (tylko jednoznaczne, popularne biblioteki). */
+const OSV_PACKAGE_MAP: Array<{ names: string[]; ecosystem: string; pkg: string }> = [
+  // npm
+  { names: ["jquery"], ecosystem: "npm", pkg: "jquery" },
+  { names: ["jquery ui"], ecosystem: "npm", pkg: "jquery-ui" },
+  { names: ["jquery validation"], ecosystem: "npm", pkg: "jquery-validation" },
+  { names: ["bootstrap"], ecosystem: "npm", pkg: "bootstrap" },
+  { names: ["react"], ecosystem: "npm", pkg: "react" },
+  { names: ["react-dom"], ecosystem: "npm", pkg: "react-dom" },
+  { names: ["vue.js", "vue"], ecosystem: "npm", pkg: "vue" },
+  { names: ["next.js", "nextjs"], ecosystem: "npm", pkg: "next" },
+  { names: ["nuxt.js", "nuxt"], ecosystem: "npm", pkg: "nuxt" },
+  { names: ["express.js", "express"], ecosystem: "npm", pkg: "express" },
+  { names: ["lodash"], ecosystem: "npm", pkg: "lodash" },
+  { names: ["moment.js", "moment"], ecosystem: "npm", pkg: "moment" },
+  { names: ["handlebars"], ecosystem: "npm", pkg: "handlebars" },
+  { names: ["dompurify"], ecosystem: "npm", pkg: "dompurify" },
+  { names: ["axios"], ecosystem: "npm", pkg: "axios" },
+  { names: ["underscore"], ecosystem: "npm", pkg: "underscore" },
+  { names: ["d3.js", "d3"], ecosystem: "npm", pkg: "d3" },
+  { names: ["chart.js"], ecosystem: "npm", pkg: "chart.js" },
+  { names: ["socket.io"], ecosystem: "npm", pkg: "socket.io" },
+  { names: ["webpack"], ecosystem: "npm", pkg: "webpack" },
+  { names: ["vite"], ecosystem: "npm", pkg: "vite" },
+  { names: ["core-js"], ecosystem: "npm", pkg: "core-js" },
+  { names: ["tinymce"], ecosystem: "npm", pkg: "tinymce" },
+  { names: ["modernizr"], ecosystem: "npm", pkg: "modernizr" },
+  { names: ["select2"], ecosystem: "npm", pkg: "select2" },
+  { names: ["jsonwebtoken"], ecosystem: "npm", pkg: "jsonwebtoken" },
+  { names: ["mongoose"], ecosystem: "npm", pkg: "mongoose" },
+  { names: ["sequelize"], ecosystem: "npm", pkg: "sequelize" },
+  // PyPI
+  { names: ["django"], ecosystem: "PyPI", pkg: "Django" },
+  { names: ["flask"], ecosystem: "PyPI", pkg: "Flask" },
+  { names: ["fastapi"], ecosystem: "PyPI", pkg: "fastapi" },
+  { names: ["starlette"], ecosystem: "PyPI", pkg: "starlette" },
+  { names: ["requests"], ecosystem: "PyPI", pkg: "requests" },
+  { names: ["urllib3"], ecosystem: "PyPI", pkg: "urllib3" },
+  { names: ["jinja2"], ecosystem: "PyPI", pkg: "Jinja2" },
+  { names: ["werkzeug"], ecosystem: "PyPI", pkg: "Werkzeug" },
+  { names: ["pillow"], ecosystem: "PyPI", pkg: "Pillow" },
+  { names: ["numpy"], ecosystem: "PyPI", pkg: "numpy" },
+  { names: ["pandas"], ecosystem: "PyPI", pkg: "pandas" },
+  { names: ["sqlalchemy"], ecosystem: "PyPI", pkg: "SQLAlchemy" },
+  { names: ["celery"], ecosystem: "PyPI", pkg: "celery" },
+  { names: ["scrapy"], ecosystem: "PyPI", pkg: "Scrapy" },
+  { names: ["tornado"], ecosystem: "PyPI", pkg: "tornado" },
+  { names: ["aiohttp"], ecosystem: "PyPI", pkg: "aiohttp" },
+  { names: ["pyyaml"], ecosystem: "PyPI", pkg: "PyYAML" },
+  { names: ["cryptography"], ecosystem: "PyPI", pkg: "cryptography" },
+  { names: ["paramiko"], ecosystem: "PyPI", pkg: "paramiko" },
+  { names: ["gunicorn"], ecosystem: "PyPI", pkg: "gunicorn" },
+  // Packagist (PHP / Composer)
+  { names: ["laravel"], ecosystem: "Packagist", pkg: "laravel/framework" },
+  { names: ["symfony"], ecosystem: "Packagist", pkg: "symfony/symfony" },
+  { names: ["guzzle"], ecosystem: "Packagist", pkg: "guzzlehttp/guzzle" },
+  { names: ["monolog"], ecosystem: "Packagist", pkg: "monolog/monolog" },
+  { names: ["twig"], ecosystem: "Packagist", pkg: "twig/twig" },
+  { names: ["doctrine"], ecosystem: "Packagist", pkg: "doctrine/orm" },
+  { names: ["phpunit"], ecosystem: "Packagist", pkg: "phpunit/phpunit" },
+  { names: ["slim"], ecosystem: "Packagist", pkg: "slim/slim" },
+  { names: ["phpmailer"], ecosystem: "Packagist", pkg: "phpmailer/phpmailer" },
+  { names: ["composer"], ecosystem: "Packagist", pkg: "composer/composer" },
+  // RubyGems
+  { names: ["ruby on rails", "rails"], ecosystem: "RubyGems", pkg: "rails" },
+  { names: ["rack"], ecosystem: "RubyGems", pkg: "rack" },
+  { names: ["nokogiri"], ecosystem: "RubyGems", pkg: "nokogiri" },
+  { names: ["devise"], ecosystem: "RubyGems", pkg: "devise" },
+  { names: ["puma"], ecosystem: "RubyGems", pkg: "puma" },
+  { names: ["sidekiq"], ecosystem: "RubyGems", pkg: "sidekiq" },
+  { names: ["jekyll"], ecosystem: "RubyGems", pkg: "jekyll" },
+  { names: ["sinatra"], ecosystem: "RubyGems", pkg: "sinatra" },
+  { names: ["faraday"], ecosystem: "RubyGems", pkg: "faraday" },
+  { names: ["loofah"], ecosystem: "RubyGems", pkg: "loofah" },
+  // Maven (Java)
+  { names: ["apache tomcat", "tomcat"], ecosystem: "Maven", pkg: "org.apache.tomcat:tomcat-catalina" },
+  { names: ["apache struts", "struts"], ecosystem: "Maven", pkg: "org.apache.struts:struts2-core" },
+  { names: ["log4j", "apache log4j"], ecosystem: "Maven", pkg: "org.apache.logging.log4j:log4j-core" },
+  { names: ["jackson", "jackson-databind"], ecosystem: "Maven", pkg: "com.fasterxml.jackson.core:jackson-databind" },
+];
+function osvPackageForTech(name: string): { ecosystem: string; pkg: string } | null {
+  const n = name.toLowerCase().replace(/\s+/g, " ").trim();
+  for (const m of OSV_PACKAGE_MAP) if (m.names.includes(n)) return { ecosystem: m.ecosystem, pkg: m.pkg };
+  return null;
+}
+function parseOsvSeverity(v: any): string | undefined {
+  const db = asStr(v?.database_specific?.severity);
+  if (db) return db;
+  const first = Array.isArray(v?.severity) ? v.severity.find((s: any) => asStr(s?.score)) : null;
+  if (first) return `${asStr(first.type) || "CVSS"} ${String(asStr(first.score)).slice(0, 100)}`;
+  return undefined;
+}
+/** OSV.dev — darmowe API bez klucza: podatności wersji pakietów open-source (GHSA/PyPA/RustSec/Go/OSS-Fuzz itd.). */
+async function addOsvIntel(facts: Facts, out: Card[]): Promise<void> {
+  facts.osvFindings = [];
+  const queries: Array<{ name: string; version: string; ecosystem: string; pkg: string }> = [];
+  const seen = new Set<string>();
+  for (const t of facts.technologies || []) {
+    if (!t.name || !t.version) continue;
+    const p = osvPackageForTech(t.name);
+    if (!p) continue;
+    const key = `${p.ecosystem}:${p.pkg}@${t.version}`.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    queries.push({ name: t.name, version: t.version, ecosystem: p.ecosystem, pkg: p.pkg });
+  }
+  if (!queries.length) return;
+  const results = await mapLimit(queries.slice(0, 12), 4, async q => {
+    const res = await getJson("https://api.osv.dev/v1/query", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ version: q.version, package: { name: q.pkg, ecosystem: q.ecosystem } }),
+    });
+    return { q, res };
+  });
+  facts.osvChecked = results.filter(r => r.res).length;
+  const findings = facts.osvFindings!;
+  const cveAliases = new Set<string>();
+  const rows: Row[] = [];
+  let answered = 0;
+  for (const { q, res } of results) {
+    if (!res) {
+      rows.push({ k: `${q.name} ${q.version} (${q.ecosystem}:${q.pkg})`, v: `⚠️ OSV.dev nie odpowiedziało (limit/sieć) — sprawdź ręcznie: ${linkHtml(`https://osv.dev/list?q=${encodeURIComponent(`${q.pkg} ${q.version}`)}`, "OSV.dev — szukaj pakietu")}`, html: true });
+      continue;
+    }
+    answered++;
+    const vulns: any[] = Array.isArray(res.vulns) ? res.vulns : [];
+    const lines: string[] = [];
+    for (const v of vulns) {
+      const id = asStr(v?.id);
+      if (!id) continue;
+      const aliases = uniq(((v?.aliases || []) as any[]).map(asStr).filter(Boolean) as string[]);
+      const cves = uniq([id, ...aliases].filter(x => /^CVE-\d{4}-\d+$/i.test(x)).map(x => x.toUpperCase()));
+      for (const c of cves) cveAliases.add(c);
+      const refs: Array<{ type?: string; url: string }> = ((v?.references || []) as any[])
+        .flatMap((r: any) => { const url = asStr(r?.url); return url ? [{ type: asStr(r?.type) || undefined, url }] : []; })
+        .slice(0, 8);
+      const fixed: string[] = [];
+      const allFixed: string[] = [];
+      for (const aff of v?.affected || []) {
+        const pkgName = asStr(aff?.package?.name) || "";
+        const target = pkgName.toLowerCase() === q.pkg.toLowerCase();
+        for (const rg of aff?.ranges || []) {
+          for (const ev of rg?.events || []) {
+            const fx = asStr(ev?.fixed);
+            if (fx) { allFixed.push(fx); if (target) fixed.push(fx); }
+          }
+        }
+      }
+      const fixedList = uniq(fixed.length ? fixed : allFixed).slice(0, 6);
+      const summary = (asStr(v?.summary) || asStr(v?.details)?.replace(/\s+/g, " ") || "").slice(0, 260);
+      const severity = parseOsvSeverity(v);
+      findings.push({
+        name: q.name, version: q.version, ecosystem: q.ecosystem, pkg: q.pkg, id,
+        aliases, cves, summary: summary || undefined, severity, fixed: fixedList,
+        refs: refs.slice(0, 6), published: asStr(v?.published), modified: asStr(v?.modified),
+      });
+      const links = refs.slice(0, 3).map(r => linkHtml(r.url, r.type || "źródło")).join(" · ");
+      lines.push(`• <b>${esc(id)}</b>${aliases.length ? ` (${esc(aliases.slice(0, 6).join(", "))})` : ""}${severity ? ` · ${esc(severity)}` : ""}${fixedList.length ? ` · poprawka: ${esc(fixedList.join(", "))}` : ""}<br>&nbsp;&nbsp;${esc(summary || "brak opisu")}${links ? `<br>&nbsp;&nbsp;🔗 ${links}` : ""}`);
+    }
+    rows.push({ k: `${q.name} ${q.version} → ${q.ecosystem}:${q.pkg}`, v: lines.length ? lines.join("<br>") : `✅ Brak znanych podatności w OSV.dev dla ${q.ecosystem}:${q.pkg}@${q.version}.`, html: true });
+  }
+  if (cveAliases.size) facts.cves = uniq([...(facts.cves || []), ...Array.from(cveAliases)]);
+  const intro: Row = {
+    k: "Co sprawdzono",
+    v: `OSV.dev (Google, darmowe API bez klucza) — ${queries.slice(0, 12).length} pakietów open-source w wykrytych wersjach${results.length > queries.slice(0, 12).length ? ` (pominięto ${results.length - queries.slice(0, 12).length} dalszych — limit zapytań)` : ""}${answered < results.length ? ` · bez odpowiedzi: ${results.length - answered}` : ""}. OSV agreguje GHSA, PyPA, RustSec, Go, OSS-Fuzz i in.; mapowanie technologia→pakiet jest heurystyczne, więc dopasowanie potwierdź na podstawie wersji.${findings.length ? ` Znaleziono ${findings.length} podatności; aliasy CVE dołączono do priorytetyzacji (CVSS/EPSS/KEV/PoC).` : " Brak dopasowań dla sprawdzonych pakietów — to nie dowód braku podatności."}`,
+  };
+  out.push({ title: "📦 OSV.dev — podatności pakietów open-source (npm / PyPI / Packagist / RubyGems / Maven)", rows: [intro, ...rows] });
+}
 async function addCpeCveIntel(facts: Facts, out: Card[]): Promise<void> {
   const targets: Array<{ label: string; match: string }> = [];
   const labels = new Set<string>();
@@ -7152,34 +7456,40 @@ async function addCpeCveIntel(facts: Facts, out: Card[]): Promise<void> {
     const res = await nvdByCpe(t.match);
     let ids = res.ids;
     let fromCircl = false;
-    if (!ids.length && res.error) {
-      const parts = t.match.split(":");
-      const vendor = parts[3] || "";
-      const product = (parts[4] || "").replace(/\\./g, "");
-      if (vendor && product) {
-        ids = await circlByProduct(vendor, product);
-        fromCircl = ids.length > 0;
-      }
+    const parts = t.match.split(":");
+    const vendor = parts[3] || "";
+    const product = (parts[4] || "").replace(/\\./g, "");
+    // CIRCL to fallback produktowy: próbujemy go nie tylko przy błędzie NVD, ale też gdy NVD zwróci 0 wyników
+    // (NVD potrafi nie mieć wpisu dla danej wersji/CPE, a CIRCL nadal zna CVE produktu).
+    if (!ids.length && vendor && product) {
+      const circ = await circlByProduct(vendor, product);
+      if (circ.length) { ids = circ.slice(0, 12); fromCircl = true; }
     }
-    return { t, res, ids, fromCircl };
+    return { t, res, ids, fromCircl, vendor, product };
   });
   const rows: Row[] = [];
   const map: Record<string, string[]> = {};
+  const productMap: Record<string, string[]> = {};
   for (const r of results) {
     if (!r) continue;
-    const { t, res, ids, fromCircl } = r;
-    if (ids.length) {
+    const { t, res, ids, fromCircl, vendor, product } = r;
+    if (fromCircl) {
+      productMap[t.match] = ids;
+      // Do wzbogacenia CVE dodajemy ograniczoną próbkę — pełna lista produktowa może obejmować setki starych CVE.
+      facts.cves = uniq([...(facts.cves || []), ...ids.slice(0, 10)]);
+      rows.push({ k: `${t.label} — CIRCL (produkt, BEZ potwierdzenia wersji)`, v: `NVD ${res.error ? "nie odpowiedziało (limit/błąd)" : "zwróciło 0 wyników dla tej wersji CPE"}; CIRCL zwróciło ${ids.length} CVE dla produktu ${vendor}/${product}. To dopasowanie produktowe — może dotyczyć innych wersji; potwierdź wersję i zakres z opisów CVE. Przykładowe CVE: ${ids.slice(0, 10).join(", ")}${ids.length > 10 ? " …" : ""}` });
+    } else if (ids.length) {
       map[t.match] = ids;
       facts.cves = uniq([...(facts.cves || []), ...ids]);
-      const src = fromCircl ? "CIRCL — dopasowanie produktu, bez potwierdzenia wersji" : `NVD — wersja pasuje do konfiguracji podatności; ${res.total} wyników`;
-      rows.push({ k: t.label, v: `${src}. Przykładowe CVE: ${ids.slice(0, 8).join(", ")}${ids.length > 8 ? " …" : ""}` });
+      rows.push({ k: t.label, v: `NVD — wersja pasuje do konfiguracji podatności; ${res.total} wyników. Przykładowe CVE: ${ids.slice(0, 8).join(", ")}${ids.length > 8 ? " …" : ""}` });
     } else if (res.error) {
       rows.push({ k: t.label, v: "⚠️ NVD nie odpowiedziało (limit zapytań), CIRCL też bez wyników — spróbuj ponownie później" });
     } else {
-      rows.push({ k: t.label, v: "Brak dopasowań w NVD dla podanej wersji. To nie potwierdza, że produkt jest wolny od podatności." });
+      rows.push({ k: t.label, v: "Brak dopasowań w NVD i CIRCL dla podanej wersji/produktu. To nie potwierdza, że produkt jest wolny od podatności." });
     }
   }
   facts.cpeCves = map;
+  facts.productCves = productMap;
   facts.cpeCveCount = uniq(Object.values(map).flat()).length;
   if (facts.cpeCveCount) addRisk(facts, `CPE→CVE×${facts.cpeCveCount}`);
   if (rows.length) out.push({ title: "🎯 CVE dopasowane do aplikacji (CPE→NVD/CIRCL)", rows });
@@ -7543,7 +7853,8 @@ function techSourceFamilies(source: string): string[] {
   const families = parts.map(part => {
     const s = part.toLowerCase();
     if (s.includes("whatweb")) return "WhatWeb";
-    if (s.includes("internetdb")) return "Shodan InternetDB";
+    if (s.includes("urlscan") || s.includes("wappalyzer")) return "URLScan.io";
+    if (s.includes("internetdb") || s.includes("shodan")) return "Shodan InternetDB";
     if (s.includes("cookie")) return "Nazwa cookie";
     if (/^(server|x-|via|alt-svc|banner http)/.test(s)) return "Nagłówki HTTP";
     if (s.startsWith("html")) return "HTML strony";
@@ -7553,6 +7864,19 @@ function techSourceFamilies(source: string): string[] {
     return part;
   }).filter(part => !/^wersja z fingerprintu$/i.test(part));
   return uniq(families);
+}
+/** Komenda potwierdzająca wersję komponentu na żywo (banner / plik / nagłówek) — używana w dowodach i rankingu. */
+function versionConfirmCommand(name: string, hostT: string): string {
+  const n = name.toLowerCase();
+  if (/nginx|apache|httpd|litespeed|caddy|iis|tomcat|openresty/.test(n)) return `nmap -sV -Pn -p 80,443 ${hostT} · curl -skI https://${hostT}/ | grep -iE '^server|x-powered-by' · whatweb https://${hostT}/`;
+  if (/wordpress/.test(n)) return `curl -sk https://${hostT}/wp-includes/version.php 2>/dev/null | head -n 5 · curl -sk https://${hostT}/readme.html | grep -io 'Version [0-9.]*' · curl -sk https://${hostT}/wp-json/ | head -c 400`;
+  if (/drupal|joomla|magento|typo3/.test(n)) return `curl -sk https://${hostT}/CHANGELOG.txt | head -n 5 · curl -sk https://${hostT}/readme.txt | head -n 10 · curl -sk https://${hostT}/core/CHANGELOG.txt | head -n 5`;
+  if (/php/.test(n)) return `curl -skI https://${hostT}/ | grep -i x-powered-by · curl -sk 'https://${hostT}/?=PHPE9568F34-D428-11d2-A769-00AA001ACF42' | head -c 200`;
+  if (/jquery|bootstrap|react|angular|vue|lodash|moment|express|next\.js|nuxt|axios|dompurify/.test(n)) return `curl -sk https://${hostT}/ | grep -ioE '[^"'\\'' ]*(jquery|bootstrap|react|angular|vue|lodash|moment|axios)[^"'\\'' ]*' | head -n 10 · sprawdź plik JS: curl -sk https://${hostT}/<plik.js> | head -n 5`;
+  if (/openssh|openssl/.test(n)) return `openssl s_client -connect ${hostT}:443 -servername ${hostT} </dev/null 2>/dev/null | openssl x509 -noout -issuer -dates · ssh -vvv ${hostT} 2>&1 | grep -i 'remote software version'`;
+  if (/mysql|maria|postgres|mongo|redis|elastic/.test(n)) return `nmap -sV -Pn -p 3306,5432,27017,6379,9200 ${hostT} · sprawdź banner usługi (bez logowania hasłami)`;
+  if (/django|flask|fastapi|rails|laravel|symfony|spring|struts/.test(n)) return `curl -skI https://${hostT}/ | grep -iE 'server|x-powered-by|x-runtime|x-generator|x-debug-token' · curl -sk https://${hostT}/admin/ 2>/dev/null | grep -ioE 'django|laravel|symfony|rails|spring[^<]{0,40}' | head -n 5 · sprawdź pliki CHANGELOG/readme oraz nagłówki błędów`;
+  return `curl -skI https://${hostT}/ | grep -iE 'server|x-powered-by|x-generator|x-aspnet|x-runtime|via' · whatweb https://${hostT}/`;
 }
 function addTechnologiesCard(facts: Facts, out: Card[]): void {
   const wpAssets = [...(facts.pageInfo?.assets || []), ...(facts.pageInfo?.internalLinks || [])];
@@ -7624,6 +7948,21 @@ function addTechnologiesCard(facts: Facts, out: Card[]): void {
     } else withoutVersion.push(group[0].name);
   }
   if (versionedProducts.length) rows.push({ k: "Produkty z wersją (priorytet CVE/EOL)", v: versionedProducts.slice(0, 40).join("\n") + (versionedProducts.length > 40 ? `\n… oraz ${versionedProducts.length - 40} dalszych` : "") });
+  {
+    const proofHost = facts.hostname || facts.ip || "<host>";
+    const evidenceLines: string[] = [];
+    for (const group of Array.from(byName.values()).sort((a, b) => a[0].name.localeCompare(b[0].name))) {
+      const versioned = group.filter(t => t.version);
+      const versions = uniq(versioned.map(t => t.version as string));
+      if (!versions.length) continue;
+      const families = uniq(versioned.flatMap(t => techSourceFamilies(t.source || "")));
+      const confidence = families.length >= 2 ? `wysoka — wersja + ${families.length} niezależne źródła` : "średnia — wersja z jednego źródła, potwierdź na żywo";
+      const proofs = uniq(versioned.map(t => `${t.source || "źródło nieopisane"}${t.version ? ` → ${t.version}` : ""}`)).slice(0, 3);
+      evidenceLines.push(`<b>${esc(group[0].name)} ${esc(versions.join(" / "))}</b> — pewność: ${esc(confidence)}<br>&nbsp;&nbsp;📚 dowód: ${esc(proofs.join(" | ").slice(0, 260))}<br>&nbsp;&nbsp;⌨️ <code>${esc(versionConfirmCommand(group[0].name, proofHost))}</code>`);
+      if (evidenceLines.length >= 20) break;
+    }
+    if (evidenceLines.length) rows.push({ k: "🔎 Dowód wersji i pewność — źródła, poszlaki, komenda potwierdzająca", v: `Wersje poniżej pochodzą z danych pasywnych. Przy ≥2 niezależnych źródłach (np. nagłówek + WhatWeb/HTML/URLScan) pewność jest wysoka; przy jednym źródle najpierw potwierdź wersję, potem dopasowuj CVE/EOL/PoC.<br>${evidenceLines.join("<br>")}`, html: true });
+  }
   if (withoutVersion.length) rows.push({ k: "Produkty bez ujawnionej wersji", v: `${withoutVersion.slice(0, 30).join(", ")}${withoutVersion.length > 30 ? " …" : ""}\nBrak numeru wersji nie oznacza, że produkt jest aktualny. Sprawdź changelog, endoflife.date i CVE dla potwierdzonej wersji.` });
   if (wpPlugins.size || wpThemes.size) {
     const lines = [
@@ -7750,19 +8089,7 @@ function addTechnologiesCard(facts: Facts, out: Card[]): void {
       return { name: tech.name, version: tech.version, score, flags, ids };
     }).sort((a, b) => b.score - a.score || a.name.localeCompare(b.name));
     if (rank.length) rows.push({ k: "🔥 Ranking ryzyka komponentów (EOL + CVE/KEV + gotowe PoC + nieaktualne WP)", v: rank.slice(0, 20).map((r, i) => `${i + 1}. ${r.name}${r.version ? ` ${r.version}` : ""} — wynik ${r.score}\n   ${r.flags.join(" · ") || "brak sygnałów ryzyka w tej sesji (nadal potwierdź wersję)"}`).join("\n") });
-    const confirmLines = rank.slice(0, 15).map(r => {
-      const n = r.name.toLowerCase();
-      const v = r.version || "<wersja>";
-      let cmd = `curl -skI https://${hostT}/ | grep -iE 'server|x-powered-by|x-generator|x-aspnet|x-runtime|via' · whatweb https://${hostT}/`;
-      if (/nginx|apache|httpd|litespeed|caddy|iis|tomcat|openresty/.test(n)) cmd = `nmap -sV -Pn -p 80,443 ${hostT} · curl -skI https://${hostT}/ | grep -iE '^server|x-powered-by' · whatweb https://${hostT}/`;
-      else if (/wordpress/.test(n)) cmd = `curl -sk https://${hostT}/wp-includes/version.php 2>/dev/null | head -n 5 · curl -sk https://${hostT}/readme.html | grep -io 'Version [0-9.]*' · curl -sk https://${hostT}/wp-json/ | head -c 400`;
-      else if (/drupal|joomla|magento|typo3/.test(n)) cmd = `curl -sk https://${hostT}/CHANGELOG.txt | head -n 5 · curl -sk https://${hostT}/readme.txt | head -n 10 · curl -sk https://${hostT}/core/CHANGELOG.txt | head -n 5`;
-      else if (/php/.test(n)) cmd = `curl -skI https://${hostT}/ | grep -i x-powered-by · curl -sk 'https://${hostT}/?=PHPE9568F34-D428-11d2-A769-00AA001ACF42' | head -c 200`;
-      else if (/jquery|bootstrap|react|angular|vue|lodash|moment/.test(n)) cmd = `curl -sk https://${hostT}/ | grep -ioE '[^\"'\\'' ]*(jquery|bootstrap|react|angular|vue|lodash|moment)[^\"'\\'' ]*' | head -n 10 · sprawdź plik JS: curl -sk https://${hostT}/<plik.js> | head -n 5`;
-      else if (/openssh|openssl/.test(n)) cmd = `openssl s_client -connect ${hostT}:443 -servername ${hostT} </dev/null 2>/dev/null | openssl x509 -noout -issuer -dates · ssh -vvv ${hostT} 2>&1 | grep -i 'remote software version'`;
-      else if (/mysql|maria|postgres|mongo|redis|elastic/.test(n)) cmd = `nmap -sV -Pn -p 3306,5432,27017,6379,9200 ${hostT} · sprawdź banner usługi (bez logowania hasłami)`;
-      return `• ${r.name}${r.version ? ` ${r.version}` : ""}: ${cmd}`;
-    });
+    const confirmLines = rank.slice(0, 15).map(r => `• ${r.name}${r.version ? ` ${r.version}` : ""}: ${versionConfirmCommand(r.name, hostT)}`);
     if (confirmLines.length) rows.push({ k: "⌨️ Potwierdzenie wersji per technologia (banner / plik / nagłówek)", v: confirmLines.join("\n") + "\nWersja z bannera to hipoteza — potwierdź ją co najmniej dwoma niezależnymi źródłami, zanim dopasujesz CVE/EOL." });
     const matrix = exploitMatrixHtml(facts, 12);
     if (matrix) rows.push({ k: "🧨 Exploit matrix — komponent/wersja → CVE → gotowe pobrania PoC → wyszukiwarki", v: matrix, html: true });
@@ -8303,6 +8630,14 @@ function buildPriorities(f: Facts): Card | null {
     const matrix = exploitMatrixHtml(f, 12);
     if (matrix) rows.push({ k: "🧨 Exploit matrix — aplikacja/wersja → CVE → pobranie PoC → wyszukiwarki → msfconsole", v: matrix, html: true });
   }
+  {
+    const playbook = cveExploitPlaybookHtml(f);
+    if (playbook) rows.push({ k: "🧨 Playbook exploitów CVE — aplikacja/wersja → pobranie PoC → test w Burpie → dowód", v: playbook, html: true });
+  }
+  {
+    const osv = osvFindingsHtml(f);
+    if (osv) rows.push({ k: "📦 OSV.dev — podatności pakietów open-source wykrytych wersji (npm/PyPI/Packagist/RubyGems/Maven)", v: osv, html: true });
+  }
   rows.push({ k: "🗺️ Plan pracy (kolejność wg wpływu)", v: items.slice(0, 8).map((it, i) => `${i + 1}. [${labelMap[it.severity]}] ${it.label}${it.action ? ` → ${it.action}` : ""}`).join("\n") });
   rows.push({ k: "🧠 Brief operacyjny — co wiemy o celu i od czego zacząć (dla pentestera)", v: attackSurfaceBrief(f) });
   rows.push({ k: "🛣️ Najbardziej obiecujące ścieżki ataku (dane → hipoteza → narzędzie → Burp → dowód)", v: attackPathsHtml(f), html: true });
@@ -8337,6 +8672,8 @@ function freeSourceCoverageLines(f: Facts): string {
   lines.push(line("Technologie / wersje (fingerprint)", (f.technologies?.length || 0) > 0, f.technologies?.length ? `${f.technologies.length} komponentów: ${uniq(f.technologies.map(t => `${t.name}${t.version ? ` ${t.version}` : ""}`)).slice(0, 12).join(", ")}${f.technologies.length > 12 ? " …" : ""}` : "brak wykrytych technologii — sprawdź whatweb/nmap -sV ręcznie"));
   const cveCount = f.cves?.length || 0;
   lines.push(line("CVE (NVD / CIRCL / CVE.org / OSV / GitHub)", cveCount > 0 || (f.cveDetails?.length || 0) > 0, cveCount > 0 ? `${cveCount} CVE${f.kevCves?.length ? ` · ${f.kevCves.length} KEV` : ""}${f.epssMax !== undefined ? ` · max EPSS ${(f.epssMax * 100).toFixed(1)}%` : ""}${Object.keys(f.exploitPoCs || {}).length ? ` · PoC dla ${Object.keys(f.exploitPoCs || {}).length} CVE` : ""}` : "brak dopasowanych CVE (brak CPE/wersji albo API NVD/CIRCL bez odpowiedzi — CPE wymaga wersji)"));
+  lines.push(line("OSV.dev (npm/PyPI/Packagist/RubyGems/Maven)", (f.osvChecked || 0) > 0, (f.osvChecked || 0) > 0 ? `${f.osvChecked} pakietów w wersjach sprawdzonych · podatności: ${f.osvFindings?.length || 0}${f.osvFindings?.length ? ` (${uniq(f.osvFindings.map(x => x.id)).slice(0, 8).join(", ")}${uniq(f.osvFindings.map(x => x.id)).length > 8 ? " …" : ""})` : " — brak dopasowań dla tych wersji"}` : "brak mapowań technologia→pakiet (wersja nieujawniona lub nazwa poza mapą) — sprawdź OSV.dev ręcznie"));
+  if (Object.keys(f.productCves || {}).length) lines.push(line("CIRCL (dopasowanie produktowe bez wersji)", true, `${Object.values(f.productCves || {}).reduce((n, v) => n + v.length, 0)} CVE dla ${Object.keys(f.productCves || {}).length} produktów — lista może obejmować inne wersje; traktuj jako wskazówkę do ręcznej weryfikacji`));
   lines.push(line("CISA KEV (feed JSON)", (f.kevFeedCount || 0) > 0, f.kevFeedCount ? `feed załadowany: ${f.kevFeedCount} CVE${f.kevCves?.length ? ` · dopasowane: ${f.kevCves.join(", ")}` : " · brak dopasowań w wykrytych CVE"}` : "feed niezaładowany (CORS/sieć) — KEV z CIRCL/NVD, jeśli dostępne"));
   lines.push(line("End-of-Life (endoflife.date)", !!(f.eolStatus?.length), f.eolStatus?.length ? `${f.eolStatus.filter(e => !e.supported).length} po EOL z ${f.eolStatus.length} sprawdzonych` : "brak dopasowanych cykli wersji"));
   lines.push(line("BGP / RIPEstat / RDAP", !!(f.asn || f.nameservers?.length || f.rpkiStatus), [f.asn ? `AS${asnNumber(f.asn)}${f.asnName ? ` ${f.asnName}` : ""}` : "", f.nameservers?.length ? `NS: ${f.nameservers.slice(0, 3).join(", ")}` : "", f.dnsblCounts ? `DNSBL ${f.dnsblCounts.listed}/${f.dnsblCounts.total}` : "", f.rpkiStatus ? `RPKI ${f.rpkiStatus}` : ""].filter(Boolean).join(" · ") || "brak danych" ));
@@ -8365,9 +8702,9 @@ function attackSurfaceBrief(f: Facts): string {
     const crit = cves.filter(c => (c.cvss || 0) >= 9 || c.kev).length;
     const withPoc = Object.entries(f.exploitPoCs || {}).filter(([, v]) => v.length).map(([id]) => id);
     const verPoc = Object.values(f.versionExploits || {}).filter(v => v.length).length;
-    lines.push(`• Podatności: ${f.cves?.length || cves.length} CVE · KEV ${f.kevCves?.length || 0} · krytyczne CVSS≥9: ${crit}${f.epssMax !== undefined ? ` · max EPSS ${(f.epssMax * 100).toFixed(1)}% (${f.epssCve || "?"})` : ""}. Zweryfikowane linki PoC: ${withPoc.length ? withPoc.slice(0, 10).join(", ") : "brak w tym biegu"}${verPoc ? ` · exploity dopasowane do wersji: ${verPoc} wersji` : ""}. Kolejność: KEV → CVSS≥9 z PoC → pozostałe CVE z EPSS; najpierw potwierdź wersję, potem odtwórz payload 1:1 w Repeaterze.`);
+    lines.push(`• Podatności: ${f.cves?.length || cves.length} CVE · KEV ${f.kevCves?.length || 0} · krytyczne CVSS≥9: ${crit}${f.epssMax !== undefined ? ` · max EPSS ${(f.epssMax * 100).toFixed(1)}% (${f.epssCve || "?"})` : ""}${f.osvFindings?.length ? ` · OSV.dev: ${f.osvFindings.length} podatności pakietów (${f.osvChecked || 0} sprawdzonych wersji)` : ""}. Zweryfikowane linki PoC: ${withPoc.length ? withPoc.slice(0, 10).join(", ") : "brak w tym biegu"}${verPoc ? ` · exploity dopasowane do wersji: ${verPoc} wersji` : ""}. Kolejność: KEV → CVSS≥9 z PoC → pozostałe CVE z EPSS; najpierw potwierdź wersję, potem odtwórz payload 1:1 w Repeaterze.`);
   } else {
-    lines.push("• Podatności: brak dopasowanych CVE w źródłach pasywnych (często brak CPE/wersji). To nie dowód bezpieczeństwa — potwierdź wersje i sprawdź NVD/CIRCL/EDB ręcznie.");
+    lines.push(`• Podatności: brak dopasowanych CVE w źródłach pasywnych (często brak CPE/wersji)${f.osvFindings?.length ? `; OSV.dev zwróciło jednak ${f.osvFindings.length} podatności pakietów — sprawdź kartę OSV.dev` : ""}. To nie dowód bezpieczeństwa — potwierdź wersje i sprawdź NVD/CIRCL/OSV/EDB ręcznie.`);
   }
   const ports = f.portDetails || [];
   if (ports.length || f.openPorts?.length) {
@@ -8378,6 +8715,7 @@ function attackSurfaceBrief(f: Facts): string {
   } else {
     lines.push("• Ekspozycja sieciowa: brak portów z Shodana/InternetDB — potwierdź nmap -sV na znanych portach (80/443, 22, 3389) i sprawdź, czy host nie jest za CDN/filtrowany.");
   }
+  if (f.urlscanPorts?.length) lines.push(`• Porty z historycznych URL-ów (URLScan): ${f.urlscanPorts.slice(0, 12).map(p => `${p.port}/${p.scheme} (${p.count}×)`).join(", ")}. To ślady starych paneli/API — zweryfikuj aktualną dostępność (nmap -sV -p ${f.urlscanPorts.slice(0, 10).map(p => p.port).join(",")}) i nie zakładaj, że port nadal odpowiada.`);
   const web = [f.httpTitle ? `tytuł „${f.httpTitle}”` : "", f.serverHeader ? `Server: ${f.serverHeader}` : "", f.poweredBy ? `X-Powered-By: ${f.poweredBy}` : "", f.securityScore !== undefined ? `nagłówki bezp.: ${f.securityScore}%` : "", f.httpFinalUrl ? `finalny URL: ${f.httpFinalUrl}` : ""].filter(Boolean);
   if (web.length) lines.push(`• Warstwa web: ${web.join(" · ")}.${f.httpMethods?.length ? ` Metody HTTP: ${f.httpMethods.join(", ")}.` : ""}${f.openAdminPanels?.length ? ` ⚠️ Panele/Logowania: ${f.openAdminPanels.slice(0, 8).join(", ")}.` : ""}${f.pageInfo?.endpoints?.length ? ` Endpointy z JS: ${f.pageInfo.endpoints.length}.` : ""}${f.pageInfo?.forms ? ` Formularze: ${f.pageInfo.forms} (z hasłem: ${f.pageInfo.passwordForms || 0}).` : ""}${f.corsIssues?.length ? ` CORS: ${f.corsIssues.length} problemów.` : ""}${f.htmlSecrets?.length ? ` 🔴 Sekrety w HTML: ${f.htmlSecrets.length}.` : ""} Mapuj w Burpie (Scope → crawl → Site map) i najpierw sprawdź autoryzację oraz sekrety.`);
   const infra = [f.certCount !== undefined ? `CT: ${f.certCount} certów${f.certExpired ? ` (wygasłe: ${f.certExpired})` : ""}` : "", f.takeoverDetails?.length ? `takeover: ${f.takeoverDetails.filter(d => d.state === "confirmed").length} potwierdzonych / ${f.takeoverDetails.filter(d => d.state === "dangling").length} dangling` : "", f.zoneTransfer?.length ? `AXFR: ${f.zoneTransfer.length} rekordów` : "", f.discoveredSubdomains?.length ? `subdomeny: ${f.discoveredSubdomains.length}` : "", f.waybackUrls?.length ? `Wayback: ${f.waybackUrls.length} URL-i` : "", f.urlscanScans !== undefined ? `URLScan: ${f.urlscanScans} skanów` : ""].filter(Boolean);
@@ -9390,6 +9728,7 @@ async function scan(raw: string) {
     const peeringP = facts.asn ? run("PeeringDB", addPeeringDb(facts.asn, facts, cards)) : Promise.resolve();
     const cveP = (async () => {
       await run("CPE→CVE", addCpeCveIntel(facts, cards));
+      await run("OSV.dev — pakiety", addOsvIntel(facts, cards));
       if (facts.cves?.length) await run("Wzbogacanie CVE", addCveEnrichment(facts, cards));
       await run("Exploity dla wersji aplikacji", addVersionExploits(facts));
     })();
