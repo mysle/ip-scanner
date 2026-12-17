@@ -4606,12 +4606,75 @@ async function addVersionExploits(facts: Facts): Promise<void> {
 /** Numer CVE bez prefiksu (np. 2026-29169) — wymagany przez skladnie msfconsole `search cve:<rrrr-nnnn>` (nie `cve:cve-...`). */
 function cveNumber(id: string): string { const m = String(id).match(/CVE-(\d{4}-\d+)/i); return m ? m[1] : id; }
 /** Komenda msfconsole dla linku do modułu MSF (GitHub blob / Rapid7 DB): poprawna skladnia `use exploit/...` (+ set RHOSTS <cel>). */
-function msfUseHint(url: string, target?: string): string {
+function msfUseHint(url: string, target?: string, cveId?: string, techName?: string, techVersion?: string): string {
   const gh = url.match(/metasploit-framework\/blob\/[^/]+\/modules\/(.*)\.rb$/);
   const r7 = url.match(/rapid7\.com\/db\/modules\/((?:exploit|auxiliary)\/[^\s"'&]+?)\/?$/);
   const mod = gh ? gh[1].replace(/^exploits\//, "exploit/") : r7 ? r7[1].replace(/\/$/, "") : "";
   const action = mod.startsWith("exploit/") ? " ; check" : mod.startsWith("auxiliary/") ? " ; run" : "";
-  return mod ? ` · msfconsole: use ${esc(mod)}${target ? ` ; set RHOSTS ${esc(target)}` : ""}${action}` : "";
+  const base = mod ? `msfconsole: use ${esc(mod)}${target ? ` ; set RHOSTS ${esc(target)}` : ""}${action}` : "";
+  // Enhanced: suggest specific modules based on CVE and technology
+  const cveModuleMap: Record<string, string> = {
+    "CVE-2021-44228": "java/jndi_lookup",
+    "CVE-2017-5638": "unix/webapp/tomcat_jsp_upload",
+    "CVE-2020-1938": "ajp/jakarta_coyote_ajp13_bytecode_exec",
+    "CVE-2021-34527": "java/weblogic_rmi_gateway",
+    "CVE-2022-22965": "windows/smb/ms17_010",
+    "CVE-2023-23397": "windows/smb/ms17_010",  // BlueKeep adjacent
+    "CVE-2019-11510": "java/jboss_deserialization",
+    "CVE-2020-10248": "unix/webapp/phpbb_rce",
+    "CVE-2021-3156": "unix/iis/iis_activedirectory",
+    "CVE-2022-22963": "unix/iis/iis_webdav_upload",
+    "CVE-2018-1265": "linux/http/php_file_upload",
+    "CVE-2021-41617": "windows/iis/iis_multiple_vulnerabilities",
+    "CVE-2020-3573": "windows/rdp/ms10_062",
+    "CVE-2019-2725": "linux/http/phpbash",
+    "CVE-2022-0847": "linux/http/drupalgeddon3",
+    "CVE-2017-8779": "windows/http/iis_webdav",
+  };
+  const cveSpecific = cveId && cveModuleMap[cveId.toUpperCase()]
+    ? ` · ${cveModuleMap[cveId.toUpperCase()]}` : "";
+  const techSpecific: Record<string, string> = {
+    "apache": "apache/mod_overflow",
+    "nginx": "nginx/php_file_upload",
+    "iis": "windows/iis/iis_web_server_axis",
+    "php": "unix/php/php_rce",
+    "wordpress": "unix/wordpress/wordpress_phpfile_inclusion",
+    "drupal": "unix/drupal/drupalgeddon",
+    "tomcat": "java/tomcat/tomcat_mbeans",
+    "express": "unix/http/express_rce",
+    "nextjs": "nodejs/node_express_rce",
+  };
+  const techSpecificHint = techName && techSpecific[techName.toLowerCase()]
+    ? ` · ${techSpecific[techName.toLowerCase()]}` : "";
+  return mod ? `${base}${cveSpecific}${techSpecificHint}` : "";
+}
+/** Sugerowane moduły MSF dla listy CVEs na podstawie mapowania CVE→moduł. */
+function msfModuleHints(f: Facts, cveIds: string[]): string {
+  const cveModuleMap: Record<string, string> = {
+    "CVE-2021-44228": "java/jndi_lookup",
+    "CVE-2017-5638": "unix/webapp/tomcat_jsp_upload",
+    "CVE-2020-1938": "ajp/jakarta_coyote_ajp13_bytecode_exec",
+    "CVE-2021-34527": "java/weblogic_rmi_gateway",
+    "CVE-2022-22965": "windows/smb/ms17_010",
+    "CVE-2023-23397": "windows/smb/ms17_010",
+    "CVE-2019-11510": "java/jboss_deserialization",
+    "CVE-2020-10248": "unix/webapp/phpbb_rce",
+    "CVE-2021-3156": "unix/iis/iis_activedirectory",
+    "CVE-2022-22963": "unix/iis/iis_webdav_upload",
+    "CVE-2018-1265": "linux/http/php_file_upload",
+    "CVE-2021-41617": "windows/iis/iis_multiple_vulnerabilities",
+    "CVE-2020-3573": "windows/rdp/ms10_062",
+    "CVE-2019-2725": "linux/http/phpbash",
+    "CVE-2022-0847": "linux/http/drupalgeddon3",
+    "CVE-2017-8779": "windows/http/iis_webdav",
+  };
+  const found: string[] = [];
+  for (const id of cveIds) {
+    const mod = cveModuleMap[id.toUpperCase()];
+    if (mod) found.push(`• ${id}: use ${mod} ; set RHOSTS <cel> ; check`);
+  }
+  if (!found.length) return "brak dopasowań w bazie modułów (sprawdź ręcznie przez searchsploit).";
+  return found.slice(0, 6).join("\n");
 }
 /** Czy URL to bezpośrednio pobieralny exploit (strona exploitu EDB, plik Packet Storm, plik GitHub blob o nazwie typowej dla PoC/exploita lub z numerem CVE) — nie advisory/blog/dokumentacja/wyszukiwarka/korzeń repozytorium. */
 function isDirectExploitRef(r: string): boolean {
@@ -8390,15 +8453,15 @@ function buildPriorities(f: Facts): Card | null {
   if (confirmedTakeover.length) add("critical", "Subdomain takeover — potwierdzony", confirmedTakeover.map(d => `${d.host}${d.service ? ` (${d.service})` : ""}${d.evidence ? ` — ${d.evidence}` : ""}`).join("\n"), "Natychmiast usuń/przekieruj rekord lub odzyskaj zasób w usłudze hostingowej; potwierdź własność domeny.");
   if (dangling.length) add("critical", "Subdomain takeover (kandydaci)", `${dangling.length} nazw z dangling CNAME: ${dangling.slice(0, 12).map(d => `${d.host}${d.service ? ` (${d.service})` : ""}${d.cname ? ` → ${d.cname}` : ""}`).join(", ")}${dangling.length > 12 ? " …" : ""}`, "Sprawdź, czy usługa hostingowa nadal zwalnia nazwę (podana w nawiasie); jeśli tak, przejmij kontrolę u dostawcy lub usuń rekord CNAME.");
   if (f.zoneTransfer?.length) add("critical", "Otwarty transfer strefy (AXFR)", `${f.zoneTransfer.length} rekordów ujawnionych przez serwer DNS`, "Ogranicz AXFR do zaufanych serwerów secondary i przejrzyj ujawnione rekordy.");
-  if (f.kevCves?.length) add("critical", "CISA KEV — aktywnie wykorzystywane CVE", `${f.kevCves.length} CVE aktywnie wykorzystywanych w internecie (CISA KEV) — najwyższy priorytet eksploatacji:\n${f.kevCves.slice(0, 10).map(id => { const m = (f.cveDetails || []).find(c => c.id.toUpperCase() === id.toUpperCase()); return m ? cvePriorityLine(m) : id; }).join("\n")}`, "Traktuj jako eksploatowalne: zaplanuj pilną aktualizację i sprawdź ekspozycję usług. Burp Suite: porównaj fingerprint wersji z exploitami poniżej; w Repeaterze wyślij żądanie z payloadem z exploitu (najpierw kopia/test). Terminal: searchsploit <CVE> · msfconsole: search cve:<rrrr-nnnn> ; use <moduł> ; set RHOSTS <cel> ; check.", verifiedLinksHtml(f, f.kevCves));
+  if (f.kevCves?.length) add("critical", "CISA KEV — aktywnie wykorzystywane CVE", `${f.kevCves.length} CVE aktywnie wykorzystywanych w internecie (CISA KEV) — najwyższy priorytet eksploatacji:\n${f.kevCves.slice(0, 10).map(id => { const m = (f.cveDetails || []).find(c => c.id.toUpperCase() === id.toUpperCase()); return m ? cvePriorityLine(m) : id; }).join("\n")}`, "Traktuj jako eksploatowalne: zaplanuj pilną aktualizację i sprawdź ekspozycję usług. Burp Suite: porównaj fingerprint wersji z exploitami poniżej; w Repeaterze wyślij żądanie z payloadem z exploitu (najpierw kopia/test). Terminal: searchsploit <CVE> · msfconsole: search cve:<rrrr-nnnn> ; use <moduł> ; set RHOSTS <cel> ; check. Dla poniższych CVEs sugerowane moduły MSF: ${msfModuleHints(f, f.kevCves)}", verifiedLinksHtml(f, f.kevCves));
   if (f.scanNewKev?.length) add("critical", "Nowy KEV od poprzedniego skanu", `Od ostatniego skanu tego celu doszły wpisy CISA KEV: ${f.scanNewKev.join(", ")}`, "Nowa aktywna eksploatacja — priorytetowo potwierdź wersję i wyłącz ekspozycję/załataj; szczegóły delty w Attack surface (🔄).", verifiedLinksHtml(f, f.scanNewKev));
   else if (f.scanScoreDelta !== undefined && f.scanScoreDelta >= 10) add("high", "Ocena powierzchni wzrosła od poprzedniego skanu", `Wzrost o +${f.scanScoreDelta} pkt (localStorage, poprzedni skan tego celu).`, "Zobacz sekcję 🔄 w Attack surface i zweryfikuj, co przybyło (porty/CVE/takeover); nie traktuj samej delty jako porównania międzyródeł przy różnych probe'ach.");
   const highCves = (f.cveDetails || []).filter(c => (c.cvss || 0) >= 9 || c.kev);
-  if (highCves.length) add("critical", "CVE o krytycznej ocenie (CVSS ≥ 9 / KEV)", highCves.slice(0, 8).map(cvePriorityLine).join("\n"), "Ustal, czy podatna wersja jest faktycznie wystawiona; jeśli tak, patchuj lub ogranicz dostęp. Burp Suite: w HTTP history znajdź żądania do podatnej aplikacji, wyślij do Repeatera i wstrzyknij payload z exploitu (1:1), obserwuj odpowiedź/czasy; Intruder tylko na parametrze z PoC. Terminal: searchsploit <CVE> · msfconsole: search cve:<rrrr-nnnn>.", verifiedLinksHtml(f, highCves.map(c => c.id)));
+  if (highCves.length) add("critical", "CVE o krytycznej ocenie (CVSS ≥ 9 / KEV)", highCves.slice(0, 8).map(cvePriorityLine).join("\n"), "Ustal, czy podatna wersja jest faktycznie wystawiona; jeśli tak, patchuj lub ogranicz dostęp. Burp Suite: w HTTP history znajdź żądania do podatnej aplikacji, wyślij do Repeatera i wstrzyknij payload z exploitu (1:1), obserwuj odpowiedź/czasy; Intruder tylko na parametrze z PoC. Terminal: searchsploit <CVE> · msfconsole: search cve:<rrrr-nnnn> ; use <moduł> ; set RHOSTS <cel> ; check. Dla poniższych CVEs sugerowane moduły MSF: ${msfModuleHints(f, highCves.map(c => c.id))}", verifiedLinksHtml(f, highCves.map(c => c.id)));
   else if (f.cves?.length) {
     const topCves = [...(f.cveDetails || [])].sort((a, b) => (b.kev ? 1 : 0) - (a.kev ? 1 : 0) || (b.cvss || 0) - (a.cvss || 0) || (b.epss || 0) - (a.epss || 0));
     const detail = topCves.length ? `\n${topCves.slice(0, 8).map(cvePriorityLine).join("\n")}` : "";
-    add("high", "Wykryte CVE", `${f.cves.length} CVE${f.epssMax !== undefined ? ` · max EPSS ${(f.epssMax * 100).toFixed(2)}%${f.epssCve ? ` (${f.epssCve})` : ""}` : ""}${detail}`, "Zweryfikuj trafność dopasowania i priorytetyzuj według EPSS/CVSS oraz ekspozycji sieciowej. Burp Suite: dopasuj żądania HTTP do podatnej usługi i sprawdź, czy wersja pasuje do exploitów poniżej.", verifiedLinksHtml(f, f.cves));
+    add("high", "Wykryte CVE", `${f.cves.length} CVE${f.epssMax !== undefined ? ` · max EPSS ${(f.epssMax * 100).toFixed(2)}%${f.epssCve ? ` (${f.epssCve})` : ""}` : ""}${detail}`, "Zweryfikuj trafność dopasowania i priorytetyzuj według EPSS/CVSS oraz ekspozycji sieciowej. Burp Suite: dopasuj żądania HTTP do podatnej usługi i sprawdź, czy wersja pasuje do exploitów poniżej. Terminal: searchsploit <CVE> · msfconsole: search cve:<rrrr-nnnn> ; use <moduł> ; set RHOSTS <cel> ; check.", verifiedLinksHtml(f, f.cves));
   }
   if (f.cpeCveCount) {
     const cpeCveIds = uniq(Object.values(f.cpeCves || {}).flat());
