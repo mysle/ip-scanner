@@ -3575,15 +3575,66 @@ async function addVerifiedExploits(facts: Facts): Promise<void> {
     const edbDdgPromise = jinaText(`https://html.duckduckgo.com/html/?q=${encodeURIComponent(`site:exploit-db.com/exploits "${id}"`)}`, 4500).catch(() => null);
     const ghDdgPromise = jinaText(`https://html.duckduckgo.com/html/?q=${encodeURIComponent(`site:github.com "${id}" exploit`)}`, 4500).catch(() => null);
     const msfDdgPromise = jinaText(`https://html.duckduckgo.com/html/?q=${encodeURIComponent(`site:rapid7.com/db/modules "${id}"`)}`, 4500).catch(() => null);
-    const [advResp, repoResp, osvResp, msfPaths] = await Promise.all([
+    const cveYear = id.split("-")[1];
+    const [advResp, repoResp, osvResp, msfPaths, pocGhJson, trickestMd] = await Promise.all([
       getJson(`https://api.github.com/advisories?cve_id=${encodeURIComponent(id)}`, { headers: ghHeaders }).catch(() => null),
       idx < 3 ? getJson(`https://api.github.com/search/repositories?q=${encodeURIComponent(id + " exploit")}&per_page=10&sort=stars&order=desc`, { headers: ghHeaders }).catch(() => null) : Promise.resolve(null),
       getJson(`https://api.osv.dev/v1/vulns/${encodeURIComponent(id)}`).catch(() => null),
       msfModulePaths().catch(() => [] as string[]),
+      getJson(`https://raw.githubusercontent.com/nomi-sec/PoC-in-GitHub/master/${cveYear}/${id}.json`).catch(() => null),
+      getText(`https://raw.githubusercontent.com/trickest/cve/main/${cveYear}/${id}.md`, 10_000).catch(() => null),
     ]);
     const adv = Array.isArray(advResp) ? advResp[0] : null;
     if (adv?.html_url) push({ source: "GitHub Advisory", label: adv.ghsa_id || "GHSA advisory", url: adv.html_url, note: adv.severity ? `severity: ${adv.severity}` : undefined });
     for (const r of adv?.references || []) if (isDirectExploitRef(r)) { let host = r; try { host = new URL(r).hostname.replace(/^www\./, ""); } catch {} push({ source: "GHSA refs", label: host, url: r, versionMatch: exploitVersionMatch(facts, r) }); }
+    {
+      // PoC-in-GitHub (nomi-sec): publiczny, weryfikowalny katalog repozytoriów PoC per CVE (JSON w repo, CORS OK).
+      // Bierzemy najwyżej oceniane gwiazdkami repozytoria; dla pierwszego szukamy bezpośredniego pliku PoC przez API GitHub.
+      if (Array.isArray(pocGhJson)) {
+        const repos = (pocGhJson as any[])
+          .filter((r: any) => r?.full_name && /^[\w.-]+\/[\w.-]+$/.test(String(r.full_name)))
+          .sort((a: any, b: any) => Number(b.stargazers_count || 0) - Number(a.stargazers_count || 0));
+        let addedPoc = 0;
+        for (const r of repos) {
+          if (addedPoc >= 3) break;
+          const desc = `${r.full_name || ""} ${r.description || ""}`;
+          const stars = Number(r.stargazers_count || 0);
+          const pushed = String(r.pushed_at || r.updated_at || r.created_at || "").slice(0, 10);
+          let url = `https://github.com/${r.full_name}`;
+          let note = `★ ${stars}${pushed ? ` · akt. ${pushed}` : ""} · katalog nomi-sec/PoC-in-GitHub`;
+          if (addedPoc === 0) {
+            const contents = await getJson(`https://api.github.com/repos/${r.full_name}/contents/`, { headers: ghHeaders }).catch(() => null);
+            const pocFile = (Array.isArray(contents) ? contents : []).find((x: any) => x?.type === "file" && x?.html_url && /(poc|exploit|payload|shellcode|rce|inject|bypass|shell|cve)/i.test(x.name || "") && !/readme|licen[cs]e/i.test(x.name || ""));
+            if (pocFile?.html_url) { url = pocFile.html_url; note += ` · plik: ${pocFile.name}`; }
+          }
+          push({ source: "PoC-in-GitHub", label: r.full_name, url, note, versionMatch: exploitVersionMatch(facts, desc) });
+          addedPoc++;
+        }
+      }
+      // trickest/cve: społecznościowa lista PoC per CVE (plik Markdown w repo). Filtrujemy do repozytoriów, których
+      // nazwa wskazuje na PoC/exploit/CVE (pomijamy wiki, listy awesome i agregatory), maks. 3 unikalne repozytoria.
+      if (typeof trickestMd === "string" && trickestMd.length > 40) {
+        const idLow = id.toLowerCase();
+        const idSlug = idLow.replace(/-/g, "_");
+        const ghLinks = [...trickestMd.matchAll(/https:\/\/github\.com\/([\w.-]+)\/([\w.-]+)/g)].map(m => ({ owner: m[1], repo: m[2] }));
+        const trScore = (owner: string, repo: string) => {
+          const t = `${owner}/${repo}`.toLowerCase();
+          let s = /(poc|exploit|payload|rce|vuln|cve)/.test(t) ? 10 : 0;
+          if (t.includes(idLow) || t.includes(idSlug) || t.includes(idLow.replace(/-/g, ""))) s += 8;
+          if (/(awesome|wiki|top$|checker|scores|intelligence|nuclei-templates|\/kev$|dashboard|case.?study|writeup)/.test(t)) s -= 12;
+          return s;
+        };
+        const seenTr = new Set<string>();
+        for (const gl of ghLinks.sort((a, b) => trScore(b.owner, b.repo) - trScore(a.owner, a.repo))) {
+          if (seenTr.size >= 3) break;
+          const repo = `${gl.owner}/${gl.repo}`;
+          if (seenTr.has(repo) || /^(rapid7|projectdiscovery|nomi-sec|trickest)$/i.test(gl.owner)) continue;
+          if (trScore(gl.owner, gl.repo) < 8) continue;
+          seenTr.add(repo);
+          push({ source: "trickest/cve", label: repo, url: `https://github.com/${repo}`, note: "z listy PoC trickest/cve (repozytorium PoC dla tego CVE — sprawdź README i plik exploita)", versionMatch: exploitVersionMatch(facts, repo) });
+        }
+      }
+    }
     {
       let pushedRepos = 0;
       const idPartLow = id.slice(4).toLowerCase(); const slugLow = id.toLowerCase().replace(/-/g, "_");
@@ -3721,7 +3772,7 @@ async function addVerifiedExploits(facts: Facts): Promise<void> {
         push({ source: "Nuclei (szablon detekcji)", label: `${id}.yaml`, url: `https://github.com/projectdiscovery/nuclei-templates/blob/main/${path}`, note: `szablon Nuclei (${path}) — uruchom: nuclei -u https://<cel> -t ${path} -id ${id} (szablon detekcyjny, nie exploit; bez flag destrukcyjnych)`, versionMatch: exploitVersionMatch(facts, id) });
       }
     }
-    const rank = (src: string) => src.startsWith("Exploit-DB") ? 0 : src.startsWith("Metasploit") && !src.includes("kandydat") ? 1 : src.startsWith("OSV EXPLOIT") ? 2 : src.startsWith("GitHub PoC") ? 3 : src.startsWith("Nuclei") ? 4 : src.startsWith("Metasploit") ? 5 : src.startsWith("GitHub Advisory") ? 6 : 7;
+    const rank = (src: string) => src.startsWith("Exploit-DB") ? 0 : src.startsWith("Metasploit") && !src.includes("kandydat") ? 1 : src.startsWith("OSV EXPLOIT") ? 2 : src.startsWith("PoC-in-GitHub") ? 3 : src.startsWith("GitHub PoC") ? 4 : src.startsWith("trickest/cve") ? 5 : src.startsWith("Nuclei") ? 6 : src.startsWith("Metasploit") ? 7 : src.startsWith("GitHub Advisory") ? 8 : 9;
     const sortedLinks = [...byUrl.values()].sort((a, b) => rank(a.source) - rank(b.source) || Number(b.versionMatch || false) - Number(a.versionMatch || false));
     const seenMod = new Set<string>(); const deduped: ExploitLink[] = [];
     for (const l of sortedLinks) {
@@ -3732,7 +3783,7 @@ async function addVerifiedExploits(facts: Facts): Promise<void> {
       }
       deduped.push(l);
     }
-    return deduped.filter(l => isDownloadableExploitUrl(l.url)).slice(0, 10);
+    return deduped.filter(l => isDownloadableExploitUrl(l.url) || (l.source.startsWith("PoC-in-GitHub") || l.source.startsWith("trickest/cve")) && /^https:\/\/github\.com\/[^/\s]+\/[^/\s]+\/?$/.test(l.url)).slice(0, 12);
   };
   facts.exploitPoCs = {};
   await mapLimit(targets, 4, async (cve, idx) => {
@@ -3803,9 +3854,11 @@ async function addVersionExploits(facts: Facts): Promise<void> {
     const ghDdgPromise = jinaText(`https://html.duckduckgo.com/html/?q=${encodeURIComponent(`site:github.com "${q}" exploit`)}`, 4000).catch(() => null);
     const psDdgPromise = jinaText(`https://html.duckduckgo.com/html/?q=${encodeURIComponent(`site:packetstormsecurity.com/files "${q}"`)}`, 4000).catch(() => null);
     const r7DdgPromise = jinaText(`https://html.duckduckgo.com/html/?q=${encodeURIComponent(`site:rapid7.com/db/modules "${q}"`)}`, 4000).catch(() => null);
-    const [repoResp, edbText] = await Promise.all([
+    const nucleiDdgPromise = jinaText(`https://html.duckduckgo.com/html/?q=${encodeURIComponent(`site:github.com/projectdiscovery/nuclei-templates "${tech.name}"`)}`, 4000).catch(() => null);
+    const [repoResp, edbText, edbProductText] = await Promise.all([
       getJson(`https://api.github.com/search/repositories?q=${encodeURIComponent(`"${q}" exploit`)}&per_page=8&sort=stars&order=desc`, { headers: ghHeaders }).catch(() => null),
       jinaText(`https://www.exploit-db.com/search?q=${encodeURIComponent(q)}`, 4500).catch(() => null),
+      jinaText(`https://www.exploit-db.com/search?q=${encodeURIComponent(tech.name)}`, 4500).catch(() => null),
     ]);
     let pushedRepos = 0;
     for (const item of (repoResp?.items || []).slice(0, 8)) {
@@ -3822,15 +3875,28 @@ async function addVersionExploits(facts: Facts): Promise<void> {
       push({ source: "GitHub PoC (wersja)", label: item.full_name || item.html_url, url: linkUrl, note: `${linkNote} · dopasowanie: ${tech.name} ${tech.version}`, versionMatch: true });
       pushedRepos++;
     }
+    const seenEdb = new Set<string>();
     if (edbText) {
-      const seen = new Set<string>();
       for (const m of edbText.matchAll(/\[([^\]]{3,140})\]\((?:https:\/\/www\.exploit-db\.com)?(\/exploits\/(\d+)[^)\s]*)\)/g)) {
-        if (seen.has(m[3]) || byUrl.size >= 10) continue;
-        seen.add(m[3]);
+        if (seenEdb.has(m[3]) || byUrl.size >= 12) continue;
+        seenEdb.add(m[3]);
         const title = m[1].trim();
         const titleLow = title.toLowerCase();
         const exact = titleLow.includes(versionLow) && (nameTokens.some(t => titleLow.includes(t)) || titleLow.includes(tech.name.toLowerCase()));
         push({ source: /metasploit/i.test(title) ? "Exploit-DB (MSF, wersja)" : "Exploit-DB (wersja)", label: title.slice(0, 90), url: `https://www.exploit-db.com/exploits/${m[3]}`, note: `EDB-ID ${m[3]}${exact ? ` · tytuł zawiera ${tech.name} ${tech.version}` : ` · wynik wyszukiwania dla ${tech.name} ${tech.version} — potwierdź wersję w treści`}`, versionMatch: exact });
+      }
+    }
+    if (edbProductText) {
+      let addedProduct = 0;
+      for (const m of edbProductText.matchAll(/\[([^\]]{3,140})\]\((?:https:\/\/www\.exploit-db\.com)?(\/exploits\/(\d+)[^)\s]*)\)/g)) {
+        if (seenEdb.has(m[3]) || byUrl.size >= 12 || addedProduct >= 4) continue;
+        const title = m[1].trim();
+        const titleLow = title.toLowerCase();
+        if (!nameTokens.some(t => titleLow.includes(t)) && !titleLow.includes(tech.name.toLowerCase())) continue;
+        seenEdb.add(m[3]);
+        const exact = titleLow.includes(versionLow);
+        push({ source: /metasploit/i.test(title) ? "Exploit-DB (MSF, produkt)" : "Exploit-DB (produkt)", label: title.slice(0, 90), url: `https://www.exploit-db.com/exploits/${m[3]}`, note: `EDB-ID ${m[3]} · wynik dla produktu ${tech.name}${exact ? ` (tytuł wspomina ${tech.version})` : ` — sprawdź, czy dotyczy wersji ${tech.version}`}`, versionMatch: exact });
+        addedProduct++;
       }
     }
     if (![...byUrl.values()].some(l => l.source.startsWith("Exploit-DB"))) {
@@ -3901,7 +3967,26 @@ async function addVersionExploits(facts: Facts): Promise<void> {
         }
       }
     }
-    const rank = (src: string) => src.startsWith("Exploit-DB") ? 0 : src.startsWith("Metasploit") && !src.includes("kandydat") ? 1 : src.startsWith("Packet Storm") ? 2 : src.startsWith("GitHub PoC") ? 3 : 4;
+    if (![...byUrl.values()].some(l => l.source.startsWith("Nuclei"))) {
+      const nucText = await nucleiDdgPromise;
+      if (nucText) {
+        const seenNuc = new Set<string>();
+        for (const m of nucText.matchAll(/\[([^\]]{3,140})\]\(https:\/\/duckduckgo\.com\/l\/\?uddg=([^&)\s]+)[^)]*\)/g)) {
+          let decoded = ""; try { decoded = decodeURIComponent(m[2]); } catch { continue; }
+          const mm = decoded.match(/^https:\/\/github\.com\/projectdiscovery\/nuclei-templates\/(?:blob|tree)\/[^/]+\/(.+?\.ya?ml)(?:[?#].*)?$/);
+          if (!mm) continue;
+          const pathLow = mm[1].toLowerCase();
+          const nameHit = nameTokens.some(t => pathLow.includes(t)) || pathLow.includes(tech.name.toLowerCase().replace(/[^a-z0-9]+/g, "-"));
+          if (!nameHit || /\/cves\//.test(pathLow) || seenNuc.has(mm[1])) continue;
+          const win = nucText.slice(m.index || 0, (m.index || 0) + 400).toLowerCase();
+          const direct = `https://github.com/projectdiscovery/nuclei-templates/blob/main/${mm[1]}`;
+          seenNuc.add(mm[1]);
+          push({ source: "Nuclei (szablon technologii)", label: mm[1].split("/").pop() || tech.name, url: direct, note: `szablon Nuclei (${mm[1]}): nuclei -u https://<cel> -t ${mm[1]} (detekcja/ekspozycja, nie exploit)${win.includes(versionLow) ? ` · wynik wspomina ${tech.version}` : ""}`, versionMatch: win.includes(versionLow) });
+          if (seenNuc.size >= 3) break;
+        }
+      }
+    }
+    const rank = (src: string) => src.startsWith("Exploit-DB") ? 0 : src.startsWith("Metasploit") && !src.includes("kandydat") ? 1 : src.startsWith("Packet Storm") ? 2 : src.startsWith("GitHub PoC") ? 3 : src.startsWith("Nuclei") ? 4 : 5;
     const links = [...byUrl.values()].sort((a, b) => rank(a.source) - rank(b.source) || Number(b.versionMatch || false) - Number(a.versionMatch || false)).slice(0, 10);
     versionExploitCache.set(cacheKey, links);
     facts.versionExploits![cacheKey] = links;
@@ -3979,6 +4064,8 @@ function cveSearchLinksHtml(id: string): string {
     ["Vulners", `https://vulners.com/search?query=${enc}`],
     ["Nuclei templates", `https://github.com/search?q=${encodeURIComponent(`repo:projectdiscovery/nuclei-templates ${id}`)}&type=code`],
     ["GitHub MSF", `https://github.com/search?q=${encodeURIComponent(`repo:rapid7/metasploit-framework ${id}`)}&type=code`],
+    ["PoC-in-GitHub", `https://github.com/search?q=${encodeURIComponent(`repo:nomi-sec/PoC-in-GitHub ${id}`)}&type=code`],
+    ["trickest/cve", `https://github.com/search?q=${encodeURIComponent(`repo:trickest/cve ${id}`)}&type=code`],
   ];
   return links.map(([label, url]) => linkHtml(url, label)).join(" · ")
     + ` · offline: <code>searchsploit ${esc(id)}</code> · <code>msfconsole: search cve:${esc(cveNumber(id))}</code> · <code>nuclei -u &lt;URL&gt; -id ${esc(id)}</code>`;
@@ -4027,18 +4114,206 @@ function appVersionExploitHtml(f: Facts, limit = 12): string {
     for (const l of f.versionExploits?.[versionKey] || []) {
       if (seenVerified.has(l.url) || verified.length >= 5) continue;
       seenVerified.add(l.url);
-      verified.push(`${linkHtml(exploitDownloadHref(l.url), `⤓ ${l.label}`)}${l.note ? ` <span class="muted">(${esc(l.source)} · ${esc(l.note)})</span>` : ` <span class="muted">(${esc(l.source)})</span>`}`);
+      verified.push(`${linkHtml(exploitDownloadHref(l.url), `⤓ ${l.label}`)}${l.note ? ` <span class="muted">(${esc(l.source)} · ${esc(l.note)})</span>` : ` <span class="muted">(${esc(l.source)})</span>`}${msfUseHint(l.url, f.hostname || f.ip)}`);
     }
     for (const id of ids) for (const l of f.exploitPoCs?.[id] || []) {
       const key = `${id}|${l.url}`;
       if (seenVerified.has(key) || seenVerified.has(l.url) || verified.length >= 6) continue;
       seenVerified.add(key); seenVerified.add(l.url);
-      verified.push(`${esc(id)}: ${linkHtml(exploitDownloadHref(l.url), `⤓ ${l.label}`)} <span class="muted">(${esc(l.source)})</span>`);
+      verified.push(`${esc(id)}: ${linkHtml(exploitDownloadHref(l.url), `⤓ ${l.label}`)} <span class="muted">(${esc(l.source)})</span>${msfUseHint(l.url, f.hostname || f.ip)}`);
     }
     const search = exploitSearchLinksFor(t.name, t.version).slice(0, 6).map(l => linkHtml(l.url, l.source)).join(" · ");
     return `<b>${esc(t.name)} ${esc(t.version)}</b>${ids.length ? ` — CVE: ${ids.slice(0, 6).map(id => esc(id)).join(", ")}` : ""}\n   ${verified.length ? `✅ pobierz gotowe exploity/PoC dopasowane do wersji: ${verified.join(" · ")}\n   ` : ""}🔎 szukaj payloadów: ${search}`;
   });
   return lines.join("\n");
+}
+/** Dla konkretnego CVE: wykryte aplikacje/wersje dopasowane przez CPE/opis + gotowe exploity dla TEJ wersji (pobrania) i wyszukiwarki. */
+function cveMatchedAppsHtml(f: Facts, cveId: string): string {
+  const id = cveId.toUpperCase();
+  const techs: Tech[] = [];
+  const seen = new Set<string>();
+  const addT = (t: Tech) => {
+    if (!t.name || !t.version) return;
+    const k = `${t.name} ${t.version}`.toLowerCase();
+    if (seen.has(k)) return;
+    seen.add(k); techs.push(t);
+  };
+  for (const t of f.technologies || []) addT(t);
+  for (const cpe of f.cpes || []) { const p = parseCpe(cpe); if (p?.version) addT({ name: p.product.replace(/_/g, " "), version: p.version, source: "CPE" }); }
+  const matched = techs.filter(t => techCveIds(f, t).includes(id)).slice(0, 4);
+  if (!matched.length) return "";
+  return matched.map(t => {
+    const key = `${t.name} ${t.version}`.toLowerCase();
+    const links: string[] = [];
+    const seenUrl = new Set<string>();
+    for (const l of f.versionExploits?.[key] || []) {
+      if (links.length >= 4 || seenUrl.has(l.url)) continue;
+      seenUrl.add(l.url);
+      links.push(`${linkHtml(exploitDownloadHref(l.url), `⤓ ${l.label}`)} <span class="muted">(${esc(l.source)})</span>${msfUseHint(l.url, f.hostname || f.ip)}`);
+    }
+    const search = exploitSearchLinksFor(t.name, t.version).slice(0, 5).map(l => linkHtml(l.url, l.source)).join(" · ");
+    return `dopasowana aplikacja: <b>${esc(t.name)} ${esc(t.version)}</b>${links.length ? ` — ✅ exploity dla tej wersji (pobierz): ${links.join(" · ")}` : " — brak zweryfikowanego exploita przypisanego wprost do wersji w tym biegu"} · 🔎 ${search}`;
+  }).join("\n  ");
+}
+/** Mapowanie wykrytych sygnałów na OWASP Top 10 (2021) z techniką testu w Burp i dowodem dla każdej kategorii. */
+function owaspTop10Checklist(f: Facts): string[] {
+  const stack = `${(f.technologies || []).map(t => `${t.name} ${t.version || ""}`).join(" ")} ${f.serverHeader || ""} ${f.poweredBy || ""} ${f.httpTitle || ""}`.toLowerCase();
+  const endpoints = f.pageInfo?.endpoints?.length || 0;
+  const admin = f.openAdminPanels?.length || 0;
+  const riskyMethods = (f.httpMethods || []).filter(m => ["PUT", "DELETE", "PATCH", "TRACE"].includes(m));
+  const sessionCookies = (f.cookieIssues || []).filter(issue => /sesyj|session|auth|token|sid|jwt|remember/i.test(issue));
+  const riskyForm = (f.formFindings || []).length;
+  const eolN = (f.eolStatus || []).filter(e => !e.supported).length;
+  const wpStale = (f.wpChecks || []).filter(c => c.outdated).length;
+  const cveN = f.cveDetails?.length || f.cves?.length || 0;
+  const lines: string[] = [];
+  const entry = (code: string, name: string, signals: string[], test: string, evidence: string) => {
+    lines.push(`• ${code} ${name} — ${signals.length ? `sygnały w tym celu: ${signals.join("; ")}` : "brak bezpośrednich sygnałów w danych pasywnych (uwzględnij w teście manualnym)"}.\n   Test (Burp/narzędzia): ${test}\n   Dowód: ${evidence}`);
+  };
+  entry("A01:2021", "Broken Access Control", [
+    ...(endpoints ? [`${endpoints} endpointów/API z JS`] : []),
+    ...(admin ? [`${admin} publicznych paneli admin`] : []),
+    ...(riskyMethods.length ? [`ryzykowne metody HTTP: ${riskyMethods.join(", ")}`] : []),
+    ...(cveN ? [`CVE (${cveN}) — sprawdź klasy IDOR/authz w dopasowaniach`] : []),
+  ], "BApp Autorize (sesja A z tokenem B na każdym endpoincie), Repeater z podmienionym ID/rolą, Intruder tylko na parametrach identyfikujących obiekt; sprawdź wymuszenie ścieżki /admin, /api/v1/users/{id}.", "odpowiedź z danymi obiektu B dla sesji A albo dostęp do funkcji admin bez uprawnień.");
+  entry("A02:2021", "Cryptographic Failures", [
+    ...(f.mixedContent?.length ? [`mixed content (${f.mixedContent.length})`] : []),
+    ...(f.certExpired ? [`wygasłe certyfikaty CT: ${f.certExpired}`] : []),
+    ...(f.tlsLatest?.notAfter ? [`certyfikat TLS do ${f.tlsLatest.notAfter}`] : []),
+    ...(f.securityHeadersMissing?.some(h => /strict-transport/i.test(h)) ? ["brak HSTS"] : []),
+    ...(f.cookieIssues?.some(c => /secure/i.test(c)) ? ["cookie bez Secure"] : []),
+  ], "testssl.sh <host>:443 (protokoły, szyfry, HSTS, ważność certyfikatu), openssl s_client -connect; w Burpie sprawdź Set-Cookie (Secure/HttpOnly/SameSite) i czy logowanie idzie wyłącznie po HTTPS.", "raport testssl (słaby protokół/szyfr, brak HSTS), cookie sesyjne bez Secure, certyfikat niezgodny z SAN.");
+  entry("A03:2021", "Injection", [
+    ...(riskyForm ? [`${riskyForm} ustaleń z formularzy`] : []),
+    ...(f.pageInfo?.forms ? [`${f.pageInfo.forms} formularzy (${f.pageInfo.passwordForms || 0} z hasłem)`] : []),
+    ...(f.pageInfo?.endpoints?.length ? [`${f.pageInfo.endpoints.length} endpointów/API`] : []),
+    ...(cveN ? [`CVE (${cveN}) — klasy SQLi/XSS/command w opisach CVE`] : []),
+  ], "Repeater 1:1 z payloadem z PoC (SQLi: boolean/time, XSS: kontekst odbicia, komendy: wynik/czas), BApp Backslash Powered Scanner, Collaborator Everywhere (blind/OOB), sqlmap/commix tylko w RoE i tylko na potwierdzonym parametrze.", "różnica treści/czasu odpowiedzi, błąd SQL, wykonany marker XSS albo callback Collaboratora.");
+  entry("A04:2021", "Insecure Design", [
+    ...(f.pageInfo?.metaRefresh ? ["meta refresh (open redirect?)"] : []),
+    ...(f.httpRedirects?.length ? [`łańcuch przekierowań (${f.httpRedirects.length})`] : []),
+    ...(f.formFindings?.some(x => /GET|CSRF|hasło w query/i.test(x)) ? ["formularz z hasłem/GET bez CSRF"] : []),
+    ...(f.passwordFormCacheIssue ? ["strona logowania cache'owana"] : []),
+  ], "przejrzyj przepływy: rejestracja, reset hasła, zaproszenia, checkout — Repeater: powtórzenie kroku, pominięcie etapu, zmiana kolejności, wielokrotne użycie tokenu/linku; sprawdź limity i lockout.", "wykonanie kroku poza kolejnością, ponowne użycie linku/tokenu, brak limitu prób.");
+  entry("A05:2021", "Security Misconfiguration", [
+    ...(f.securityScore !== undefined && f.securityScore < 75 ? [`nagłówki bezpieczeństwa ${f.securityScore}%`] : []),
+    ...(f.corsIssues?.length ? [`CORS: ${f.corsIssues.length} problemów`] : []),
+    ...(f.infoDisclosure?.length ? [`ujawnienia w nagłówkach: ${f.infoDisclosure.length}`] : []),
+    ...(f.uncommonHeaders?.length ? [`nietypowe nagłówki: ${f.uncommonHeaders.length}`] : []),
+    ...(admin ? [`${admin} paneli admin`] : []),
+    ...(f.pageInfo?.sourceMaps?.length ? [`source maps: ${f.pageInfo.sourceMaps.length}`] : []),
+    ...(f.riskyServices?.length ? [`ryzykowne usługi: ${f.riskyServices.slice(0, 4).join(", ")}`] : []),
+  ],
+  "Repeater z obcymi nagłówkami (Origin, Host, X-Forwarded-Host, X-Forwarded-For), OPTIONS/TRACE/PUT na spokojnym zasobie, sprawdź katalogi /.git/, /.env, /backup, /server-status, /.well-known/security.txt; BApp Param Miner (ukryte parametry/nagłówki).", "nagłówek ACAO z obcym Originem, ujawniony plik/nagłówek wersji, działająca metoda zapisu/TRACE.");
+  entry("A06:2021", "Vulnerable and Outdated Components", [
+    ...(cveN ? [`${cveN} CVE`] : []),
+    ...(f.kevCves?.length ? [`KEV: ${f.kevCves.length}`] : []),
+    ...(eolN ? [`EOL: ${eolN} wersji`] : []),
+    ...(wpStale ? [`nieaktualne WP: ${wpStale}`] : []),
+    ...((f.technologies || []).some(t => t.version) ? [`wersje: ${(f.technologies || []).filter(t => t.version).slice(0, 6).map(t => `${t.name} ${t.version}`).join(", ")}`] : []),
+  ], "potwierdź wersję (nmap -sV/whatweb/nagłówek), sprawdź CVE i gotowe PoC w sekcji Podatności oraz szablon Nuclei (nuclei -u <URL> -id CVE-...), MSF check dla modułu z listy, WPScan dla WordPress.", "banner + plik/nagłówek potwierdzający wersję, wynik check/Nuclei/msf, dopasowany wpis CVE + link do PoC.");
+  entry("A07:2021", "Identification and Authentication Failures", [
+    ...(sessionCookies.length ? [`cookies sesyjne: ${sessionCookies.slice(0, 4).join("; ")}`] : []),
+    ...(f.cookieIssues?.length && !sessionCookies.length ? [`problemy cookies: ${f.cookieIssues.length}`] : []),
+    ...(f.pageInfo?.passwordForms ? [`${f.pageInfo.passwordForms} formularzy z hasłem`] : []),
+    ...(admin ? [`${admin} paneli logowania`] : []),
+    ...(/jwt|oauth|saml|sso/i.test(stack) || (f.cookieIssues || []).some(c => /jwt/i.test(c)) ? ["JWT/OAuth/SAML w stacku"] : []),
+  ], "Intercept logowania: czy hasło tylko HTTPS, token CSRF/rotacja, komunikaty bez enumeracji kont, cookie po logowaniu (Secure/HttpOnly/SameSite, rotacja); BApp JWT Editor (alg=none/key confusion), SAML Raider; bez brute-force poza RoE.", "cookie sesyjne bez flag, akceptacja zmodyfikowanego tokenu JWT, enumeracja kont po komunikatach.");
+  entry("A08:2021", "Software and Data Integrity Failures", [
+    ...(f.sriIssues?.length ? [`${f.sriIssues.length} hostów bez SRI`] : []),
+    ...(f.pageInfo?.externalScriptHosts?.length ? [`skrypty zewnętrzne: ${f.pageInfo.externalScriptHosts.length} hostów`] : []),
+    ...(f.pageInfo?.sourceMaps?.length ? [`source maps: ${f.pageInfo.sourceMaps.length}`] : []),
+    ...(f.htmlSecrets?.length ? [`potencjalne sekrety w HTML: ${f.htmlSecrets.length}`] : []),
+    ...(cveN ? ["CVE deserializacji/aktualizacji — sprawdź opisy"] : []),
+  ], "przejrzyj zależności CDN bez integrity, source maps i JS (HTTP history → wyszukaj endpointy/klucze), sprawdź czy deserializacja przyjmuje dane użytkownika (Repeater + Collaborator/ysoserial w labie).", "skrypt z CDN bez integrity, klucz/endpoint z source mapy, callback lub wykonanie kodu z testowego serializowanego obiektu.");
+  entry("A09:2021", "Security Logging and Monitoring Failures", [
+    ...(f.securityTxt?.length ? [] : (f.hostname ? ["brak security.txt"] : [])),
+    ...(f.waf ? [`WAF: ${f.waf} — nie zakładaj alertowania bez testu`] : []),
+  ], "ustal kanał zgłoszeń (security.txt), sprawdź czy cel loguje nieudane logowania i czy istnieje rate limiting (kilka kontrolowanych prób w RoE), zapytaj właściciela o monitoring; testuj czy błędy nie ujawniają stack trace.", "brak security.txt/kanału zgłoszeń, brak blokady po kontrolowanej serii prób, stack trace w odpowiedzi błędu.");
+  entry("A10:2021", "Server-Side Request Forgery (SSRF)", [
+    ...(endpoints ? [`${endpoints} endpointów/API (sprawdź parametry url/host/next/image/webhook)`] : []),
+    ...(f.pageInfo?.metaRefresh ? ["meta refresh/parametr przekierowania"] : []),
+  ], "Repeater: parametr URL/host/plik → adres Burp Collaboratora (DNS/HTTP callback); testuj schematy gopher://, file://, http://169.254.169.254/ (tylko w RoE/labie) i ślepe SSRF przez Collaborator Everywhere.", "callback DNS/HTTP w Collaboratorze lub odpowiedź z zasobu wewnętrznego/metadanych.");
+  return lines;
+}
+/** Mapowanie sygnałów z pasywnego rekonesansu na techniki MITRE ATT&CK (Enterprise) z testem weryfikującym i dowodem.
+ *  To hipotezy do sprawdzenia w uzgodnionym zakresie — nie dowód kompromitacji; techniki destrukcyjne/DoS pominięte celowo. */
+function attackTechniques(f: Facts): string[] {
+  const has = (re: RegExp) => re.test(`${(f.technologies || []).map(t => `${t.name} ${t.version || ""}`).join(" ")} ${f.serverHeader || ""} ${f.poweredBy || ""} ${f.httpTitle || ""}`);
+  const cveText = (f.cveDetails || []).map(c => `${c.title || ""} ${c.description || ""}`).join(" ").toLowerCase();
+  const critPorts = (f.portDetails || []).filter(p => ["critical", "high"].includes(portInfo(p.port).risk));
+  const entries: Array<{ id: string; name: string; signal: string; test: string; evidence: string }> = [];
+  const push = (cond: boolean, id: string, name: string, signal: string, test: string, evidence: string) => { if (cond) entries.push({ id, name, signal, test, evidence }); };
+  push(!!(f.cveDetails?.length || f.cves?.length || f.cpeCveCount), "T1595.002", "Active Scanning: Vulnerability Scanning",
+    `${f.cves?.length || f.cveDetails?.length || f.cpeCveCount} CVE/CPE w danych pasywnych`,
+    "nmap -sV (wersja) + nuclei -id <CVE> -u <URL> + msfconsole check; bez skanów destrukcyjnych i bez wysokiego tempa.",
+    "banner/wersja + wynik check/Nuclei skorelowany z CVE z sekcji Podatności.");
+  push(!!((f.cveDetails || []).some(c => c.kev || (f.exploitPoCs?.[c.id.toUpperCase()]?.length || 0) > 0) || cveText.match(/remote code|command injection|sql injection|deserial|file upload/)), "T1190", "Exploit Public-Facing Application",
+    "CVE z PoC/KEV albo klasy RCE/SQLi/upload w opisach podatności",
+    "najpierw kopia/lab; na celu pojedyncze żądanie 1:1 z payloadem z PoC w Burp Repeaterze (albo moduł MSF z check).",
+    "żądanie i odpowiedź z Repeatera + czas + dowód wersji; przy KEV także wynik check modułu.");
+  push(!!(critPorts.length || f.riskyServices?.length), "T1133", "External Remote Services",
+    `eksponowane usługi zdalne/ryzykowne: ${(critPorts.length ? critPorts : []).slice(0, 6).map(p => `${p.port}/${p.service || portInfo(p.port).service}`).join(", ") || (f.riskyServices || []).slice(0, 6).join(", ")}`,
+    "banner/wersja (nmap -sV), sprawdź czy usługa wymaga MFA/allowlisty; test logowania wyłącznie kontami testowymi w RoE (bez brute-force).",
+    "banner usługi + zrzut ekranu/strona logowania z potwierdzeniem MFA lub jej braku.");
+  push(!!(f.openAdminPanels?.length || f.pageInfo?.passwordForms), "T1078", "Valid Accounts",
+    `${f.openAdminPanels?.length ? `${f.openAdminPanels.length} publicznych paneli admin` : ""}${f.openAdminPanels?.length && f.pageInfo?.passwordForms ? " · " : ""}${f.pageInfo?.passwordForms ? `${f.pageInfo.passwordForms} formularzy z hasłem` : ""}`,
+    "Intercept logowania w Burpie: komunikaty błędów (enumeracja kont), MFA, polityka haseł, lockout; domyślne dane testuj tylko na kontach testowych w RoE.",
+    "żądanie logowania + cookies przed/po + potwierdzenie MFA/allowlisty (lub jej brak).");
+  push(!!(f.pageInfo?.passwordForms || f.openAdminPanels?.length), "T1110", "Brute Force — weryfikacja odporności",
+    "formularze logowania/panel bez widocznego rate limitingu (hipoteza)",
+    "kontrolowana, mała seria prób (np. 3–5) w RoE, aby sprawdzić lockout/rate limit; bez słowników i credential stuffingu.",
+    "statusy odpowiedzi po serii prób + dowód blokady albo jej braku (bez ujawniania haseł).");
+  push(!!(f.htmlSecrets?.length || f.pageInfo?.sourceMaps?.length), "T1552.001", "Unsecured Credentials: Credentials In Files",
+    `${f.htmlSecrets?.length || 0} potencjalnych sekretów w HTML${f.pageInfo?.sourceMaps?.length ? ` · ${f.pageInfo.sourceMaps.length} source maps` : ""}`,
+    "pobierz JS/source mapy przez Burp HTTP history, przeszukaj gitleaks/grep (token, apiKey, secret, password); nie używaj cudzych kluczy do testów.",
+    "zredagowany ślad sekretu + plan rotacji; prawdziwe klucze rotuj natychmiast.");
+  push(!!(f.cookieIssues?.length || f.corsIssues?.length), "T1539", "Steal Web Session Cookie",
+    `${f.cookieIssues?.length ? `problemy cookies: ${f.cookieIssues.length}` : ""}${f.cookieIssues?.length && f.corsIssues?.length ? " · " : ""}${f.corsIssues?.length ? `CORS: ${f.corsIssues.length}` : ""}`,
+    "Repeater: obcy Origin + Access-Control-Allow-Credentials; sprawdź Secure/HttpOnly/SameSite, rotację i cookies z Domain dla domeny nadrzędnej.",
+    "nagłówki ACAO/ACAC i Set-Cookie (brak flag / odbite Origin); porównanie cookies przed i po logowaniu.");
+  push(!!((f.cookieIssues || []).some(c => /jwt/i.test(c)) || has(/jwt|oauth|openid|saml|sso|keycloak|auth0/)), "T1550.001", "Use Alternate Authentication Material: Application Access Token",
+    "JWT/OAuth/SAML w stacku lub cookies",
+    "BApp JWT Editor (alg=none, key confusion, kid), SAML Raider; porównaj tokeny dwóch kont testowych, sprawdź scope i rotację.",
+    "zmodyfikowany token zaakceptowany przez API albo dowód odrzucenia; porównanie claims kont A/B.");
+  push(!!(cveText.match(/remote code|command injection|rce|shell|deserial|file upload|path traversal|jndi|log4shell/)), "T1059", "Command and Scripting Interpreter",
+    "klasa błędu w opisach CVE wskazuje wykonanie kodu/polecenia",
+    "Repeater 1:1 z payloadem z PoC; weryfikuj wynik w odpowiedzi/czasie bez destrukcyjnych komend (użyj znacznika, np. echo/identyfikator testowy).",
+    "odpowiedź zawierająca wynik kontrolowanego znacznika + żądanie z Burpa; pełne PoC tylko na kopii.");
+  push(!!(cveText.match(/file upload|unrestricted upload|webshell|web shell/)), "T1505.003", "Server Software Component: Web Shell",
+    "CVE typu unrestricted upload / web shell w dopasowaniach",
+    "najpierw lab/staging; na celu wyślij kontrolny plik tylko w RoE i sprawdź, czy jest wykonywany (nie zostawiaj pliku, usuń po teście).",
+    "żądanie multipart + odpowiedź serwera; dowód wykonania/odrzucenia + potwierdzenie usunięcia pliku.");
+  push(!!(f.spfPolicy && /\+all/.test(f.spfPolicy) || (f.dmarcPolicy && /^(none|brak)/i.test(f.dmarcPolicy)) || f.dmarcTestMode), "T1566", "Phishing — ocena podszycia domeny",
+    `SPF ${f.spfPolicy || "brak"} · DMARC ${f.dmarcPolicy || "brak"}${f.dmarcTestMode ? " (t=y)" : ""}`,
+    "zweryfikuj rekordy (dig TXT/MX/DKIM), oceń ryzyko spoofingu; NIE wysyłaj podszytych wiadomości poza zakresem RoE — dowód to rekordy DNS.",
+    "zrzut rekordów SPF/DKIM/DMARC i ocena wpływu na procesy biznesowe.");
+  push(!!((f.takeoverDetails || []).some(d => d.state === "confirmed" || d.state === "dangling") || f.zoneTransfer?.length), "T1584.001", "Compromise Infrastructure: Domains",
+    `${(f.takeoverDetails || []).filter(d => d.state === "confirmed" || d.state === "dangling").length} sygnałów takeover${f.zoneTransfer?.length ? ` · AXFR ${f.zoneTransfer.length} rekordów` : ""}`,
+    "dig +short CNAME <host> / dig AXFR; sprawdź, czy usługa hostingowa zwalnia nazwę; rejestruj zasób tylko w RoE — w przeciwnym razie zgłoś właścicielowi.",
+    "rekord CNAME/NS + odpowiedź usługi hostingowej albo pełny wynik AXFR.");
+  push(!!(f.mixedContent?.length || (f.securityHeadersMissing || []).some(h => /strict-transport/i.test(h)) || f.tlsLatest?.notAfter), "T1557", "Adversary-in-the-Middle",
+    `${f.mixedContent?.length ? `mixed content: ${f.mixedContent.length}` : ""}${f.mixedContent?.length && (f.securityHeadersMissing || []).some(h => /strict-transport/i.test(h)) ? " · " : ""}${(f.securityHeadersMissing || []).some(h => /strict-transport/i.test(h)) ? "brak HSTS" : ""}`,
+    "testssl.sh --full / sslscan / openssl s_client: protokoły, szyfry, HSTS, łańcuch certyfikatu; w Burpie sprawdź Set-Cookie Secure.",
+    "raport testssl/sslscan (protokoły/szyfry/HSTS) + daty i SAN certyfikatu.");
+  push(!!(f.openPorts?.length || f.portDetails?.length), "T1046", "Network Service Discovery",
+    `${f.openPorts?.length || f.portDetails?.length || 0} otwartych portów w danych pasywnych`,
+    "potwierdź własnym nmap -sV -Pn na wskazanych portach (najpierw pasywnie: banner, bez agresywnych skryptów).",
+    "wynik nmap -sV: numer portu, usługa, wersja, data/godzina.");
+  push(!!(f.robotsDisallow?.length || f.sitemaps?.length || has(/wordpress|drupal|joomla/) || f.wpChecks?.length), "T1087", "Account Discovery",
+    `${f.robotsDisallow?.length ? `robots.txt: ${f.robotsDisallow.length} wpisów` : ""}${f.robotsDisallow?.length && (f.wpChecks?.length || has(/wordpress/)) ? " · " : ""}${f.wpChecks?.length || has(/wordpress/) ? "WordPress (REST users / ?author=1)" : ""}`,
+    "WordPress: /wp-json/wp/v2/users, ?author=1, /xmlrpc.php (enumeracja); w RoE sprawdź konta techniczne — bez zgadywania haseł.",
+    "lista ujawnionych loginów/uzytkowników + żądanie z Burpa (status i treść).");
+  push(!!((f.portDetails || []).some(p => ["Bazy danych / cache", "Pliki / udostępnianie", "DevOps / orkiestracja"].includes(portInfo(p.port).category) && ["critical", "high"].includes(portInfo(p.port).risk))), "T1213", "Data from Information Repositories",
+    "publiczne bazy/cache/API DevOps bez widocznego auth (do potwierdzenia)",
+    "wyłącznie test odczytem, czy usługa wymaga uwierzytelnienia (np. GET /, PING); przy braku auth NIE pobieraj danych — zgłoś od razu i zapisz dowód.",
+    "banner/wersja + odpowiedź bez logowania (status i nagłówki), bez eksportu danych.");
+  push(!!(f.otxMalwareCount || f.otxPulses), "T1071", "Application Layer Protocol (kontekst C2 z OTX)",
+    `${f.otxMalwareCount || 0} próbek malware / ${f.otxPulses || 0} pulsów OTX`,
+    "skoreluj IOC z pulsów (domeny/IP) z logami DNS/proxy/EDR celu; to hipoteza kampanii, nie dowód infekcji hosta.",
+    "dopasowanie IOC w logach albo brak dopasowania + zakres sprawdzonych logów.");
+  if (!entries.length) return ["Brak sygnałów zmapowanych na techniki ATT&CK w tej sesji — minimalny zestaw do weryfikacji: T1595.002 (nmap -sV/nuclei po potwierdzeniu wersji), T1190 (test 1:1 tylko z PoC), T1046 (potwierdzenie portów), T1552.001 (sekrety w JS/source mapach)."];
+  return entries.map(e => `• ${e.id} ${e.name} — sygnał: ${e.signal}\n   Test: ${e.test}\n   Dowód: ${e.evidence}`);
 }
 /** Playbook Burp Suite dopasowany do wykrytego stacku — BApps, zakładki i techniki pod konkretne technologie. */
 function burpStackPlaybook(f: Facts): string[] {
@@ -4095,6 +4370,7 @@ function burpTipFor(l: ExploitLink, cveContext = ""): string {
   if (l.source.startsWith("OSV EXPLOIT")) return "Burp: otwórz referencję EXPLOIT z OSV i odwzoruj jej żądanie 1:1 w Repeaterze (payload dokładnie jak w źródle)";
   if (l.source.startsWith("Exploit-DB")) return "Burp: skopiuj body/parametry z wpisu Exploit-DB do Repeatera; Intruder tylko na parametrze wskazanym w PoC";
   if (l.source.startsWith("GitHub PoC")) return "Burp: pobierz payload z repozytorium i wklej go do Repeatera/Intrudera w miejsce wskazane w README PoC";
+  if (l.source.startsWith("PoC-in-GitHub") || l.source.startsWith("trickest/cve")) return "Burp: otwórz repozytorium PoC (README/plik exploita wskazuje payload), odtwórz żądanie 1:1 w Repeaterze; Intruder tylko na parametrze wskazanym w PoC";
   return "Burp: odwzoruj żądanie z PoC 1:1 w Repeaterze, potem ewentualnie Intruder na parametrze z PoC";
 }
 /** Łańcuchy ataku / scenariusze wynikające z korelacji faktów (co z czym łączyć, krok po kroku, z narzędziami i dowodem). */
@@ -4186,6 +4462,12 @@ function burpRawTemplates(f: Facts): string {
   if (ep) out.push(`# 5) Endpoint z JS (${ep}) — autoryzacja/IDOR: podmieniaj token/cookie konta A na B\nGET ${ep} HTTP/1.1\nHost: ${host}\nAuthorization: Bearer <token-A>\nCookie: <sesja-A>\nConnection: close`);
   if (f.pageInfo?.forms) out.push(`# 6) Formularz logowania — metoda, CSRF, Origin (zamień dane na konto testowe)\nPOST ${basePath} HTTP/1.1\nHost: ${host}\nContent-Type: application/x-www-form-urlencoded\nOrigin: https://evil.example\nConnection: close\n\nusername=<test>&password=<test>`);
   if (f.pageInfo?.endpoints?.length) out.push(`# 7) Collaborator — dla parametrów URL/host/plik w endpointach podstaw adres Collaboratora\n#    (Burp → Collaborator → Copy to clipboard), obserwuj DNS/HTTP callback.`);
+  if (f.edgeProvider || f.waf || f.mainCname || f.httpRedirects?.length) out.push(`# 8) Host header / X-Forwarded-* — sprawdź routing, cache poisoning i odbicie w linkach (oczekiwany dowód: inna treść/redirect niż dla właściwego Host)\nGET ${basePath} HTTP/1.1\nHost: evil.example\nX-Forwarded-Host: evil.example\nX-Forwarded-For: 127.0.0.1\nConnection: close`);
+  if (ep || f.pageInfo?.endpoints?.length) out.push(`# 9) JSON API — test walidacji/NoSQLi/mass assignment (podmień body na realne pole z JS; dowód: zmiana obiektu/odpowiedzi)\nPOST ${ep || "/api/"} HTTP/1.1\nHost: ${host}\nContent-Type: application/json\nAuthorization: Bearer <token-testowy>\nConnection: close\n\n{"id":1,"role":"admin","__proto__":{"isAdmin":true}}`);
+  if ((f.pageInfo?.endpoints || []).some(e => /graphql/i.test(e)) || /graphql/.test(`${(f.technologies || []).map(t => t.name).join(" ")}`.toLowerCase())) out.push(`# 10) GraphQL — introspekcja i autoryzacja per field (BApp InQL robi to automatycznie; dowód: schema lub dane obiektu B dla sesji A)\nPOST /graphql HTTP/1.1\nHost: ${host}\nContent-Type: application/json\nConnection: close\n\n{"query":"{__schema{types{name fields{name}}}}"}`);
+  if ((f.cookieIssues || []).some(c => /jwt/i.test(c)) || /jwt|oauth|openid|keycloak|auth0/.test(`${(f.technologies || []).map(t => t.name).join(" ")} ${f.serverHeader || ""}`.toLowerCase())) out.push(`# 11) JWT — sprawdź alg=none / słaby sekret / kid (BApp JWT Editor; dowód: zaakceptowany zmodyfikowany token albo wyraźne odrzucenie)\nGET ${basePath} HTTP/1.1\nHost: ${host}\nAuthorization: Bearer <token-z-konta-A>\nConnection: close`);
+  if (f.robotsDisallow?.length) out.push(`# 12) Ścieżka z robots.txt (${f.robotsDisallow[0]}) — czy przypadkiem nie jest publiczna bez auth (odczyt tylko w RoE)\nGET ${f.robotsDisallow[0].startsWith("/") ? f.robotsDisallow[0] : `/${f.robotsDisallow[0]}`} HTTP/1.1\nHost: ${host}\nConnection: close`);
+  if ((f.httpMethods || []).some(m => ["PUT", "DELETE", "PATCH"].includes(m)) || f.pageInfo?.forms) out.push(`# 13) Metoda zapisu / override — sprawdź, czy PUT/DELETE lub X-HTTP-Method-Override przechodzi na spokojnym zasobie (dowód: status i zmiana stanu testowego obiektu)\nPUT ${basePath} HTTP/1.1\nHost: ${host}\nX-HTTP-Method-Override: PUT\nContent-Type: application/json\nConnection: close\n\n{"test":"burp-marker"}`);
   return out.join("\n\n");
 }
 /** Bezpośrednie, zweryfikowane linki exploitów dla CVE (HTML) — pierwszeństwo przed wyszukiwarkami.
@@ -7020,6 +7302,17 @@ function buildPriorities(f: Facts): Card | null {
     if (targetLabel) profile.push(`Cel: ${targetLabel}${f.ptr ? ` · PTR ${f.ptr}` : ""}`);
     const netCtx = [f.asn ? `AS${asnNumber(f.asn)}` : "", f.asnName || f.org || "", f.country || ""].filter(Boolean);
     if (netCtx.length) profile.push(`Sieć/właściciel: ${netCtx.join(" · ")}`);
+    const ipCtx = [f.prefix && `prefiks ${f.prefix}`, f.ipRangeStart || f.ipRangeEnd ? `zakres ${[f.ipRangeStart, f.ipRangeEnd].filter(Boolean).join("–")}` : "", f.rir && `RIR ${f.rir}`, f.allocationName || f.allocation].filter(Boolean);
+    if (ipCtx.length) profile.push(`Adresacja: ${ipCtx.join(" · ")}`);
+    const domCtx = [f.baseDomain && `domena bazowa ${f.baseDomain}`, f.domainRegistrar && `rejestrator ${f.domainRegistrar}`, f.domainCreated && `utworzona ${f.domainCreated.slice(0, 10)}${f.domainAgeDays !== undefined ? ` (${f.domainAgeDays} dni)` : ""}`, f.domainExpires && `wygasa ${f.domainExpires.slice(0, 10)}${f.domainExpiryDays !== undefined ? ` (za ${f.domainExpiryDays} dni)` : ""}`].filter(Boolean);
+    if (domCtx.length) profile.push(`Domena: ${domCtx.join(" · ")}`);
+    if (f.isp && f.isp !== f.asnName && f.isp !== f.org) profile.push(`ISP / dostęp: ${f.isp}`);
+    if (f.shodanTags?.length || f.shodanRisks?.length || f.riskScore !== undefined) {
+      const repCtx = [f.riskScore !== undefined && `risk score ${f.riskScore}`, f.abuse?.length && `abuse ${f.abuse.slice(0, 2).join(", ")}`, f.shodanTags?.length && `Shodan: ${f.shodanTags.slice(0, 8).join(", ")}`, f.shodanRisks?.length && `ryzyka Shodan: ${f.shodanRisks.slice(0, 5).join(", ")}`].filter(Boolean);
+      if (repCtx.length) profile.push(`Reputacja/kontekst: ${repCtx.join(" · ")}`);
+    }
+    if (f.subdomainRisk) profile.push(`Ryzyko subdomen: ${f.subdomainRisk.score}/100 · ${f.subdomainRisk.label}`);
+    if (f.riskyServices?.length) profile.push(`Ryzykowne usługi: ${f.riskyServices.slice(0, 12).join(", ")}${f.riskyServices.length > 12 ? " …" : ""}`);
     const edge = [f.edgeProvider && `CDN/${f.edgeProvider}`, f.waf && `WAF: ${f.waf}`, f.dnsProvider && `DNS: ${f.dnsProvider}`].filter(Boolean);
     if (edge.length) profile.push(`Warstwa brzegowa: ${edge.join(" · ")}`);
     const httpCtx = [f.httpTitle && `tytuł „${f.httpTitle}”`, f.serverHeader && `Server: ${f.serverHeader}`, f.poweredBy && `X-Powered-By: ${f.poweredBy}`].filter(Boolean);
@@ -7065,9 +7358,19 @@ function buildPriorities(f: Facts): Card | null {
     if (f.securityTxt?.length) sec.push(`security.txt: ✅ ${f.securityTxt.slice(0, 2).join(" | ")}`); else if (f.hostname) sec.push("security.txt: brak (RFC 9116)");
     if (sec.length) rows.push({ k: "🔐 TLS / DNS / poczta — stan ochrony (szybki audyt konfiguracji)", v: sec.join("\n") });
   }
+  {
+    const matchedLines: string[] = [];
+    for (const c of (f.cveDetails || []).slice(0, 10)) {
+      const appHtml = cveMatchedAppsHtml(f, c.id);
+      if (appHtml) matchedLines.push(`<b>${esc(c.id)}</b>${c.kev ? " 🔥KEV" : ""}${c.cvss ? ` CVSS ${c.cvss}` : ""} — ${appHtml}`);
+    }
+    if (matchedLines.length) rows.push({ k: "🎯 CVE dopasowane do aplikacji — exploity dla wykrytej wersji (do pobrania)", v: matchedLines.join("<br>"), html: true });
+  }
   rows.push({ k: "🗺️ Plan pracy (kolejność wg wpływu)", v: items.slice(0, 8).map((it, i) => `${i + 1}. [${labelMap[it.severity]}] ${it.label}${it.action ? ` → ${it.action}` : ""}`).join("\n") });
   rows.push({ k: "🧩 Burp Suite — BApps i technika pod wykryty stack", v: burpStackPlaybook(f).map(line => `• ${line}`).join("\n") });
   rows.push({ k: "🔬 Plan testów per technologia (co / czym / dowód)", v: techPentestChecklist(f).join("\n") });
+  rows.push({ k: "🧭 OWASP Top 10 (2021) — sygnały w tym celu, test w Burp, wymagany dowód", v: owaspTop10Checklist(f).join("\n") });
+  rows.push({ k: "🎖️ MITRE ATT&CK — techniki dopasowane do sygnałów (hipoteza → test → dowód)", v: attackTechniques(f).join("\n") });
   rows.push({ k: "⛓️ Łańcuchy ataku / scenariusze (co z czym łączyć)", v: attackChains(f).join("\n") });
   items.forEach((item, index) => {
     const srcLine = `\nŹródło danych: ${prioritySource(item.label)}`;
@@ -7169,6 +7472,11 @@ function buildAttackSurface(f: Facts): Card | null {
     if (f.shodanRisks?.length) inv.push(`Shodan ryzyka: ${f.shodanRisks.slice(0, 10).join(", ")}`);
     if (f.shodanTagDetails?.length) inv.push(`Shodan szczegóły tagów: ${f.shodanTagDetails.slice(0, 8).join(" · ")}`);
     if (f.reverseIpCount !== undefined) inv.push(`Domen na współdzielonym IP: ${f.reverseIpCount}${f.hostnames?.length ? ` (${f.hostnames.slice(0, 10).join(", ")}${f.hostnames.length > 10 ? " …" : ""})` : ""}`);
+    if (f.domainRegistrar || f.domainCreated || f.domainExpires) inv.push(`Domena (rejestracja): ${[f.domainRegistrar && `rejestrator ${f.domainRegistrar}`, f.domainCreated && `utworzona ${f.domainCreated}${f.domainAgeDays !== undefined ? ` (${f.domainAgeDays} dni)` : ""}`, f.domainExpires && `wygasa ${f.domainExpires}${f.domainExpiryDays !== undefined ? ` (za ${f.domainExpiryDays} dni)` : ""}`].filter(Boolean).join(" · ")}`);
+    if (f.isp && f.isp !== f.asnName && f.isp !== f.org) inv.push(`ISP / dostęp: ${f.isp}`);
+    if (f.allocation || f.allocationName) inv.push(`Alokacja RIR: ${[f.allocation, f.allocationName].filter(Boolean).join(" · ")}${f.rir ? ` · ${f.rir}` : ""}`);
+    if (f.abuse?.length || f.riskScore !== undefined || f.risk?.length) inv.push(`Reputacja/abuse (RDAP): ${[f.abuse?.length ? `abuse ${f.abuse.slice(0, 3).join(", ")}` : "", f.riskScore !== undefined ? `risk score ${f.riskScore}` : "", f.risk?.length ? `flagi: ${f.risk.slice(0, 5).join(", ")}` : ""].filter(Boolean).join(" · ")}`);
+    if (f.baseDomain && f.baseDomain !== f.hostname) inv.push(`Domena bazowa: ${f.baseDomain}`);
     if (inv.length > 1) add("🗂️ Inwentarz celu (hosty i usługi)", inv.join("\n"));
     if (f.scanDelta) add("🔄 Zmiany od poprzedniego skanu (porównanie lokalne)", f.scanDelta);
     {
@@ -7270,6 +7578,7 @@ function buildAttackSurface(f: Facts): Card | null {
       }).join("\n") + "\n\nUżyj tylko w zatwierdzonym zakresie; najpierw pasywne potwierdzenie banneru (-sV), dopiero potem skrypty NSE wskazane dla usługi.");
     }
     if (f.webUrls?.length) add("Adresy web na portach", f.webUrls.slice(0, 20).join("\n"));
+    if (f.portActions?.length) add("Porty krytyczne/wysokie — lista akcji", f.portActions.slice(0, 25).join(", "));
     if (f.riskyServices?.length) add("🔴 Ryzykowne usługi", f.riskyServices.join(", "));
     if (f.openAdminPanels?.length) add("Panele administracyjne", f.openAdminPanels.join(", "));
   }
@@ -7363,10 +7672,13 @@ function buildAttackSurface(f: Facts): Card | null {
     const stale = f.wpChecks.filter(c => c.outdated);
     web.push(`WordPress — komponenty (${f.wpChecks.length}, nieaktualne: ${stale.length}):\n${f.wpChecks.map(c => `${c.kind === "plugin" ? "wtyczka" : "motyw"} ${c.slug}: ${c.detected}${c.latest ? ` → ${c.latest}` : ""}${c.outdated ? " 🔴" : c.outdated === false ? " ✅" : ""}${c.lastUpdated ? ` · aktualizacja ${c.lastUpdated}` : ""}${c.tested ? ` · tested WP ${c.tested}` : ""}`).join("\n")}${stale.length ? "\n→ Nieaktualne wtyczki/motywy to częsty wektor wejścia. Sprawdź CVE w WPScan/NVD i zaktualizuj." : ""}`);
   }
+  if (f.internalLinks?.length) web.push(`Linki wewnętrzne z HTML (${f.internalLinks.length}): ${f.internalLinks.slice(0, 15).join(", ")}${f.internalLinks.length > 15 ? " …" : ""}`);
+  if (f.htmlEmails?.length && !pi?.emails?.length) web.push(`E-maile w HTML: ${f.htmlEmails.slice(0, 10).join(", ")}`);
   if (f.externalLinks?.length) {
     const hosts = uniq(f.externalLinks.map(link => { try { return new URL(link).hostname; } catch { return ""; } }).filter(Boolean));
     web.push(`Linki zewnętrzne: ${f.externalLinks.length} · hosty: ${hosts.slice(0, 15).join(", ")}`);
   }
+  if (f.externalHosts?.length) web.push(`Zewnętrzne hosty linków (${f.externalHosts.length}): ${f.externalHosts.slice(0, 15).join(", ")}${f.externalHosts.length > 15 ? " …" : ""}`);
   if (f.pageInfo?.endpoints?.length) web.push("Pentester (endpointy/API): każdy endpoint z JS sprawdź w Burpie pod autoryzacją (podmiana tokenu), IDOR (zmiana ID obiektu) i walidacją typów/argumentów — najpierw odczyt, zapis tylko w RoE.");
   if (f.pageInfo?.forms) web.push(`Pentester (formularze: ${f.pageInfo.forms}${f.pageInfo.passwordForms ? `, w tym ${f.pageInfo.passwordForms} z hasłem` : ""}): przy logowaniu/rejestracji sprawdź HTTPS, metodę POST, token CSRF, komunikaty błędów bez enumeracji kont oraz limity prób (lockout/rate-limit) — w Burp Intercept/Repeater.`);
   if (f.pageInfo?.sourceMaps?.length) web.push("Pentester (source maps): pobierz mapę z HTTP history, odtwórz strukturę modułów i przeszukaj źródła pod endpointy oraz sekrety (gitleaks) — source mapa to kod źródłowy ujawniony publicznie.");
@@ -7419,6 +7731,8 @@ function buildAttackSurface(f: Facts): Card | null {
   if (f.securityTxt?.length) dns.push(`security.txt: ${f.securityTxt.slice(0, 5).join(", ")}`);
   if (f.zoneTransfer?.length) dns.push(`🔴 AXFR: ${f.zoneTransfer.length} rekordów — ${f.zoneTransfer.slice(0, 15).join(", ")}${f.zoneTransfer.length > 15 ? " …" : ""}`);
   if (f.certCount !== undefined) dns.push(`Certyfikaty CT: ${f.certCount}${f.certExpired ? ` · wygasłe: ${f.certExpired}` : ""}${f.certWildcard ? ` · wildcard: ${f.certWildcard}` : ""}`);
+  if (f.certIssuers?.length) dns.push(`Wystawcy certyfikatów w CT: ${f.certIssuers.slice(0, 8).join(", ")}`);
+  if (f.takeoverVerified?.length) dns.push(`Weryfikacja takeover (dowody): ${f.takeoverVerified.map(t => `${t.host}${t.service ? ` (${t.service})` : ""}: ${t.evidence}`).join(" · ")}`);
   if (f.tlsLatest) dns.push(`TLS: ${[f.tlsLatest.issuer && `wystawca ${f.tlsLatest.issuer}`, f.tlsLatest.notAfter && `do ${f.tlsLatest.notAfter}`, f.tlsLatest.names?.length ? `SAN: ${f.tlsLatest.names.slice(0, 8).join(", ")}` : ""].filter(Boolean).join(" · ")}`);
   if (f.tlsLatest?.notAfter) { const tlsDays = Math.ceil((new Date(f.tlsLatest.notAfter).getTime() - Date.now()) / 864e5); if (Number.isFinite(tlsDays)) dns.push(tlsDays < 0 ? `⚠️ Certyfikat TLS wygasł ${-tlsDays} dni temu` : `Certyfikat TLS wygasa za ${tlsDays} dni`); }
   if (f.dmarcTestMode || (f.dmarcPolicy && /^(none|brak)/i.test(f.dmarcPolicy))) dns.push("DMARC w praktyce: p=none albo tryb testowy t=y tylko raportuje i niczego nie blokuje — fałszywe wiadomości z Twojej domeny przejdą; po analizie raportów rua przejdź do p=quarantine, potem p=reject.");
@@ -7458,7 +7772,9 @@ function buildAttackSurface(f: Facts): Card | null {
         const srcNames = [...new Set(links.map(l => l.source))].join(", ");
         const msfLink = links.find(l => l.source.startsWith("Metasploit (GitHub)"));
         const hintLine = msfLink ? `\n  Podpowiedź: MSF${msfUseHint(msfLink.url, f.hostname || f.ip)} · źródła: ${esc(srcNames)}` : hasMsf ? `\n  Podpowiedź: moduł MSF na liście powyżej · źródła: ${esc(srcNames)}` : `\n  Podpowiedź: brak modułu MSF dla tego CVE (zweryfikowano drzewo frameworka) — zacznij od pobranego PoC powyżej; opcjonalnie w konsoli: search cve:${esc(cveNumber(c.id))}  (następnie use MODUŁ ; set RHOSTS ${esc(f.hostname || f.ip || "CEL")} ; check) · źródła: ${esc(srcNames)}`;
-        return `${esc(c.id)} (✅ ${links.length} bezpośrednich, istniejących stron):\n${links.slice(0, 6).map(l => `  • [${esc(l.source)}] ${linkHtml(exploitDownloadHref(l.url), l.label)}${l.note ? ` — ${esc(l.note)}` : ""}${l.versionMatch ? " · 🎯 prawdopodobnie dla tej wersji" : ""}${msfUseHint(l.url, f.hostname || f.ip)} · ${esc(burpTipFor(l, `${c.title || ""} ${(c.description || "").slice(0, 300)}`))}`).join("\n")}${hintLine}\n  Jak testować (klasa błędu — ${esc(String(c.cwe || c.severity || "ogólna"))}): ${esc(cveTestHint(c))}`;
+        const matchedApps = cveMatchedAppsHtml(f, c.id);
+        const matchedLine = matchedApps ? `\n  🎯 ${matchedApps}` : "";
+        return `${esc(c.id)} (✅ ${links.length} bezpośrednich, istniejących stron):\n${links.slice(0, 6).map(l => `  • [${esc(l.source)}] ${linkHtml(exploitDownloadHref(l.url), l.label)}${l.note ? ` — ${esc(l.note)}` : ""}${l.versionMatch ? " · 🎯 prawdopodobnie dla tej wersji" : ""}${msfUseHint(l.url, f.hostname || f.ip)} · ${esc(burpTipFor(l, `${c.title || ""} ${(c.description || "").slice(0, 300)}`))}`).join("\n")}${hintLine}\n  Jak testować (klasa błędu — ${esc(String(c.cwe || c.severity || "ogólna"))}): ${esc(cveTestHint(c))}${matchedLine}`;
       }).join("\n");
       const srcCounts = new Map<string, number>();
       for (const links of Object.values(f.exploitPoCs || {})) for (const l of links) srcCounts.set(l.source, (srcCounts.get(l.source) || 0) + 1);
@@ -7490,6 +7806,8 @@ function buildAttackSurface(f: Facts): Card | null {
   if (f.otxPulseRange) osint.push(`OTX zakres pulsów: ${f.otxPulseRange}`);
   if (f.otxPassiveCount || f.otxUrlCount || f.otxMalwareCount) osint.push(`OTX zakres danych: ${[f.otxPassiveCount ? `passive DNS ${f.otxPassiveCount}` : "", f.otxUrlCount ? `URL ${f.otxUrlCount}` : "", f.otxMalwareCount ? `malware ${f.otxMalwareCount}` : ""].filter(Boolean).join(" · ")}`);
   if (f.otxAuthors?.length) osint.push(`OTX autorzy pulsów: ${f.otxAuthors.slice(0, 12).join(", ")}`);
+  if (f.otxPulseDetails?.length) osint.push(`OTX pulsy — szczegóły (kontekst kampanii):\n${f.otxPulseDetails.slice(0, 8).map(pl => `- ${pl.name || pl.id || "puls"}${pl.author ? ` · autor ${pl.author}` : ""}${pl.created ? ` · ${pl.created.slice(0, 10)}` : ""}${pl.tlp ? ` · TLP:${pl.tlp}` : ""}${pl.tags?.length ? ` · tagi: ${pl.tags.slice(0, 6).join(", ")}` : ""}${pl.malware?.length ? ` · malware: ${pl.malware.slice(0, 4).join(", ")}` : ""}${pl.adversary ? ` · adwersarz: ${pl.adversary}` : ""}${pl.countries?.length ? ` · kraje: ${pl.countries.slice(0, 5).join(", ")}` : ""}${pl.attackIds?.length ? ` · ATT&CK: ${pl.attackIds.slice(0, 4).join(", ")}` : ""}`).join("\n")}${f.otxPulseDetails.length > 8 ? `\n… +${f.otxPulseDetails.length - 8} dalszych pulsów` : ""}`);
+  if (f.bgpLgNextHops?.length) osint.push(`BGP next-hop (LG): ${f.bgpLgNextHops.slice(0, 10).join(", ")}`);
   if (f.otxCountries?.length || f.otxIndustries?.length) osint.push(`OTX kontekst: ${[f.otxCountries?.length ? `kraje ${f.otxCountries.slice(0, 8).join(", ")}` : "", f.otxIndustries?.length ? `branże ${f.otxIndustries.slice(0, 6).join(", ")}` : ""].filter(Boolean).join(" · ")}`);
   if (f.otxRelated?.length) osint.push(`OTX ATT&CK / referencje: ${f.otxRelated.map(r => `${r.label}: ${r.count}${r.sample.length ? ` (${r.sample.slice(0, 5).join(", ")})` : ""}`).join(" · ")}`);
   if (f.dnsblListed?.length) {
@@ -7611,7 +7929,6 @@ function buildAttackSurface(f: Facts): Card | null {
   burp.push("Kolejność w Burpie krok po kroku: 1) ustaw Scope na cel, 2) przejrzyj Site map/HTTP history z tego skanowania, 3) jedno żądanie w Repeaterze z payloadem z PoC, 4) Intruder tylko po potwierdzeniu podatnego parametru w Repeaterze, 5) Collaborator tylko dla podejrzanych wywołań zwrotnych, 6) Save items jako dowód po każdym potwierdzonym ustaleniu.");
   burp.push("Workspace i zapis: utwórz osobny projekt Burpa dla tego celu, oznaczaj żądania kolorami (czerwony = potwierdzona podatność, żółty = hipoteza do sprawdzenia, zielony = czysty odczyt), a po każdej sesji zapisuj Save items razem z komendą z terminala, która wywołała ruch.");
   burp.push("Bazy danych a Burp: Burp dotyczy HTTP(S) — dla baz (PostgreSQL/MySQL/Redis/Mongo/Elastic) nie ma testów w Repeaterze; tamtejszy dowód to banner/wersja (nmap -sV) i wynik logowania własnym kontem testowym z terminala, zapisane jak komenda + czas + wynik.");
-  burp.push("Workflow: najpierw pasywnie zmapuj (Site map + HTTP history), potem 1 żądanie w Repeaterze z payloadem z PoC, dopiero potem ewentualny Intruder z małą listą payloadów z exploitu. Zapisuj żądanie/odpowiedź jako dowód (Burp → Save items). Zacznij od jednego żądania w Repeaterze i dopiero po potwierdzeniu różnicy w odpowiedzi rozważ Intrudera.");
 
   {
     const cmdHostP = f.hostname || (f.ip && f.ip.includes(":") ? `[${f.ip}]` : f.ip || "<host>");
@@ -7740,8 +8057,8 @@ function buildAttackSurface(f: Facts): Card | null {
     if ((f.openPorts || []).includes(7474)) toolLine("curl (Neo4j)", "discovery usługi bez logowania", `curl -sk https://${hostA}:7474/`, "JSON discovery z listą endpointów");
     if (arsenal.length) add("🧰 Arsenał pentestera — narzędzia na ten cel (odczyt → potwierdzenie wersji → PoC)", arsenal.join("<br>") + "<br><i>Narzędzia aktywne (ffuf/nuclei/WPScan) uruchamiaj wyłącznie w uzgodnionym zakresie i tempie; komendę, czas i wynik zapisuj jako dowód. Burp Suite: szczegółowy workflow w sekcji poniżej.</i>", true);
   }
-  add("🧾 Metodologia, źródła i ograniczenia", "CO ROBI SKANER (pasywnie, bez exploitowania): zbiera fakty z publicznych źródeł (Shodan InternetDB, RIPEstat/BGP, RDAP, DoH Google/Cloudflare, logi CT crt.sh/certspotter, AlienVault OTX, HackerTarget, DNSBL, NVD/CIRCL/CVE.org, endoflife.date, WordPress.org) oraz odczytuje nagłówki, HTML i certyfikaty usług webowych.\nCZEGO NIE ROBI: nie loguje się na konta, nie łamie haseł, nie wysyła payloadów exploitów i nie wykonuje ataków — sekcje PoC i narzędzi to wskazówki do ręcznej weryfikacji w uzgodnionym zakresie.\nJAK CZYTAĆ WYNIKI: pewność obserwacji (otwarty port, nagłówek, rekord DNS) jest wysoka, ale dopasowanie CVE do wersji z bannera to hipoteza — zawsze potwierdzaj wersję drugim źródłem (nmap -sV, plik readme/changelog, odpowiedź aplikacji). Dane historyczne (OTX, BGP, Wayback, CT) mogą być nieaktualne albo dotyczyć współdzielonego hostingu — traktuj je jako wskazówki do skorelowania z logami celu.\nŚWIEŻOŚĆ: wynik jest migawką z chwili skanowania; przy podejrzeniu zmiany infrastruktury przeskanuj ponownie (porównanie z poprzednim skanem pokaże deltę). Kolejność kart odzwierciedla tok pracy pentestera: fakty pasywne, interpretacja, narzędzia weryfikacji, dopiero PoC. W praktyce pentestera: najpierw fakty pasywne (ta karta), potem potwierdzenie na żywo narzędziami z arsenału, dopiero na końcu PoC w labie/stagingu. Kolejność kart odzwierciedla tok pracy pentestera: fakty pasywne, interpretacja, narzędzia weryfikacji, dopiero PoC.");
-  add("⚠️ Bezpieczeństwo testów PoC (rules of engagement)", "ZASADY BEZPIECZNEJ WERYFIKACJI (RoE): 1) Zakres na piśmie: dozwolone hosty, porty, techniki i okno czasowe — poza zakresem nie testujesz niczego, także „tylko sprawdzę”. 2) Środowisko: produkcję testuj nieinwazyjnie (check, banner, odczyt), pełne PoC najpierw na kopii/stagingu; zatrzymaj test przy oznakach wpływu na produkcję. 3) Zakazy domyślne: bez DoS, bez brute-force i credential stuffing na prawdziwych kontach, bez destrukcji i ekstrakcji danych, bez zmieniania danych produkcyjnych. 4) Tempo: małe, ręczne kroki (jedna zmienna naraz), przerwa przy błędach 5xx albo wzroście obciążenia; uzgodnij kontakt alarmowy po stronie właściciela. 5) Dowody i higiena: zapisuj komendę, czas i odpowiedź dla każdego ustalenia; sekrety z testów nie trafiają do raportu wprost (tylko zredagowane). 6) Po teście: doprowadź środowisko do stanu początkowego, usuń konta testowe i zgłoś krytyczne ustalenia od razu, nie dopiero w raporcie końcowym. Przy podejrzeniu aktywnego włamania (nietypowy ruch, obce sesje) przerwij testy i od razu eskaluj do właściciela — to nie jest już zwykły test, tylko incydent. Dokumentuj komunikację (kto, kiedy, co uzgodniono) razem z dowodami. Dane osobowe znalezione w testach zgłaszaj tylko kanałem uzgodnionym z właścicielem i nie kopiuj ich do raportu wprost. Dokumentuj komunikację (kto, kiedy, co uzgodniono) razem z dowodami.");
+  add("🧾 Metodologia, źródła i ograniczenia", "CO ROBI SKANER (pasywnie, bez exploitowania): zbiera fakty z publicznych źródeł (Shodan InternetDB, RIPEstat/BGP, RDAP, DoH Google/Cloudflare, logi CT crt.sh/certspotter, AlienVault OTX, HackerTarget, DNSBL, NVD/CIRCL/CVE.org, endoflife.date, WordPress.org) oraz odczytuje nagłówki, HTML i certyfikaty usług webowych.\nCZEGO NIE ROBI: nie loguje się na konta, nie łamie haseł, nie wysyła payloadów exploitów i nie wykonuje ataków — sekcje PoC i narzędzi to wskazówki do ręcznej weryfikacji w uzgodnionym zakresie.\nJAK CZYTAĆ WYNIKI: pewność obserwacji (otwarty port, nagłówek, rekord DNS) jest wysoka, ale dopasowanie CVE do wersji z bannera to hipoteza — zawsze potwierdzaj wersję drugim źródłem (nmap -sV, plik readme/changelog, odpowiedź aplikacji). Dane historyczne (OTX, BGP, Wayback, CT) mogą być nieaktualne albo dotyczyć współdzielonego hostingu — traktuj je jako wskazówki do skorelowania z logami celu.\nŚWIEŻOŚĆ: wynik jest migawką z chwili skanowania; przy podejrzeniu zmiany infrastruktury przeskanuj ponownie (porównanie z poprzednim skanem pokaże deltę). Kolejność kart odzwierciedla tok pracy pentestera: najpierw fakty pasywne (ta karta), potem potwierdzenie na żywo narzędziami z arsenału, a na końcu PoC w labie/stagingu.");
+  add("⚠️ Bezpieczeństwo testów PoC (rules of engagement)", "ZASADY BEZPIECZNEJ WERYFIKACJI (RoE): 1) Zakres na piśmie: dozwolone hosty, porty, techniki i okno czasowe — poza zakresem nie testujesz niczego, także „tylko sprawdzę”. 2) Środowisko: produkcję testuj nieinwazyjnie (check, banner, odczyt), pełne PoC najpierw na kopii/stagingu; zatrzymaj test przy oznakach wpływu na produkcję. 3) Zakazy domyślne: bez DoS, bez brute-force i credential stuffing na prawdziwych kontach, bez destrukcji i ekstrakcji danych, bez zmieniania danych produkcyjnych. 4) Tempo: małe, ręczne kroki (jedna zmienna naraz), przerwa przy błędach 5xx albo wzroście obciążenia; uzgodnij kontakt alarmowy po stronie właściciela. 5) Dowody i higiena: zapisuj komendę, czas i odpowiedź dla każdego ustalenia; sekrety z testów nie trafiają do raportu wprost (tylko zredagowane). 6) Po teście: doprowadź środowisko do stanu początkowego, usuń konta testowe i zgłoś krytyczne ustalenia od razu, nie dopiero w raporcie końcowym. Przy podejrzeniu aktywnego włamania (nietypowy ruch, obce sesje) przerwij testy i od razu eskaluj do właściciela — to nie jest już zwykły test, tylko incydent. Dokumentuj komunikację (kto, kiedy, co uzgodniono) razem z dowodami. Dane osobowe znalezione w testach zgłaszaj tylko kanałem uzgodnionym z właścicielem i nie kopiuj ich do raportu wprost.");
   {
     const msfBlock: string[] = [];
     for (const c of f.cveDetails?.slice(0, 2) || []) {
@@ -7771,6 +8088,8 @@ function buildAttackSurface(f: Facts): Card | null {
   add("🧩 Burp Suite — BApps i technika pod wykryty stack", burpStackPlaybook(f).map(line => `• ${line}`).join("\n"));
   add("🧪 Burp Repeater — gotowe szkice żądań (Raw)", burpRawTemplates(f));
   add("🔬 Plan testów per technologia (co / czym / dowód)", techPentestChecklist(f).join("\n"));
+  add("🧭 OWASP Top 10 (2021) — sygnały w tym celu, test w Burp, wymagany dowód", owaspTop10Checklist(f).join("\n"));
+  add("🎖️ MITRE ATT&CK — techniki dopasowane do sygnałów (hipoteza → test → dowód)", attackTechniques(f).join("\n"));
   add("⛓️ Łańcuchy ataku / scenariusze (co z czym łączyć)", attackChains(f).join("\n"));
   if (f.pageInfo?.sourceMaps?.length) next.push("Pobierz source mapy z HTTP history i przeszukaj źródła pod endpointy/sekrety (gitleaks) — mapa dowodzi struktury aplikacji.");
   if (f.certExpired) next.push("Sprawdź na żywo daty i SAN-y certyfikatu (openssl s_client) i zaplanuj odnowienie łańcucha TLS.");
