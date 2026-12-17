@@ -132,6 +132,9 @@ type Facts = {
   surfaceScore?: number; surfaceGrade?: string;
   scanDelta?: string; scanNewKev?: string[]; scanScoreDelta?: number;
   dnsblScore?: number;
+  urlscanScans?: number; urlscanTech?: string[]; urlscanServers?: string[]; urlscanHosts?: string[];
+  greynoise?: { classification?: string; name?: string; noise?: boolean; riot?: boolean; lastSeen?: string; link?: string };
+  kevFeedCount?: number;
   _countryVotes?: Record<string, number>;
   _asnVotes?: Record<string, number>;
   _cityVotes?: Record<string, number>;
@@ -1639,6 +1642,253 @@ async function probeShodan(ip: string, facts: Facts, out: Card[]) {
     }
   }
 }
+/** Wzbogacenie karty Shodan InternetDB po etapie CVE/exploitów: CVSS/EPSS/KEV, opis, PoC, CPE→CVE→exploit i komendy weryfikacji. */
+function enrichShodanCard(facts: Facts, cards: Card[]): void {
+  const card = cards.find(c => c.title === "Shodan InternetDB");
+  if (!card) return;
+  const cveRow = card.rows.find(r => r.k === "CVE (Shodan)")?.v || "";
+  const shodanIds = uniq([...cveRow.matchAll(/CVE-\d{4}-\d+/gi)].map(m => m[0].toUpperCase()));
+  const ids = shodanIds.length ? shodanIds : uniq((facts.cves || []).filter(id => /^CVE-\d{4}-\d+$/i.test(id)).map(id => id.toUpperCase()));
+  const metaOf = (id: string) => (facts.cveDetails || []).find(c => c.id.toUpperCase() === id.toUpperCase());
+  const host = facts.hostname || facts.ip || "<host>";
+  if (ids.length) {
+    const sorted = ids.slice().sort((a, b) => {
+      const ma = metaOf(a), mb = metaOf(b);
+      return ((mb?.kev ? 1 : 0) - (ma?.kev ? 1 : 0)) || ((mb?.cvss || 0) - (ma?.cvss || 0)) || ((mb?.epss || 0) - (ma?.epss || 0));
+    });
+    const lines = sorted.slice(0, 20).map(id => {
+      const m = metaOf(id);
+      const bits = [
+        m?.kev ? "🔥 KEV (aktywnie wykorzystywane)" : "",
+        m?.cvss !== undefined ? `CVSS ${m.cvss}${m.severity ? ` (${m.severity})` : ""}` : "",
+        m?.epss !== undefined ? `EPSS ${(m.epss * 100).toFixed(2)}%${m.percentile !== undefined ? ` (percentyl ${(m.percentile * 100).toFixed(1)}%)` : ""}` : "",
+        m?.cwe ? m.cwe : "",
+        m?.published ? `publikacja ${String(m.published).slice(0, 10)}` : "",
+      ].filter(Boolean);
+      const title = m?.title ? ` — ${esc(m.title.slice(0, 240))}` : "";
+      const links = (facts.exploitPoCs?.[id] || []).slice(0, 4).map(l => `${linkHtml(exploitDownloadHref(l.url), `⤓ ${l.label}`)} <span class="muted">(${esc(l.source)})</span>${msfUseHint(l.url, host)}`).join(" · ");
+      const poc = links || `brak zweryfikowanego PoC w tym biegu — szukaj: ${cveSearchLinksHtml(id)}`;
+      const extra = [
+        linkHtml(`https://nvd.nist.gov/vuln/detail/${encodeURIComponent(id)}`, "NVD"),
+        linkHtml(`https://www.cve.org/CVERecord?id=${encodeURIComponent(id)}`, "CVE.org"),
+        linkHtml(`https://www.cisa.gov/known-exploited-vulnerabilities-catalog?search_api_fulltext=${encodeURIComponent(id)}`, "CISA KEV"),
+        linkHtml(`https://api.first.org/data/v1/epss?cve=${encodeURIComponent(id)}`, "EPSS API"),
+      ].join(" · ");
+      return `<b>${esc(id)}</b>${title}<br>&nbsp;&nbsp;${bits.join(" · ") || "brak metadanych CVSS/EPSS w tej sesji (NVD/CIRCL mogły nie odpowiedzieć)"}<br>&nbsp;&nbsp;✅ <b>PoC:</b> ${poc}<br>&nbsp;&nbsp;🔗 ${extra}`;
+    });
+    upsertRow(card, "🧠 CVE z Shodana — opis, CVSS, EPSS, KEV i priorytet (pełny kontekst)", lines.join("<br>"), true);
+    const burp = sorted.slice(0, 10).map(id => {
+      const m = metaOf(id);
+      const links = facts.exploitPoCs?.[id] || [];
+      const tip = links.length ? burpTipFor(links[0], `${m?.title || ""} ${(m?.description || "").slice(0, 300)}`) : "Burp: potwierdź wersję usługi w Repeaterze (nagłówek/body), a następnie odtwórz żądanie z PoC 1:1 w Repeaterze; Intruder tylko na parametrze z PoC.";
+      return `• ${id}${m?.kev ? " 🔥KEV" : ""}${m?.cvss !== undefined ? ` CVSS ${m.cvss}` : ""} — ${tip}`;
+    });
+    upsertRow(card, "🧪 CVE z Shodana — jak testować w Burp (per CVE → akcja → dowód)", `${burp.join("\n")}\nDowód: żądanie i odpowiedź z Repeatera + czas + banner wersji usługi; przy KEV wynik check modułu MSF, jeśli istnieje.`, false);
+  }
+  {
+    const cpeTechs: Tech[] = [];
+    for (const cpe of facts.cpes || []) {
+      const p = parseCpe(cpe);
+      if (p?.version) cpeTechs.push({ name: p.product.replace(/_/g, " "), version: p.version, source: "CPE" });
+    }
+    if (cpeTechs.length) {
+      const seenKey = new Set<string>();
+      const lines = cpeTechs.filter(t => { const k = `${t.name} ${t.version}`.toLowerCase(); if (seenKey.has(k)) return false; seenKey.add(k); return true; }).slice(0, 15).map(t => {
+        const cveIds = techCveIds(facts, t);
+        const direct: ExploitLink[] = [];
+        const seenUrl = new Set<string>();
+        for (const l of facts.versionExploits?.[`${t.name} ${t.version}`.toLowerCase()] || []) { if (!seenUrl.has(l.url)) { seenUrl.add(l.url); direct.push(l); } }
+        for (const id of cveIds) for (const l of facts.exploitPoCs?.[id.toUpperCase()] || []) { if (!seenUrl.has(l.url)) { seenUrl.add(l.url); direct.push(l); } }
+        const dl = direct.slice(0, 5).map(l => `${linkHtml(exploitDownloadHref(l.url), `⤓ ${l.label}`)} <span class="muted">(${esc(l.source)})</span>${msfUseHint(l.url, host)}`).join(" · ");
+        const search = exploitSearchLinksFor(t.name, t.version).slice(0, 6).map(l => linkHtml(l.url, l.source)).join(" · ");
+        const cves = cveIds.length ? cveIds.slice(0, 8).map(id => { const m = metaOf(id); return `${esc(id)}${m?.kev ? " 🔥KEV" : ""}${m?.cvss !== undefined ? ` (CVSS ${m.cvss})` : ""}`; }).join(", ") : "brak dopasowanych CVE w tej sesji";
+        return `<b>${esc(t.name)} ${esc(t.version)}</b> — CVE: ${cves}<br>&nbsp;&nbsp;${dl ? `✅ <b>PoC:</b> ${dl}` : "⚠️ brak zweryfikowanego PoC dla tego CPE w tym biegu"}<br>&nbsp;&nbsp;🔎 ${search}`;
+      });
+      upsertRow(card, "🎯 CPE z Shodana → CVE → gotowe PoC (pobrania) → wyszukiwarki", lines.join("<br>"), true);
+    }
+  }
+  {
+    const ipS = facts.ip || "<ip>";
+    const ports = (facts.openPorts || []).slice(0, 40).join(",") || "80,443";
+    const cmds = [
+      `nmap -sV -sC -Pn -p ${ports} ${host}${host === ipS ? "" : ` (IP: ${ipS})`}`,
+      `nmap -Pn -p ${ports} --script http-title,http-headers,http-methods,ssl-cert ${host}`,
+      `curl -skI https://${host}/ · curl -skI http://${ipS}/ · whatweb https://${host}/`,
+      `Shodan (pełne dane): https://www.shodan.io/host/${encodeURIComponent(ipS)} · Censys: https://search.censys.io/hosts/${encodeURIComponent(ipS)}`,
+    ];
+    upsertRow(card, "⌨️ Weryfikacja Shodana na żywo (banner → wersja → CVE/PoC → dowód)", `${cmds.join("\n")}\nShodan InternetDB to snapshot pasywny — każdy port i CVE potwierdź własnym skanem (najpierw banner, bez agresywnych skryptów).`);
+  }
+}
+/** CISA KEV — pełny, publiczny feed (JSON, bez klucza). Cache w pamięci między skanami; dopasowanie po CVE ID. */
+let cachedKevFeed: Map<string, { due?: string; added?: string; ransomware?: string; vendor?: string; product?: string; name?: string }> | null = null;
+let cachedKevFeedAt = 0;
+async function getKevFeed(): Promise<Map<string, { due?: string; added?: string; ransomware?: string; vendor?: string; product?: string; name?: string }>> {
+  if (cachedKevFeed && Date.now() - cachedKevFeedAt < 6 * 60 * 60 * 1000) return cachedKevFeed;
+  const map = new Map<string, { due?: string; added?: string; ransomware?: string; vendor?: string; product?: string; name?: string }>();
+  try {
+    const res = await fetchWithTimeout("https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json", 20_000);
+    if (res.ok) {
+      const data: any = await res.json();
+      for (const v of Array.isArray(data?.vulnerabilities) ? data.vulnerabilities : []) {
+        const id = String(v?.cveID || "").toUpperCase();
+        if (!/^CVE-\d{4}-\d+$/.test(id)) continue;
+        map.set(id, {
+          added: v?.dateAdded ? String(v.dateAdded) : undefined,
+          due: v?.dueDate ? String(v.dueDate) : undefined,
+          ransomware: v?.knownRansomwareCampaignUse && !/^unknown$/i.test(String(v.knownRansomwareCampaignUse)) ? String(v.knownRansomwareCampaignUse) : undefined,
+          vendor: v?.vendorProject ? String(v.vendorProject) : undefined,
+          product: v?.product ? String(v.product) : undefined,
+          name: v?.vulnerabilityName ? String(v.vulnerabilityName) : undefined,
+        });
+      }
+    }
+  } catch { /* feed niedostępny — używamy CIRCL/NVD */ }
+  if (map.size) { cachedKevFeed = map; cachedKevFeedAt = Date.now(); return map; }
+  return cachedKevFeed || map;
+}
+/** URLScan.io — publiczne API wyszukiwania (bez klucza) + wyniki skanów (technologie Wappalyzera, hosty, IP, certyfikaty).
+ *  Dane historyczne; uzupełniają fingerprint aplikacji i listę punktów wejścia. */
+async function addUrlscanIntel(hostname: string | undefined, ip: string, facts: Facts, out: Card[]): Promise<void> {
+  const target = hostname || ip;
+  const q = hostname ? `domain:${hostname}` : `ip:${ip}`;
+  const search = await getJson(`https://urlscan.io/api/v1/search/?q=${encodeURIComponent(q)}&size=100`);
+  const results: any[] = Array.isArray(search?.results) ? search.results : [];
+  const rows: Row[] = [];
+  if (!results.length) {
+    rows.push({ k: "Wynik", v: `Brak publicznych skanów URLScan dla ${target} (API niedostępne, limit albo brak historii). Sprawdź ręcznie link poniżej.` });
+    rows.push({ k: "Linki", v: [linkHtml(`https://urlscan.io/domain/${encodeURIComponent(hostname || "")}`, "URLScan — domena"), linkHtml(`https://urlscan.io/ip/${encodeURIComponent(ip)}`, "URLScan — IP")].filter((x, i) => i === 0 ? !!hostname : true).join(" · "), html: true });
+    out.push({ title: "🔭 URLScan.io — historia skanów i technologie", rows });
+    return;
+  }
+  const pages = results.map(r => r?.page || {}).filter(p => Object.keys(p).length);
+  const tasks = results.map(r => r?.task || {});
+  const servers = new Map<string, number>();
+  const domains = new Map<string, number>();
+  const ips = new Map<string, number>();
+  const statuses = new Map<string, number>();
+  const issuers = new Map<string, number>();
+  const countries = new Map<string, number>();
+  const bump = (m: Map<string, number>, k?: unknown) => { const s = asStr(k); if (s) m.set(s, (m.get(s) || 0) + 1); };
+  for (const p of pages) {
+    bump(servers, p.server); bump(domains, p.domain); bump(ips, p.ip); bump(statuses, p.status); bump(issuers, p.tlsIssuer); bump(countries, p.country);
+  }
+  const fmtTop = (m: Map<string, number>, n = 15) => Array.from(m.entries()).sort((a, b) => b[1] - a[1]).slice(0, n).map(([k, v]) => `${k} (${v})`).join(" · ");
+  facts.urlscanScans = results.length;
+  facts.urlscanServers = Array.from(servers.keys());
+  // Najnowsze skany (unikalne wg UUID) — pobierz wynik dla technologii i list hostów/URL-i.
+  const seenUuid = new Set<string>();
+  const recent = results
+    .filter(r => {
+      const u = asStr(r?.task?.uuid) || asStr(r?._id);
+      if (!u || seenUuid.has(u)) return false;
+      seenUuid.add(u);
+      return true;
+    })
+    .sort((a, b) => String(b?.task?.time || "").localeCompare(String(a?.task?.time || "")))
+    .slice(0, 12);
+  const scanLines: string[] = [];
+  const scanLink = (r: any) => {
+    const uuid = asStr(r?.task?.uuid) || asStr(r?._id) || "";
+    return uuid ? linkHtml(`https://urlscan.io/result/${encodeURIComponent(uuid)}/`, uuid.slice(0, 8)) : "";
+  };
+  for (const r of recent) {
+    const p = r.page || {}, t = r.task || {};
+    const bits = [
+      t.time ? String(t.time).slice(0, 16).replace("T", " ") : "",
+      t.url ? String(t.url).slice(0, 140) : "",
+      p.status ? `HTTP ${p.status}` : "",
+      p.server ? `server: ${p.server}` : "",
+      p.ip ? `${p.ip}${p.asn ? ` (${p.asnname || p.asn})` : ""}` : "",
+      p.tlsIssuer ? `TLS: ${p.tlsIssuer}` : "",
+    ].filter(Boolean);
+    const mark = r.verdicts?.overall?.malicious ? " ⚠️ malicious" : "";
+    scanLines.push(`• ${bits.join(" · ")}${mark}${scanLink(r) ? ` · ${scanLink(r)}` : ""}`);
+  }
+  const techs = new Map<string, { name: string; version?: string; category?: string; source: string }>();
+  const listDomains = new Set<string>();
+  const listUrls = new Set<string>();
+  const listCerts: string[] = [];
+  const detailTargets = recent.slice(0, 4);
+  const details = await Promise.all(detailTargets.map(r => {
+    const uuid = asStr(r?.task?.uuid) || asStr(r?._id);
+    return uuid ? getJson(`https://urlscan.io/api/v1/result/${encodeURIComponent(uuid)}/`).catch(() => null) : Promise.resolve(null);
+  }));
+  for (const det of details) {
+    if (!det) continue;
+    for (const l of det?.lists?.domains || []) { const s = asStr(l); if (s) listDomains.add(s.toLowerCase().replace(/\.$/, "")); }
+    for (const l of det?.lists?.urls || []) { const s = asStr(l); if (s) listUrls.add(s); }
+    for (const cert of det?.lists?.certificates || []) {
+      const subj = asStr(cert?.subjectName), iss = asStr(cert?.issuer);
+      if (subj || iss) listCerts.push(`${subj || "?"}${iss ? ` — issuer: ${iss}` : ""}${cert?.validFrom || cert?.validTo ? ` (${String(cert?.validFrom || "").slice(0, 10)} → ${String(cert?.validTo || "").slice(0, 10)})` : ""}`);
+    }
+    const wp = det?.meta?.processors?.wappalyzer;
+    const proc: any[] = Array.isArray(wp) ? wp : Array.isArray(wp?.data) ? wp.data : Array.isArray(det?.meta?.processors) ? det.meta.processors : [];
+    for (const p of proc) {
+      const name = asStr(p?.name);
+      if (!name) continue;
+      const version = extractVersion(asStr(p?.version));
+      const cats = Array.isArray(p?.categories)
+        ? p.categories.map((c: any) => asStr(c?.name) || asStr(c) || "").filter(Boolean).join(", ")
+        : "";
+      const key = `${name} ${version || ""}`.toLowerCase();
+      if (!techs.has(key)) techs.set(key, { name, version, category: cats || "URLScan · Wappalyzer", source: "URLScan.io · Wappalyzer" });
+    }
+  }
+  for (const t of techs.values()) addTech(facts, { name: t.name, version: t.version, category: t.category, source: t.source });
+  facts.urlscanTech = Array.from(techs.values()).map(t => `${t.name}${t.version ? ` ${t.version}` : ""}`);
+  const base = facts.baseDomain || (hostname ? baseDomainOf(hostname) : "");
+  const hostsIn: string[] = [];
+  for (const d of listDomains) {
+    if (hostname && (d === hostname || d.endsWith(`.${hostname}`))) hostsIn.push(d);
+    else if (base && (d === base || d.endsWith(`.${base}`))) hostsIn.push(d);
+    if (base && (d === base || d.endsWith(`.${base}`))) facts.discoveredSubdomains = pushUnique(facts.discoveredSubdomains, [d]);
+  }
+  facts.urlscanHosts = Array.from(listDomains);
+  rows.push({ k: "Skanowania URLScan", v: `${results.length} publicznych skanów${search?.total !== undefined ? ` (API total: ${search.total})` : ""} dla ${target}${hostname ? ` · zapytanie: domain:${hostname}` : ` · zapytanie: ip:${ip}`}` });
+  rows.push({ k: "Ostatnie skany (czas · URL · status · serwer · IP/ASN · TLS)", v: scanLines.join("\n") || "—" });
+  rows.push({ k: "Serwery WWW w historii (URLScan)", v: fmtTop(servers) || "—" });
+  rows.push({ k: "Statusy HTTP w historii", v: fmtTop(statuses) || "—" });
+  rows.push({ k: "Domeny / hosty widziane w skanach", v: `W domenie celu (${hostsIn.length}): ${hostsIn.slice(0, 30).join(", ") || "—"}\nWszystkie (${listDomains.size}): ${Array.from(listDomains).slice(0, 40).join(", ") || "—"}` });
+  rows.push({ k: "Adresy IP widziane w skanach", v: fmtTop(ips, 20) || "—" });
+  rows.push({ k: "Kraje / issuery TLS", v: [fmtTop(countries, 10), fmtTop(issuers, 10)].filter(Boolean).join("\n") || "—" });
+  if (techs.size) {
+    rows.push({ k: "🧩 Technologie (Wappalyzer z URLScan — nazwa, wersja, kategoria)", v: Array.from(techs.values()).map(t => `• ${t.name}${t.version ? ` ${t.version}` : ""}${t.category ? ` — ${t.category}` : ""}`).join("\n") });
+  } else {
+    rows.push({ k: "🧩 Technologie (Wappalyzer z URLScan)", v: "Brak danych Wappalyzera w pobranych wynikach (skany mogły być prywatne/ukryte albo API wyniku ograniczone limitem)." });
+  }
+  if (listCerts.length) rows.push({ k: "Certyfikaty TLS z wyników skanów", v: uniq(listCerts).slice(0, 15).join("\n") });
+  if (listUrls.size) rows.push({ k: "Przykładowe URL-e ze skanów (do porównania z żywą mapą)", v: Array.from(listUrls).slice(0, 20).join("\n") });
+  rows.push({ k: "Linki", v: [hostname ? linkHtml(`https://urlscan.io/domain/${encodeURIComponent(hostname)}`, "URLScan — domena") : "", linkHtml(`https://urlscan.io/ip/${encodeURIComponent(ip)}`, "URLScan — IP")].filter(Boolean).join(" · "), html: true });
+  rows.push({ k: "Metodyka", v: "Publiczne API URLScan (search + result) bez klucza; dane pochodzą z historycznych skanów wykonanych przez społeczność URLScan — mogą być nieaktualne i nie muszą obejmować całej domeny. Technologie pochodzą z Wappalyzera użytego w skanie; wersje potwierdź na żywo (nmap/whatweb/curl)." });
+  out.push({ title: "🔭 URLScan.io — historia skanów i technologie", rows });
+}
+/** GreyNoise Community API — publiczny endpoint bez klucza (rate limit). Klasyfikacja IP: benign / malicious / unknown, RIOT, noise. */
+async function addGreyNoiseIntel(ip: string, facts: Facts, out: Card[]): Promise<void> {
+  const d = await getJson(`https://api.greynoise.io/v3/community/${encodeURIComponent(ip)}`);
+  if (!d || d.message || (!d.classification && !d.name && typeof d.noise !== "boolean" && typeof d.riot !== "boolean")) return;
+  const classification = asStr(d.classification);
+  const name = asStr(d.name);
+  const link = asStr(d.link) || `https://viz.greynoise.io/ip/${ip}`;
+  facts.greynoise = { classification, name, noise: typeof d.noise === "boolean" ? d.noise : undefined, riot: typeof d.riot === "boolean" ? d.riot : undefined, lastSeen: asStr(d.last_seen), link };
+  if (classification && /malicious/i.test(classification)) addRisk(facts, "GreyNoise: malicious");
+  const interp: string[] = [];
+  if (classification === "malicious") interp.push("GreyNoise klasyfikuje IP jako malicious — widziane aktywne skanowanie/ataki z tego adresu; skoreluj z datą last_seen i własnymi logami, zanim uznasz host za zainfekowany (może to być współdzielony hosting/VPN).");
+  else if (classification === "benign") interp.push("GreyNoise klasyfikuje IP jako benign — adres zachowuje się jak typowy usługodawca/klient, nie jak skaner; to nie wyklucza podatności aplikacji.");
+  else if (classification) interp.push("GreyNoise: klasyfikacja unknown/nieokreślona — brak wystarczających obserwacji; nie traktuj jako werdyktu.");
+  if (d.riot) interp.push("RIOT (business service): IP należy do znanej usługi biznesowej (np. chmura, CDN, SaaS) — może to wyjaśniać ruch/porty i wpływać na fałszywe alarmy reputacji.");
+  if (d.noise) interp.push("Noise: URL/IP jest częścią powszechnego szumu skanującego internet — typowe dla usług współdzielonych; oceń kontekst aplikacji, nie tylko reputację IP.");
+  if (!interp.length) interp.push("Brak wyraźnej klasyfikacji — potwierdź usługi na żywo (nmap -sV) i sprawdź logi.");
+  const rows: Row[] = [
+    { k: "IP", v: ip },
+    { k: "Klasyfikacja", v: classification ? `${classification}${name ? ` · ${name}` : ""}` : "brak" },
+    { k: "Noise / RIOT", v: `noise: ${d.noise === true ? "tak" : d.noise === false ? "nie" : "?"} · riot: ${d.riot === true ? "tak" : d.riot === false ? "nie" : "?"}` },
+    { k: "Ostatnio widziany", v: d.last_seen ? String(d.last_seen) : "—" },
+    { k: "Interpretacja dla pentestera", v: interp.join("\n") },
+    { k: "Link", v: linkHtml(link, "GreyNoise — pełny widok IP"), html: true },
+    { k: "Metodyka", v: "GreyNoise Community API (bez klucza, limit zapytań). To kontekst reputacyjny oparty na obserwacjach internetowego szumu — nie jest dowodem podatności ani kompromitacji celu." },
+  ];
+  out.push({ title: "🛰️ GreyNoise Community — kontekst IP", rows });
+}
 const WHATWEB_TECH: Array<[RegExp, string, string]> = [
   [/wordpress/i, "WordPress", "CMS"], [/drupal/i, "Drupal", "CMS"], [/joomla/i, "Joomla", "CMS"],
   [/magento/i, "Magento", "Platforma e-commerce"], [/shopify/i, "Shopify", "Platforma e-commerce"],
@@ -2246,6 +2496,64 @@ async function addRoutingHistoryIntel(ip: string, facts: Facts, out: Card[]): Pr
     const rpkiLabel = facts.rpkiStatus === "valid" ? "✅ valid — zgodne z ROA" : /^invalid/.test(facts.rpkiStatus) ? `⚠️ ${facts.rpkiStatus} — niezgodne z ROA` : `ℹ️ ${facts.rpkiStatus}`;
     rows.push({ k: "RPKI (walidacja)", v: `${rpkiLabel}${facts.rpkiRoas?.length ? `\nROA: ${facts.rpkiRoas.join(" · ")}` : "\nBrak ROA dla tego prefiksu/ASN."}` });
   }
+  {
+    const concl: string[] = [];
+    const originHolder = (o: string) => (facts.bgpOriginHolders || []).find(h => h.origin === o)?.holder;
+    const histOrigins = facts.bgpOrigins || [];
+    if (histOrigins.length > 1 || facts.bgpMoas) {
+      concl.push(`⚠️ MOAS / wiele originów w historii (${histOrigins.join(", ")}): normalne przy migracji, anycast/multi-homing lub zmianie operatora; podejrzane, gdy nowy origin nie należy do właściciela prefiksu albo pojawił się nagle. Sprawdź holdery: ${histOrigins.map(o => `${o}${originHolder(o) ? ` (${originHolder(o)})` : ""}`).join(" · ")}.`);
+    } else if (histOrigins.length === 1) {
+      concl.push(`✅ Jeden origin w historii (${histOrigins[0]}${originHolder(histOrigins[0]) ? ` — ${originHolder(histOrigins[0])}` : ""}); brak sygnału MOAS w danych RIS. Nadal porównaj z bieżącym looking glass.`);
+    }
+    if (facts.asn) {
+      const curAsn = `AS${asnNumber(facts.asn)}`;
+      const mismatch = histOrigins.filter(o => o !== curAsn);
+      if (histOrigins.length && !histOrigins.includes(curAsn)) concl.push(`⚠️ Bieżący ASN celu (${curAsn}) nie występuje w historii originów (${histOrigins.join(", ")}) — możliwa zmiana operatora, anycast/CDN lub inny podmiot ogłaszający prefiks; zweryfikuj whois/RDAP i intencję.`);
+      else if (mismatch.length) concl.push(`ℹ️ Bieżący ASN ${curAsn} jest w historii, ale występują też inne originy (${mismatch.join(", ")}) — wyjaśnij, czy to planowana migracja/multi-homing.`);
+      else if (histOrigins.length) concl.push(`✅ Origin w historii zgadza się z bieżącym ASN ${curAsn}.`);
+    }
+    const lg = facts.bgpLgOrigins || [];
+    if (lg.length && histOrigins.length && !lg.some(o => histOrigins.includes(o))) concl.push(`⚠️ Looking-glass widzi inne originy (${lg.join(", ")}) niż historia RIS (${histOrigins.join(", ")}) — możliwa zmiana trasy, anycast lub przejęcie prefiksu; skoreluj czasy i sprawdź looking glasses wielu operatorów.`);
+    else if (lg.length && histOrigins.some(o => !lg.includes(o))) concl.push(`ℹ️ Część historycznych originów (${histOrigins.filter(o => !lg.includes(o)).join(", ")}) nie jest widoczna w LG — to często normalne (stary origin wycofany), potwierdź datami.`);
+    const prep = (facts.bgpPaths || []).filter(p => { const a = p.path.split(" → ").filter(Boolean); return a.some((x, i) => i > 0 && x === a[i - 1]); });
+    if (prep.length) concl.push(`ℹ️ Prepending AS w ${prep.length} ścieżkach (${prep.slice(0, 3).map(p => p.path).join(" · ")}): zwykle celowa polityka ruchu (wpływa na wybór trasy), rzadziej błąd konfiguracji; nie traktuj jako przejęcia bez innych sygnałów.`);
+    if (facts.bgpRecent) {
+      const r = facts.bgpRecent;
+      if (r.flapping?.length) concl.push(`⚠️ Flapping: ${r.flapping.slice(0, 5).join(" · ")} — naprzemienne A/W może oznaczać niestabilność sesji BGP, awarię, maintenance lub celowe zaburzenie; sprawdź czasy i logi operatora.`);
+      else if (r.total > 100) concl.push(`⚠️ Duża liczba zmian (~2 dni): ${r.announce} A / ${r.withdraw} W (${r.total}) — wysoka dynamika; skoreluj z oknem maintenance i zdarzeniami u operatora.`);
+      else if (r.total > 0) concl.push(`ℹ️ Ostatnie zmiany BGP: ${r.announce} A / ${r.withdraw} W (${r.total}) — typowo niewielki ruch; sprawdź, czy pokrywa się z maintenance.`);
+      else concl.push("Brak zdarzeń A/W w oknie ~2 dni — routing stabilny w obserwacji RIS.");
+    }
+    if (facts.bgpVisibility && facts.bgpVisibility.fullTable > 0) {
+      const ratio = facts.bgpVisibility.notSeeing / facts.bgpVisibility.fullTable;
+      if (ratio > 0.2) concl.push(`⚠️ Niska widoczność IPv4: ${facts.bgpVisibility.notSeeing}/${facts.bgpVisibility.fullTable} peerów RIS nie widzi prefiksu (${Math.round(ratio * 100)}%) — może wskazywać filtrowanie, problem z ogłoszeniem lub celowo wąski zasięg (anycast/CDN); potwierdź w bgp.he.net/bgp.tools.`);
+      else concl.push(`✅ Dobra widoczność IPv4 w RIS: ${facts.bgpVisibility.fullTable - facts.bgpVisibility.notSeeing}/${facts.bgpVisibility.fullTable} peerów widzi prefiks.`);
+    }
+    if (/^invalid/i.test(facts.rpkiStatus || "")) concl.push(`🔴 RPKI ${facts.rpkiStatus}: origin lub maxLength niezgodny z ROA — może to być błąd konfiguracji albo próba przejęcia prefiksu; zweryfikuj ROA u właściciela i zgłoś, jeśli nie jest planowane.`);
+    else if (facts.rpkiStatus === "valid") concl.push("✅ RPKI valid — bieżące ogłoszenie zgodne z ROA.");
+    if (facts.bgpOriginTimeline?.length) {
+      const periods = facts.bgpOriginTimeline.length;
+      const firstS = facts.bgpOriginTimeline.map(e => e.start).filter(Boolean).sort()[0];
+      const lastE = facts.bgpOriginTimeline.map(e => e.end).filter(Boolean).sort().slice(-1)[0];
+      concl.push(`ℹ️ Chronologia: ${periods} okresów ogłaszania${firstS ? ` od ${firstS.slice(0, 10)}` : ""}${lastE ? ` (ostatni wpis zakończony ${lastE.slice(0, 10)})` : ""} — przerwy mogą być maintenance/withdraw, a zmiany originu migracją; porównaj z historią zmian poniżej.`);
+    }
+    if (!concl.length) concl.push("Brak wystarczających danych BGP do wniosków — sprawdź whois, bgp.he.net i traceroute z kilku lokalizacji.");
+    rows.push({ k: "🧭 Wnioski dla pentestera (BGP: MOAS / origin / prepending / widoczność / RPKI)", v: concl.join("\n") });
+    const hostB = facts.hostname || ip;
+    const prefixOrIp = hd?.resource || resource || ip;
+    const verify = [
+      `whois ${ip} | grep -iE 'origin|route|netname|descr|org|country' · whois -h whois.radb.net ${prefixOrIp}`,
+      `curl -sk 'https://stat.ripe.net/data/prefix-overview/data.json?resource=${encodeURIComponent(ip)}' | head -c 800`,
+      `curl -sk 'https://stat.ripe.net/data/routing-status/data.json?resource=${encodeURIComponent(ip)}' | head -c 800`,
+      `curl -sk 'https://stat.ripe.net/data/looking-glass/data.json?resource=${encodeURIComponent(ip)}' | head -c 1200`,
+      `traceroute -n -w 2 -q 1 ${ip} · mtr -rwc 3 ${ip} (tylko w RoE; bez floodingu)`,
+      `https://bgp.he.net/ip/${encodeURIComponent(ip)} · https://bgp.tools/ip/${encodeURIComponent(ip)} · https://stat.ripe.net/${encodeURIComponent(ip)}`,
+      `Dla prefiksu ${prefixOrIp}: https://bgp.he.net/${encodeURIComponent(prefixOrIp)} · https://bgp.tools/prefix/${encodeURIComponent(prefixOrIp)} (porównaj originy i AS-path z różnych collectorów)`,
+    ];
+    if (histOrigins.length > 1) verify.push(`Porównanie originów: whois -h whois.radb.net '${histOrigins.map(o => `-i origin ${o}`).join(" ")}' | head -n 80 — sprawdź, które prefiksy należą do których originów.`);
+    if (hostB && hostB !== ip) verify.push(`DNS: dig +short A ${hostB} · dig +short AAAA ${hostB} · dig +short CNAME ${hostB} — potwierdź, że host nadal wskazuje na ${ip}/prefiks.`);
+    rows.push({ k: "⌨️ Weryfikacja routingu na żywo (whois / RIPEstat / bgp.he.net / traceroute)", v: verify.join("\n") + "\nWyniki z RIS to obserwacje wielu collectorów, nie gwarancja stanu w każdym AS; do dowodu w raporcie załącz zrzut z bgp.he.net/bgp.tools i wynik whois z datą." });
+  }
   if (facts.bgpPaths || facts.bgpUpstreams || facts.bgpRecent || facts.bgpVisibility) {
     const links = [
       linkHtml(`https://stat.ripe.net/${encodeURIComponent(ip)}`, "RIPEstat — pełny raport"),
@@ -2692,7 +3000,10 @@ async function addOtxIntel(ip: string, facts: Facts, out: Card[]): Promise<void>
   }
   const pulseLinksIp = otxPulseLinks(summary.meta);
   if (pulseLinksIp) rows.push(pulseLinksIp);
-  if (summary.attackIds.length) rows.push({ k: "MITRE ATT&CK (pulsy)", v: summary.attackIds.slice(0, 30).join(" · ") + "\nTaktyki/techniki zgłoszone przez autorów pulsów — kontekst, nie potwierdzenie wykorzystania wobec celu." });
+  if (summary.attackIds.length) {
+    rows.push({ k: "MITRE ATT&CK (pulsy)", v: summary.attackIds.slice(0, 30).join(" · ") + "\nTaktyki/techniki zgłoszone przez autorów pulsów — kontekst, nie potwierdzenie wykorzystania wobec celu." });
+    rows.push({ k: "MITRE ATT&CK — co oznaczają techniki z pulsów (opis + test)", v: attackGlossaryLines(summary.attackIds).join("\n") });
+  }
   if (summary.meta.length) {
     const activity = otxPulseActivity(summary.meta);
     if (activity) rows.push({ k: "Aktywność pulsów (miesiąc utworzenia)", v: `${activity}\nLiczba najnowszych pulsów wg miesiąca — pokazuje, czy zagrożenie jest świeże, czy historyczne.` });
@@ -2739,6 +3050,20 @@ async function addOtxIntel(ip: string, facts: Facts, out: Card[]): Promise<void>
     rows.push(...otxPassiveRows(passive.passive_dns, 25));
     const hostnames = uniq(passive.passive_dns.map((e: any) => asStr(e.hostname)).filter(Boolean) as string[]);
     if (hostnames.length) facts.hostnames = uniq([...(facts.hostnames || []), ...hostnames]);
+    {
+      const base = facts.baseDomain || (facts.hostname ? baseDomainOf(facts.hostname) : "");
+      const knownSubs = new Set([...(facts.discoveredSubdomains || []), ...(facts.commonSubdomains || []).map(h => h.name), ...(facts.hostname ? [facts.hostname] : [])].map(n => n.toLowerCase()));
+      const outside = hostnames.filter(h => {
+        const low = h.toLowerCase().replace(/\.$/, "");
+        return (!base || (low !== base && !low.endsWith(`.${base}`))) && !knownSubs.has(low);
+      });
+      const related = hostnames.filter(h => base && (h.toLowerCase() === base || h.toLowerCase().endsWith(`.${base}`)));
+      const corr: string[] = [];
+      if (related.length) corr.push(`Hosty w domenie celu (${related.length}): ${related.slice(0, 25).join(", ")}${related.length > 25 ? " …" : ""} — porównaj z listą subdomen z CT/DNS brute; brakujące nazwy dodaj do zakresu testów (jeśli RoE obejmuje subdomeny).`);
+      if (outside.length) corr.push(`Hosty poza domeną celu / nierozpoznane (${outside.length}): ${outside.slice(0, 30).join(", ")}${outside.length > 30 ? " …" : ""} — mogą wskazywać współdzielony hosting, parkowanie domen, stary właściciel IP lub inne usługi na tym adresie; NIE testuj ich bez rozszerzenia zakresu.`);
+      if (facts.hostname && !hostnames.includes(facts.hostname)) corr.push(`Bieżący host ${facts.hostname} nie występuje w historycznym passive DNS — możliwa migracja/usunięcie rekordu; potwierdź dig +short A ${facts.hostname}.`);
+      if (corr.length) rows.push({ k: "🔗 Korelacja wskaźników — passive DNS vs domena celu", v: corr.join("\n") });
+    }
   } else {
     rows.push({ k: "Passive DNS (OTX)", v: "Brak danych passive DNS w odpowiedzi (endpoint może wymagać klucza API lub nie mieć historii)." });
   }
@@ -2775,6 +3100,20 @@ async function addOtxIntel(ip: string, facts: Facts, out: Card[]): Promise<void>
   if (passive && Array.isArray(passive.passive_dns) && passive.passive_dns.length) advice.push("Passive DNS pokazuje historyczne powiązania hostów z tym IP — zweryfikuj, czy wszystkie nadal należą do celu i czy nie ma porzuconych usług.");
   if (!advice.length) advice.push("Brak wyraźnych sygnałów zagrożenia w OTX. Pamiętaj, że brak pulse’ów nie oznacza bezpieczeństwa — zweryfikuj porty i usługi własnym skanem.");
   rows.push({ k: "Wnioski / działania", v: advice.join("\n") });
+  {
+    const hostRef = facts.hostname || ip;
+    const steps: string[] = [
+      `1. Potwierdź bieżącą własność IP: dig +short -x ${ip} · whois ${ip} · curl -sk https://stat.ripe.net/data/prefix-overview/data.json?resource=${encodeURIComponent(ip)} — porównaj ASN/organizację z kartą RIPEstat.`,
+      `2. Zweryfikuj żywe usługi na IP: nmap -sV -Pn -p ${(facts.openPorts || []).slice(0, 30).join(",") || "80,443"} ${ip} (tylko w RoE; najpierw banner) i porównaj z historycznymi portami HTTP z OTX (${facts.otxHttpCount || 0}).`,
+    ];
+    if (facts.otxHttp?.length) steps.push(`3. Historia HTTP OTX wskazuje ${facts.otxHttp.length} skanów — sprawdź, czy wskazane porty/ścieżki (phpinfo, panele, listingi) nadal odpowiadają: curl -skI http://${ip}:<port>/; jeśli nie — odnotuj jako zmianę infrastruktury.`);
+    else steps.push("3. Brak historii HTTP w OTX — oprzyj się na własnym bannerze (nmap -sV/curl) i certyfikacie TLS.");
+    if (facts.otxPassiveCount) steps.push(`4. Passive DNS (${facts.otxPassiveCount} wpisów): dla hostów powiązanych z IP sprawdź, czy nadal rozwiązują się na ten adres (dig +short A <host>) i czy należą do zakresu; porzucone wpisy to trop do takeover/historycznych usług.`);
+    if (malwareFamilies.length || (facts.otxPulses || 0) > 0) steps.push(`5. Threat intel: skoreluj rodziny malware (${malwareFamilies.slice(0, 5).join(", ") || "—"}) i IOC z pulsów z logami DNS/proxy/EDR; sprawdź, czy host łączy się z C2 lub czy inne hosty w sieci łączą się z tym IP.`);
+    steps.push(`6. Reputacja: sprawdź AbuseIPDB/VirusTotal/Shodan (linki niżej) i porównaj daty — stary pulse nie oznacza aktywnego zagrożenia, a współdzielony hosting może generować false positive.`);
+    steps.push("7. Udokumentuj: źródło (OTX), datę pulsu, IOC, wynik weryfikacji na żywo i różnicę historyczny vs bieżący — to format wniosku w raporcie.");
+    rows.push({ k: "🎯 Następne kroki pentestera (OTX → weryfikacja na żywo → dowód)", v: steps.join("\n") });
+  }
   rows.push({ k: "Linki", v: [linkHtml(`https://otx.alienvault.com/indicator/ip/${encodeURIComponent(ip)}`, "OTX — pełny raport IP"), linkHtml(`https://otx.alienvault.com/browse/pulses/?q=${encodeURIComponent(ip)}`, "OTX — pulsy z tym IP"), linkHtml(`https://www.virustotal.com/gui/ip-address/${encodeURIComponent(ip)}`, "VirusTotal"), linkHtml(`https://www.abuseipdb.com/check/${encodeURIComponent(ip)}`, "AbuseIPDB")].join(" · "), html: true });
   rows.push({ k: "Interpretacja", v: "Pulse to publiczna kolekcja IOC utworzona przez społeczność. Liczba pulse’ów i ich treść są sygnałami do weryfikacji; nie dowodzą, że host jest obecnie przejęty. Passive DNS, URL-e i historia HTTP pokazują historyczne obserwacje OTX, a nie bieżący stan usług. Endpointy passive_dns/url_list często wymagają klucza API — skaner pomija je, jeśli zwrócą 403." });
   out.push({ title: "🛡️ AlienVault OTX — reputacja IP", rows });
@@ -2854,7 +3193,10 @@ async function addOtxDomainIntel(hostname: string, facts: Facts, out: Card[]): P
   }
   const pulseLinksDomain = otxPulseLinks(summary.meta);
   if (pulseLinksDomain) rows.push(pulseLinksDomain);
-  if (summary.attackIds.length) rows.push({ k: "MITRE ATT&CK (pulsy)", v: summary.attackIds.slice(0, 30).join(" · ") + "\nTaktyki/techniki zgłoszone przez autorów pulsów — kontekst, nie potwierdzenie wykorzystania wobec domeny." });
+  if (summary.attackIds.length) {
+    rows.push({ k: "MITRE ATT&CK (pulsy)", v: summary.attackIds.slice(0, 30).join(" · ") + "\nTaktyki/techniki zgłoszone przez autorów pulsów — kontekst, nie potwierdzenie wykorzystania wobec domeny." });
+    rows.push({ k: "MITRE ATT&CK — co oznaczają techniki z pulsów (opis + test)", v: attackGlossaryLines(summary.attackIds).join("\n") });
+  }
   if (summary.meta.length) {
     const activity = otxPulseActivity(summary.meta);
     if (activity) rows.push({ k: "Aktywność pulsów (miesiąc utworzenia)", v: `${activity}\nLiczba najnowszych pulsów wg miesiąca — pozwala ocenić, czy sygnały są świeże.` });
@@ -2908,6 +3250,7 @@ async function addOtxDomainIntel(hostname: string, facts: Facts, out: Card[]): P
     getJson(`${base}/malware`),
     getJson(`${base}/http_scans`),
   ]);
+  const httpEntries = parseOtxHttpScans(httpScans);
   if (passive && Array.isArray(passive.passive_dns) && passive.passive_dns.length) {
     const ps = otxPassiveSummary(passive.passive_dns, hostname);
     facts.otxPassiveCount = passive.passive_dns.length;
@@ -2934,6 +3277,28 @@ async function addOtxDomainIntel(hostname: string, facts: Facts, out: Card[]): P
       const outside = uniq(shared.flatMap(([, hosts]) => Array.from(hosts).filter(h => h !== base && !h.endsWith(`.${base}`))));
       rows.push({ k: "Wspólna infrastruktura (passive DNS)", v: `${shared.map(([addr, hosts]) => `${addr} ← ${Array.from(hosts).slice(0, 8).join(", ")}${hosts.size > 8 ? ` … (+${hosts.size - 8})` : ""}`).join("\n")}${outside.length ? `\nHosty poza domeną celu (mogą wskazywać wspólny hosting/CDN): ${outside.slice(0, 20).join(", ")}` : ""}\nWspólny adres IP nie dowodzi powiązania właścicielskiego — może to być hosting, CDN lub parkowanie domen.` });
     }
+    {
+      const base = facts.baseDomain || baseDomainOf(hostname);
+      const allHosts = uniq<string>((passive.passive_dns as any[]).map((e: any) => asStr(e.hostname)).filter(Boolean) as string[]).map(h => h.toLowerCase().replace(/\.$/, ""));
+      const allIps = uniq<string>((passive.passive_dns as any[]).map((e: any) => asStr(e.address)).filter(Boolean) as string[]);
+      const inScope = allHosts.filter(h => h === base || h.endsWith(`.${base}`));
+      const outScope = allHosts.filter(h => !(h === base || h.endsWith(`.${base}`)));
+      const known = new Set([...(facts.discoveredSubdomains || []), ...(facts.commonSubdomains || []).map(h => h.name)].map(n => n.toLowerCase()));
+      const notYetKnown = inScope.filter(h => !known.has(h));
+      const corr: string[] = [];
+      corr.push(`Hosty w domenie (${inScope.length}): ${inScope.slice(0, 25).join(", ") || "—"}${inScope.length > 25 ? " …" : ""}`);
+      if (notYetKnown.length) corr.push(`Nowe nazwy w domenie, których nie było w CT/DNS brute (${notYetKnown.length}): ${notYetKnown.slice(0, 20).join(", ")} — dodaj do zakresu testów, jeśli RoE obejmuje subdomeny; sprawdź, czy nie są porzucone (dig +short CNAME <host>).`);
+      if (outScope.length) corr.push(`Hosty poza domeną (${outScope.length}): ${outScope.slice(0, 25).join(", ")}${outScope.length > 25 ? " …" : ""} — mogą należeć do CDN/hostingu lub byłych właścicieli; nie testuj bez rozszerzenia zakresu.`);
+      const currentIps = uniq([facts.ip || "", ...(facts.commonSubdomains || []).flatMap(h => h.ips)].filter(Boolean));
+      const historicalOnlyIps = allIps.filter(ip => !currentIps.includes(ip));
+      if (historicalOnlyIps.length) corr.push(`Historyczne IP spoza bieżącego rozpoznania (${historicalOnlyIps.length}): ${historicalOnlyIps.slice(0, 15).join(", ")} — sprawdź w RIPEstat/Shodan, czy stare IP nie należy teraz do innego podmiotu (ryzyko przejęcia/reputacji) i czy nie ma na nim starych usług.`);
+      if (httpEntries.length) {
+        const httpHosts = uniq(httpEntries.flatMap(e => [...(e.port ? [`port ${e.port}`] : []), ...(e.aDomains || []), ...(e.certNames || [])]));
+        corr.push(`Historia HTTP OTX (${httpEntries.length} skanów) — porty/hosty/SAN do porównania z bieżącym stanem: ${httpHosts.slice(0, 30).join(", ") || "—"}`);
+      }
+      if (facts.otxFalsePositive?.length) corr.push(`⚠️ OTX oznaczył część obserwacji jako false positive: ${facts.otxFalsePositive.slice(0, 6).join(" · ")} — weryfikuj kontekst przed uznaniem domeny za złośliwą.`);
+      rows.push({ k: "🔗 Korelacja wskaźników — passive DNS / historyczne IP / HTTP vs bieżący stan", v: corr.join("\n") });
+    }
   } else {
     rows.push({ k: "Passive DNS (OTX)", v: "Brak danych passive DNS w odpowiedzi (endpoint może wymagać klucza API lub nie mieć historii)." });
   }
@@ -2944,7 +3309,6 @@ async function addOtxDomainIntel(hostname: string, facts: Facts, out: Card[]): P
     if (ui.suspicious.length) rows.push({ k: "⚠️ URL-e wymagające uwagi", v: ui.suspicious.join("\n") });
     rows.push(...otxUrlRows(urls.url_list, 15));
   }
-  const httpEntries = parseOtxHttpScans(httpScans);
   if (httpEntries.length) {
     rows.push(...otxHttpRows(httpEntries, 12));
     applyOtxHttpIntel(httpEntries, facts);
@@ -2967,6 +3331,20 @@ async function addOtxDomainIntel(hostname: string, facts: Facts, out: Card[]): P
   if (rows.some(r => r.k.includes("URL-e wymagające uwagi"))) adviceDomain.push("Wśród historycznych URL-i są ścieżki/pliki wymagające uwagi (login, admin, archiwa, binaria) — sprawdź, czy nadal działają i czy nie są porzucone.");
   if (!adviceDomain.length) adviceDomain.push("Brak wyraźnych sygnałów zagrożenia w OTX. Brak pulse’ów nie jest gwarancją bezpieczeństwa — oceń nagłówki, subdomeny i certyfikaty.");
   rows.push({ k: "Wnioski / działania", v: adviceDomain.join("\n") });
+  {
+    const base = facts.baseDomain || baseDomainOf(hostname);
+    const steps: string[] = [
+      `1. Potwierdź DNS i własność: dig +short A ${hostname} · dig +short AAAA ${hostname} · dig +short NS ${base} · whois ${base} — porównaj z historycznymi IP z passive DNS.`,
+      `2. Sprawdź żywą stronę i przekierowania: curl -skIL https://${hostname}/ | head -n 20 · curl -sk https://${hostname}/ | grep -io '<title>[^<]*' — porównaj tytuł/nagłówki z historią HTTP OTX (${httpEntries.length} skanów).`,
+      `3. Zweryfikuj certyfikat TLS (SAN ujawnia inne hosty): openssl s_client -connect ${hostname}:443 -servername ${hostname} </dev/null 2>/dev/null | openssl x509 -noout -subject -issuer -dates -ext subjectAltName.`,
+      `4. Przejrzyj passive DNS (${facts.otxPassiveCount || 0} wpisów) pod kątem hostów w domenie spoza CT/DNS brute oraz historycznych IP; dla każdego nowego hosta: dig +short CNAME <host> i sprawdź, czy nie jest dangling.`,
+      `5. Jeśli w pulsach są malware/adwersarze (${malFamilies.length}/${adversaries.length}): skoreluj IOC z logami DNS/proxy/EDR i sprawdź, czy domena nie została przejęta lub nie hostuje phishingu (formularze logowania, przekierowania, świeże poddomeny).`,
+      `6. Sprawdź URL-e z OTX wymagające uwagi (${facts.otxUrlCount || 0} URL-i) — czy ścieżki admin/login/backup nadal odpowiadają; tylko odczyt w RoE, bez pobierania danych.`,
+      "7. Udokumentuj: źródło i datę pulsu, obserwowane IOC, wynik weryfikacji na żywo oraz różnicę historyczny vs bieżący.",
+    ];
+    if (falsePositive.length) steps.splice(1, 0, `⚠. OTX false positive: ${falsePositive.slice(0, 4).join(" · ")} — najpierw wyjaśnij, które obserwacje są błędne, zanim oprzesz raport na pulsach.`);
+    rows.push({ k: "🎯 Następne kroki pentestera (OTX → weryfikacja na żywo → dowód)", v: steps.join("\n") });
+  }
   rows.push({ k: "Linki", v: [linkHtml(`https://otx.alienvault.com/indicator/domain/${encodeURIComponent(hostname)}`, "OTX — pełny raport domeny"), linkHtml(`https://otx.alienvault.com/browse/pulses/?q=${encodeURIComponent(hostname)}`, "OTX — pulsy z domeną"), linkHtml(`https://www.virustotal.com/gui/domain/${encodeURIComponent(hostname)}`, "VirusTotal"), linkHtml(`https://urlscan.io/domain/${encodeURIComponent(hostname)}`, "URLScan")].join(" · "), html: true });
   rows.push({ k: "Interpretacja", v: "Pulse to publiczna kolekcja IOC utworzona przez społeczność. Wpis może dotyczyć tylko konkretnego URL-a lub historycznej aktywności, a nie całej domeny obecnie. Dane WHOIS/passive DNS z OTX mają charakter historyczny." });
   out.push({ title: "🛡️ AlienVault OTX — domena", rows });
@@ -3301,6 +3679,32 @@ async function addDnsblIntel(ip: string, hostname: string | undefined, facts: Fa
   if (!advice.length) advice.push("Brak wpisów w zwróconych odpowiedziach. To wynik chwilowy — listy aktualizują się z opóźnieniem, a publiczne resolvery mogą być blokowane.");
   facts.dnsblAdvice = advice;
   rows.push({ k: "Rekomendacje / next steps", v: advice.join("\n") });
+  {
+    const manual = checks.filter(c => c.result.state === "listed").sort((a, b) => sevOrder.indexOf(a.meta.severity) - sevOrder.indexOf(b.meta.severity));
+    const sample = (manual.length ? manual : checks).slice(0, 10);
+    if (sample.length) {
+      const cmdLines = sample.map(c => {
+        const q = c.qname;
+        return `${c.kind === "IP" ? "IP" : `domena ${c.target}`} · ${c.name} (${c.zone})${c.result.state === "listed" ? " 🔴" : c.result.state === "unavailable" ? " ⚠️" : " ✅"}\n   dig +short A ${q} @1.1.1.1 · dig +short TXT ${q} @1.1.1.1 · dig +short A ${q} @8.8.8.8`;
+      });
+      rows.push({ k: "⌨️ Weryfikacja ręczna (dig + własny resolver / panel operatora)", v: cmdLines.join("\n") + `\nUwaga: publiczne resolvery DoH (1.1.1.1/8.8.8.8) bywają blokowane przez Spamhaus/SURBL/URIBL — do potwierdzenia użyj własnego resolvera lub panelu listy. Sprawdź też zapytanie kontrolne (np. ${"7.113.0.203." + (sample[0]?.zone || "zen.spamhaus.org")} dla IP), aby wykluczyć wildcard listy.` });
+    }
+    const impact: string[] = [];
+    const listedCount = listedChecks.length;
+    const sevCounts = sevOrder.map(s => ({ s, n: listedChecks.filter(c => c.meta.severity === s).length })).filter(x => x.n);
+    if (listedCount) {
+      impact.push(`Wpływ: ${listedCount} wpisów (${sevCounts.map(x => `${x.s}: ${x.n}`).join(" · ")}) — indeks ${dnsblScore}/100.`);
+      if (listedChecks.some(c => c.kind === "IP")) impact.push("Wpisy IP: mogą blokować dostarczanie poczty z tego adresu, wpływać na reputację usług i powodować odrzucanie połączeń przez filtry — sprawdź logi poczty, formularzy i nieudanych logowań, czy host nie jest źródłem spamu lub nie został przejęty.");
+      if (listedChecks.some(c => c.kind === "Domena")) impact.push("Wpisy domenowe: dotyczą reputacji domeny/URI (phishing, malware, spam) — sprawdź treść strony, formularze, przekierowania i historię DNS; wpis nie musi oznaczać, że cała witryna jest złośliwa, ale wymaga wyjaśnienia.");
+      if (criticalListed.length) impact.push(`Priorytet: ${criticalListed.map(c => c.name).join(", ")} — najwyższa istotność; najpierw wyjaśnij przyczynę, potem delisting.`);
+      impact.push("Kolejność: 1) wyjaśnij przyczynę (logi poczty/formularzy/nieudanych logowań, skan hosta w RoE), 2) usuń przyczynę i zabezpiecz usługi, 3) złóż delisting per lista (linki niżej), 4) monitoruj ponowne wpisy przez minimum kilka dni.");
+    } else if (unresolved.length) {
+      impact.push(`Brak potwierdzonych wpisów, ale ${unresolved.length} list nie dało rozstrzygającego wyniku — nie uznawaj adresu/domeny za czyste bez weryfikacji własnym resolverem lub panelem operatora.`);
+    } else {
+      impact.push("Brak wpisów w sprawdzonych listach — utrzymuj czystość reputacji (SPF/DKIM/DMARC, rate limiting formularzy, monitoring nadużyć) i okresowo powtarzaj sprawdzenie.");
+    }
+    rows.push({ k: "📌 Wpływ na test i kolejność działań (co dalej)", v: impact.join("\n") });
+  }
   const order = (c: DnsblCheck) => c.result.state === "listed" ? 0 : c.result.state === "unavailable" ? 1 : 2;
   const sorted = checks.slice().sort((a, b) => order(a) - order(b) || a.name.localeCompare(b.name));
   for (const check of sorted) rows.push({ k: `${check.kind} · ${check.name}${check.kind === "Domena" ? ` (${check.target})` : ""}`, v: dnsblValue(check) });
@@ -3456,6 +3860,57 @@ function addPortIntel(facts: Facts, out: Card[]): void {
   if (facts.dnsblListed?.length) correlations.push(`Reputacja: ${facts.dnsblListed.length} wpisów DNSBL — może wskazywać na wcześniejsze nadużycia hostingu.`);
   if (facts.securityScore !== undefined && facts.securityScore < 50) correlations.push(`Słabe nagłówki bezpieczeństwa (${facts.securityScore}%) — usługi web na tych portach mogą być podatne na clickjacking/MITM.`);
   if (correlations.length) rows.push({ k: "Korelacja z innymi sygnałami", v: correlations.join("\n") });
+  {
+    const detailPorts = (facts.portDetails || []).filter(d => entries.some(e => e.port === d.port) && (d.product || d.version));
+    const hostP = cmdHost || "<host>";
+    const crossLines: string[] = [];
+    const seenCross = new Set<string>();
+    for (const d of detailPorts) {
+      const name = d.product || d.service;
+      const version = d.version || "";
+      const key = `${d.port}|${name}|${version}`;
+      if (seenCross.has(key)) continue;
+      seenCross.add(key);
+      const tech: Tech = { name, version: version || undefined, source: d.source || "Shodan" };
+      const ids = techCveIds(facts, tech);
+      const verKey = `${name} ${version}`.toLowerCase();
+      const direct = [...(facts.versionExploits?.[verKey] || [])];
+      for (const id of ids) for (const l of facts.exploitPoCs?.[id.toUpperCase()] || []) direct.push(l);
+      const uniqDirect: ExploitLink[] = [];
+      const seenUrl = new Set<string>();
+      for (const l of direct) { if (seenUrl.has(l.url)) continue; seenUrl.add(l.url); uniqDirect.push(l); }
+      const dl = uniqDirect.slice(0, 5).map(l => `${linkHtml(exploitDownloadHref(l.url), `⤓ ${l.label}`)} <span class="muted">(${esc(l.source)})</span>${msfUseHint(l.url, hostP)}`).join(" · ");
+      const cveTxt = ids.length ? ids.slice(0, 8).map(id => { const m = (facts.cveDetails || []).find(c => c.id.toUpperCase() === id.toUpperCase()); return `${esc(id)}${m?.kev ? " 🔥KEV" : ""}${m?.cvss !== undefined ? ` (CVSS ${m.cvss})` : ""}`; }).join(", ") : "brak dopasowanych CVE w tej sesji";
+      const search = exploitSearchLinksFor(name, version || undefined).slice(0, 6).map(l => linkHtml(l.url, l.source)).join(" · ");
+      const head = `<b>${d.port}/tcp · ${esc(name)}${version ? ` ${esc(version)}` : " (wersja nieznana)"}</b>${d.source ? ` <span class="muted">[${esc(d.source)}]</span>` : ""} — CVE: ${cveTxt}`;
+      const body = dl ? `✅ <b>Pobierz / otwórz PoC:</b> ${dl}` : "⚠️ brak zweryfikowanego PoC dla tego portu/produktu w tym biegu — potwierdź wersję i szukaj poniżej";
+      crossLines.push(`${head}<br>&nbsp;&nbsp;${body}<br>&nbsp;&nbsp;🔎 ${search}`);
+    }
+    const techWithVer = (facts.technologies || []).filter(t => t.version && t.category !== "Katalog produktów Shodan (CPE)");
+    if (!crossLines.length && techWithVer.length) {
+      crossLines.push(`<i>Shodan nie podał produktu/wersji per port. Wersje z fingerprintu HTTP/WHATWEB do powiązania z portami web (${webPorts.map(e => e.port).join(", ") || "brak"}):</i>`);
+      for (const t of techWithVer.slice(0, 10)) {
+        const ids = techCveIds(facts, t);
+        const verKey = `${t.name} ${t.version}`.toLowerCase();
+        const direct = [...(facts.versionExploits?.[verKey] || [])];
+        for (const id of ids) for (const l of facts.exploitPoCs?.[id.toUpperCase()] || []) direct.push(l);
+        const seenUrl = new Set<string>();
+        const dl = direct.filter(l => { if (seenUrl.has(l.url)) return false; seenUrl.add(l.url); return true; }).slice(0, 4).map(l => linkHtml(exploitDownloadHref(l.url), `⤓ ${l.label}`)).join(" · ");
+        const search = exploitSearchLinksFor(t.name, t.version).slice(0, 5).map(l => linkHtml(l.url, l.source)).join(" · ");
+        crossLines.push(`<b>${esc(t.name)} ${esc(t.version!)}</b>${ids.length ? ` — CVE: ${ids.slice(0, 6).map(esc).join(", ")}` : ""}${dl ? ` · ✅ ${dl}` : ""} · 🔎 ${search}`);
+      }
+    }
+    if (crossLines.length) rows.push({ k: "🎯 Port → produkt/wersja → CVE → gotowe PoC (pobrania) → wyszukiwarki", v: crossLines.join("<br>"), html: true });
+    const webCmd = urls.length ? `whatweb ${urls[0]} · curl -skI ${urls[0]}/` : "";
+    const orderLines = entries.slice(0, 12).map((e, i) => {
+      const d = facts.portDetails?.find(x => x.port === e.port);
+      const prod = d?.product ? `${d.product}${d.version ? ` ${d.version}` : ""}` : e.service;
+      const web = isHttpPort(e.port);
+      return `${i + 1}. ${e.port}/tcp ${e.service}${d?.product ? ` (${prod})` : ""} [${PORT_RISK_LABEL[e.risk]}]\n   1) banner/wersja: ${testCmd(e)}\n   2) ${web ? "web: " + (webCmd || `curl -skI http://${hostP}:${e.port}/`) : "sprawdź, czy usługa wymaga uwierzytelnienia (tylko odczyt w RoE; bez brute-force)"}\n   3) dopasuj CVE/EOL i PoC z tabeli powyżej; dowód: banner + odpowiedź/status`;
+    });
+    rows.push({ k: "🗺️ Kolejność weryfikacji portów (1 → N): banner → auth/wersja → CVE/PoC → dowód", v: orderLines.join("\n") + (entries.length > orderLines.length ? `\n… (+${entries.length - orderLines.length} dalszych portów — pełna lista w „Porty szczegółowo”)` : "") });
+    void fullNmap;
+  }
   rows.push({ k: "Co sprawdzić najpierw", v: actions.join("\n") });
   rows.push({ k: "Metodyka", v: "Mapowanie numer port → usługa jest typowe (IANA/common), a nie potwierdzeniem produktu. Ryzyko wynika z klasy usługi i typowych błędów konfiguracji, nie z aktywnego testu." });
   out.push({ title: "🚪 Otwarte porty — interpretacja", rows });
@@ -3885,10 +4340,11 @@ async function addVersionExploits(facts: Facts): Promise<void> {
     const byUrl = new Map<string, ExploitLink>();
     const push = (l: ExploitLink) => {
       if (!l.url || !/^https?:\/\//i.test(l.url)) return;
-      if (!isDownloadableExploitUrl(l.url)) return;
+      if (!isDownloadableExploitUrl(l.url) && !(l.source.startsWith("Sploitus") && /^https:\/\/sploitus\.com\/exploit\?id=/.test(l.url))) return;
       const key = l.url.replace(/^https?:\/\//i, "").replace(/^www\./i, "").replace(/\/$/, "").toLowerCase();
       if (!byUrl.has(key)) byUrl.set(key, l);
     };
+    const sploitusPromise = jinaText(`https://sploitus.com/?query=${encodeURIComponent(q)}`, 4500).catch(() => null);
     const edbDdgPromise = jinaText(`https://html.duckduckgo.com/html/?q=${encodeURIComponent(`site:exploit-db.com/exploits "${q}"`)}`, 4000).catch(() => null);
     const ghDdgPromise = jinaText(`https://html.duckduckgo.com/html/?q=${encodeURIComponent(`site:github.com "${q}" exploit`)}`, 4000).catch(() => null);
     const psDdgPromise = jinaText(`https://html.duckduckgo.com/html/?q=${encodeURIComponent(`site:packetstormsecurity.com/files "${q}"`)}`, 4000).catch(() => null);
@@ -4026,6 +4482,28 @@ async function addVersionExploits(facts: Facts): Promise<void> {
         }
       }
     }
+    {
+      // Sploitus dla pary aplikacja+wersja (przez Jina): wpisy, których tytuł zawiera wykrytą wersję i token nazwy produktu.
+      const splText = await sploitusPromise;
+      if (typeof splText === "string") {
+        const seenSp = new Set<string>();
+        const candsSp = [...splText.matchAll(/\[([^\]]{6,240})\]\((https:\/\/sploitus\.com\/exploit\?id=[^)\s]+)\)/g)]
+          .map(m => ({ title: m[1].replace(/\s+/g, " ").trim(), url: m[2] }))
+          .filter(c => !/at NVD|Authoritative description/i.test(c.title))
+          .filter(c => {
+            const tl = c.title.toLowerCase();
+            const nameHit = nameTokens.some(t => tl.includes(t)) || tl.includes(tech.name.toLowerCase());
+            const verHit = tl.includes(versionLow) || tl.includes(versionLow.replace(/^v/, "")) || tl.includes(`v${versionLow.replace(/^v/, "")}`);
+            return nameHit && verHit && /(poc|proof|exploit|rce|payload|shell|inject|bypass|deserial|upload|traversal|sqli|xss|ssrf|jndi|command)/i.test(tl);
+          });
+        for (const c of candsSp) {
+          if (seenSp.size >= 2) break;
+          if (seenSp.has(c.url)) continue;
+          seenSp.add(c.url);
+          push({ source: "Sploitus (wpis, wersja)", label: c.title.slice(0, 90), url: c.url, note: `wpis agregatora Sploitus · dopasowanie: ${tech.name} ${tech.version} — otwórz, aby zobaczyć źródło i payload`, versionMatch: true });
+        }
+      }
+    }
     if (msfPaths.length && ![...byUrl.values()].some(l => l.source.startsWith("Metasploit"))) {
       // Zweryfikowane moduły Metasploit z drzewa rapid7/metasploit-framework: ścieżka musi zawierać nazwę produktu,
       // a treść modułu (albo jego dokumentacja .md) musi wspominać wykrytą wersję — dopiero wtedy linkujemy.
@@ -4060,7 +4538,7 @@ async function addVersionExploits(facts: Facts): Promise<void> {
         addedMsf++;
       }
     }
-    const rank = (src: string) => src.startsWith("Exploit-DB") ? 0 : src.startsWith("Metasploit") && !src.includes("kandydat") ? 1 : src.startsWith("Packet Storm") ? 2 : src.startsWith("GitHub PoC") ? 3 : src.startsWith("Nuclei") ? 4 : 5;
+    const rank = (src: string) => src.startsWith("Exploit-DB") ? 0 : src.startsWith("Metasploit") && !src.includes("kandydat") ? 1 : src.startsWith("Packet Storm") ? 2 : src.startsWith("GitHub PoC") ? 3 : src.startsWith("Nuclei") ? 4 : src.startsWith("Sploitus") ? 5 : 6;
     const links = [...byUrl.values()].sort((a, b) => rank(a.source) - rank(b.source) || Number(b.versionMatch || false) - Number(a.versionMatch || false)).slice(0, 12);
     versionExploitCache.set(cacheKey, links);
     facts.versionExploits![cacheKey] = links;
@@ -4228,6 +4706,152 @@ function cveMatchedAppsHtml(f: Facts, cveId: string): string {
     const search = exploitSearchLinksFor(t.name, t.version).slice(0, 5).map(l => linkHtml(l.url, l.source)).join(" · ");
     return `dopasowana aplikacja: <b>${esc(t.name)} ${esc(t.version)}</b>${links.length ? ` — ✅ exploity dla tej wersji (pobierz): ${links.join(" · ")}` : " — brak zweryfikowanego exploita przypisanego wprost do wersji w tym biegu"} · 🔎 ${search}`;
   }).join("\n  ");
+}
+/** Macierz „aplikacja/wersja → CVE → bezpośrednie pobrania exploita → wyszukiwarki → msfconsole”.
+ *  Jedno miejsce, w którym pentester widzi całą ścieżkę od fingerprintu do gotowego payloadu (HTML). */
+function exploitMatrixHtml(f: Facts, limit = 12): string {
+  const techs: Tech[] = [];
+  const seen = new Set<string>();
+  const pushTech = (t: Tech) => {
+    if (!t.name || !t.version) return;
+    const key = `${t.name} ${t.version}`.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    techs.push(t);
+  };
+  for (const t of f.technologies || []) pushTech(t);
+  for (const cpe of f.cpes || []) {
+    const p = parseCpe(cpe);
+    if (p?.version) pushTech({ name: p.product.replace(/_/g, " "), version: p.version, category: "CPE", source: "CPE" });
+  }
+  if (!techs.length) return "";
+  const metaOf = (id: string) => (f.cveDetails || []).find(c => c.id.toUpperCase() === id.toUpperCase());
+  const scored = techs.map(t => {
+    const ids = techCveIds(f, t).sort((a, b) => {
+      const ma = metaOf(a), mb = metaOf(b);
+      return ((mb?.kev ? 1 : 0) - (ma?.kev ? 1 : 0)) || ((mb?.cvss || 0) - (ma?.cvss || 0)) || ((mb?.epss || 0) - (ma?.epss || 0));
+    });
+    const key = `${t.name} ${t.version}`.toLowerCase();
+    const verLinks = f.versionExploits?.[key] || [];
+    const eol = (f.eolStatus || []).find(e => e.name.toLowerCase() === t.name.toLowerCase() && e.version === t.version);
+    const cvePocCount = ids.reduce((n, id) => n + (f.exploitPoCs?.[id]?.length || 0), 0);
+    const score = (eol && !eol.supported ? 40 : 0) + (metaOf(ids[0] || "")?.kev ? 30 : 0) + Math.min(20, ids.length * 3) + Math.min(25, verLinks.length * 8) + Math.min(15, cvePocCount * 5);
+    return { t, ids, verLinks, eol, score };
+  }).sort((a, b) => b.score - a.score || a.t.name.localeCompare(b.t.name)).slice(0, limit);
+  const lines = scored.map(({ t, ids, verLinks, eol }) => {
+    const key = `${t.name} ${t.version}`.toLowerCase();
+    const host = f.hostname || f.ip || "<cel>";
+    const downloads: string[] = [];
+    const seenUrl = new Set<string>();
+    const addLink = (l: ExploitLink, prefix = "") => {
+      if (downloads.length >= 6 || seenUrl.has(l.url)) return;
+      seenUrl.add(l.url);
+      downloads.push(`${prefix}${linkHtml(exploitDownloadHref(l.url), `⤓ ${l.label}`)} <span class="muted">(${esc(l.source)})</span>${msfUseHint(l.url, host)}`);
+    };
+    for (const l of verLinks) addLink(l);
+    for (const id of ids) for (const l of f.exploitPoCs?.[id] || []) addLink(l, `${esc(id)}: `);
+    const cveParts = ids.slice(0, 6).map(id => {
+      const m = metaOf(id);
+      const bits = [id, m?.kev ? "🔥KEV" : "", m?.cvss !== undefined ? `CVSS ${m.cvss}` : "", m?.epss !== undefined ? `EPSS ${(m.epss * 100).toFixed(1)}%` : ""].filter(Boolean);
+      const poc = (f.exploitPoCs?.[id] || []).length;
+      return `<b>${esc(bits.join(" "))}</b>${poc ? ` (${poc} PoC)` : ""} · ${linkHtml(`https://nvd.nist.gov/vuln/detail/${encodeURIComponent(id)}`, "NVD")}`;
+    });
+    const search = exploitSearchLinksFor(t.name, t.version).slice(0, 6).map(l => linkHtml(l.url, l.source)).join(" · ");
+    const cveSearch = !ids.length ? "" : ` · CVE: ${ids.slice(0, 3).map(id => linkHtml(`https://www.exploit-db.com/search?cve=${encodeURIComponent(id)}`, `EDB ${id}`)).join(" · ")}`;
+    const status = eol && !eol.supported ? ` — 🔴 EOL${eol.eol ? ` od ${eol.eol}` : ""}` : eol ? " — ✅ wspierany" : "";
+    const header = `<b>${esc(t.name)} ${esc(t.version)}</b>${status}${ids.length ? ` · CVE (${ids.length}): ${cveParts.join(" · ")}` : " · brak dopasowanych CVE w tej sesji"}`;
+    const dl = downloads.length
+      ? `✅ <b>Pobierz / otwórz zweryfikowany exploit:</b> ${downloads.join(" · ")}`
+      : "⚠️ brak zweryfikowanego bezpośredniego PoC dla tej wersji w tym biegu — użyj wyszukiwarek poniżej i zweryfikuj payload ręcznie";
+    return `${header}<br>&nbsp;&nbsp;${dl}<br>&nbsp;&nbsp;🔎 <b>Szukaj payloadów:</b> ${search}${cveSearch}`;
+  });
+  return lines.join("<br>");
+}
+/** Praktyczny przewodnik konfiguracji Burp Suite pod ten cel: project/scope/proxy/sesja/Intruder/Collaborator/Logger++/BApps. */
+function burpSetupGuide(f: Facts): string {
+  const host = f.hostname || f.ip || "<cel>";
+  const base = f.baseDomain || f.hostname || host;
+  const stack = `${(f.technologies || []).map(t => `${t.name} ${t.version || ""}`).join(" ")} ${f.serverHeader || ""} ${f.poweredBy || ""}`.toLowerCase();
+  const bapps: string[] = ["Autorize — automatyczne porównanie autoryzacji sesji A/B", "Param Miner — ukryte parametry i nagłówki", "Collaborator Everywhere — wykrywanie blind SSRF/XXE/RCE", "Turbo Intruder — precyzyjne, kontrolowane serie żądań"];
+  if (/jwt|oauth|openid|saml|sso/.test(stack) || (f.cookieIssues || []).some(c => /jwt/i.test(c))) bapps.push("JWT Editor + SAML Raider — test tokenów i asercji");
+  if (/wordpress|woocommerce/.test(stack) || f.wpChecks?.length) bapps.push("WPScan — wersje wtyczek/motywów i użytkownicy");
+  if (/graphql/.test(stack) || (f.pageInfo?.endpoints || []).some(e => /graphql/i.test(e))) bapps.push("InQL — introspekcja i testy GraphQL");
+  if (/java|spring|tomcat|struts|log4j/.test(stack)) bapps.push("Java Deserialization Scanner + Hackvertor — payloady i kodowanie");
+  if (/php|laravel|symfony/.test(stack)) bapps.push("Backslash Powered Scanner — fuzzing składniowy");
+  if ((f.pageInfo?.sourceMaps || []).length || /react|angular|vue|svelte/.test(stack)) bapps.push("DOM Invader (wbudowany) — DOM XSS i źródła/ujścia");
+  const lines = [
+    `1. Projekt: Burp → New project → Temporary/disk project o nazwie „${host}”. Trzymaj osobny projekt na cel, aby historia i dowody nie mieszały się z innymi zleceniami.`,
+    `2. Zakres (Target → Scope): dodaj ${host} oraz *.${base} (jeśli zakres obejmuje subdomeny); włącz „Use suite scope” w Proxy i Repeaterze. Do scope dodaj też porty z skanu: ${(f.openPorts || []).slice(0, 20).join(", ") || "80, 443"}.`,
+    `3. Proxy: Proxy → Proxy settings → listener 127.0.0.1:8080; przeglądarka przez proxy + zainstaluj certyfikat Burpa (http://burp). Włącz Intercept tylko na czas logowania/formularzy; na co dzień pracuj na HTTP history.`,
+    `4. Mapowanie celu: przejdź stronę ręcznie (HTTP i HTTPS, także przekierowania), uruchom ewentualny crawler w scope, a następnie w Site map oznacz kolorem: czerwony = CVE/KEV/panel, żółty = hipoteza (CORS, cookies, endpointy), zielony = odczyt baseline.`,
+    `5. Sesja i role: utwórz dwa konta testowe (A i B) w RoE. Proxy → Sessions → Session handling rules → makro logowania (np. POST na formularz logowania) + „Update cookie/token”; dla tokenów JWT użyj BApp JWT Editor. Bez drugiego konta testuj tylko wymuszenie uwierzytelnienia (usunięcie tokenu/cookie).`,
+    `6. Repeater: dla każdego ustalenia z tego skanu wyślij żądanie 1:1 (payload z PoC tylko w miejsce wskazane w PoC). Zapisuj żądanie i odpowiedź (Save items), dodawaj czas i komentarz. Intruder/Turbo Intruder uruchamiaj dopiero po potwierdzeniu parametru w Repeaterze i tylko z małą listą.`,
+    `7. Collaborator: dla parametrów URL/host/plik/webhook w endpointach (${(f.pageInfo?.endpoints || []).length} z JS) podstaw adres Collaboratora i obserwuj DNS/HTTP. Collaborator Everywhere automatycznie wstrzykuje payloady OOB w nagłówki — włącz tylko w RoE.`,
+    `8. Cookies/Sequencer: dla cookies sesyjnych sprawdź flagi Secure/HttpOnly/SameSite/Domain i rotację po logowaniu; Sequencer służy do oceny losowości tokenu sesyjnego (próbka w RoE, bez obciążania produkcji).`,
+    `9. Logger++: włącz logowanie żądań i odpowiedzi z filtrami po statusie 401/403/500, rozmiarze odpowiedzi i parametrach; eksportuj trafienia jako dowód. Nie loguj pełnych sekretów — redaguj wartości w raporcie.`,
+    `10. BApps (Extensions → BApp Store): ${uniq(bapps).join("; ")}. Po instalacji skonfiguruj Autorize (nagłówek/cookie sesji B) i dodaj scope.`,
+    `11. Dowody: każde ustalenie = żądanie + odpowiedź + komentarz (data, godzina, konto testowe) + komenda z terminala, jeśli była użyta. Na końcu: Burp → Save items / eksport do raportu.`,
+  ];
+  if (f.cves?.length || f.cveDetails?.length) lines.push(`12. CVE (${f.cves?.length || f.cveDetails?.length}) i wersje: najpierw potwierdź wersję w HTTP history/Repeaterze, potem odtwórz payload z bezpośredniego PoC (sekcja exploit matrix). Ruch modułu msfconsole przepuść przez proxy Burpa — HTTP history będzie dowodem.`);
+  return lines.join("\n");
+}
+/** Klasyfikacja subdomeny po wzorcu nazwy: kategoria, priorytet testu i konkretna czynność weryfikacyjna. */
+const SUBDOMAIN_PATTERNS: Array<{ re: RegExp; category: string; priority: number; test: string }> = [
+  { re: /^(admin|administrator|panel|cpanel|plesk|webmin|phpmyadmin|adminer|manage|manager|console|dashboard)/i, category: "Panele administracyjne", priority: 1, test: "Sprawdź stronę logowania, MFA, allowlistę IP, domyślne konta (tylko testowe) i wersję panelu; Burp Intercept logowania + Repeater." },
+  { re: /^(jenkins|gitlab|github|bitbucket|jira|confluence|sonar|nexus|harbor|registry|drone|teamcity|bamboo|argo|rancher|portainer|kibana|grafana|prometheus|alertmanager)/i, category: "DevOps / CI/CD / monitoring", priority: 1, test: "Sprawdź anonimowy dostęp, rejestrację, wersję i CVE; Jenkins: /script, /cli; GitLab: /users/sign_up, /api/v4; Grafana/Kibana: domyślne dane i wersja." },
+  { re: /^(dev|develop|development|staging|stage|test|testing|qa|uat|preprod|pre|sandbox|demo|beta|alpha|old|legacy|backup)/i, category: "Środowiska nieprodukcyjne", priority: 2, test: "Sprawdź, czy środowisko jest publiczne, czy ma inne dane/logowanie niż produkcja, czy nie ujawnia stack trace/debugowania i czy nie jest porzucone (dangling CNAME)." },
+  { re: /^(api|api-|apiv|rest|graphql|gateway|ws|websocket|socket|grpc|swagger|openapi|docs|developer|developers)/i, category: "API / dokumentacja", priority: 2, test: "Pobierz /swagger, /openapi.json, /api-docs, /graphql; sprawdź autoryzację per endpoint, IDOR/BOLA, rate limiting i wersjonowanie; Burp Autorize." },
+  { re: /^(vpn|remote|rdp|ssh|citrix|remoteaccess|ztna|globalprotect|anyconnect|fortinet|pulse|sso|auth|login|idp|adfs|okta|keycloak)/i, category: "Dostęp zdalny / tożsamość", priority: 1, test: "Zidentyfikuj produkt i wersję (nmap -sV, certyfikat TLS, nagłówki), sprawdź MFA, aktualność i znane CVE; bez brute-force i bez testów DoS." },
+  { re: /^(mail|webmail|smtp|imap|pop|autodiscover|autoconfig|mx|owa|exchange|roundcube|zimbra|postfix|mailgun)/i, category: "Poczta", priority: 2, test: "Sprawdź SPF/DKIM/DMARC dla subdomeny, wersję webmaila/Exchange, przekierowania i otwarty relay (tylko odczyt w RoE)." },
+  { re: /^(git|svn|hg|repo|repository|code|source|build|artifactory|maven|npm|pypi)/i, category: "Repozytoria / artefakty", priority: 2, test: "Sprawdź, czy repozytorium/artefakty są publiczne (odczyt tylko w RoE), czy nie ma sekretów w historii i czy nie da się anonimowo wypchnąć kodu." },
+  { re: /^(cdn|static|assets|img|images|media|files|download|uploads|storage|s3|blob)/i, category: "Zasoby / storage", priority: 3, test: "Sprawdź listing katalogów, otwarte buckety/kontery (anonimowy odczyt tylko w RoE), nagłówki cache i ewentualne source mapy." },
+  { re: /^(db|database|mysql|postgres|postgresql|mongo|mongodb|redis|elastic|elasticsearch|kafka|rabbitmq|mssql|oracle|phpmyadmin)/i, category: "Bazy danych / middleware", priority: 1, test: "Potwierdź port i wersję (nmap -sV), sprawdź czy wymaga uwierzytelnienia; przy braku auth nie pobieraj danych — zgłoś i udokumentuj bannerem." },
+  { re: /^(internal|intranet|corp|office|extranet|partner|partners|b2b|supplier|hr|erp|crm|sap|sharepoint|owa)/i, category: "Aplikacje biznesowe / wewnętrzne", priority: 2, test: "Sprawdź, czy aplikacja wewnętrzna jest przypadkiem publiczna; zidentyfikuj produkt/wersję, metodę logowania i SSO; przetestuj autoryzację ról kontami testowymi." },
+  { re: /^(portal|app|my|secure|account|accounts|auth|login|signin|sso|oauth|id|profile|user|members)/i, category: "Portal użytkownika / logowanie", priority: 2, test: "Przejrzyj przepływy rejestracji, resetu hasła, MFA i SSO; sprawdź cookies sesyjne, rotację tokenów, enumerację kont i nagłówki cache stron logowania." },
+  { re: /^(www|web|site|shop|store|blog|news|m|mobile|support|help|status|docs|wiki|forum)/i, category: "Serwisy publiczne", priority: 3, test: "Zidentyfikuj CMS/framework i wersję, sprawdź nagłówki, formularze, robots.txt/sitemap, panel /admin oraz aktualność wtyczek." },
+  { re: /^(camera|cctv|iot|router|switch|nas|printer|temperature|sensor|scada|plc|hmi|vpn2|voip|pbx)/i, category: "IoT / urządzenia / OT", priority: 1, test: "Zidentyfikuj producenta i model (banner, certyfikat, HTTP title), sprawdź domyślne dane logowania tylko na urządzeniu testowym/za zgodą, aktualność firmware i ekspozycję paneli." },
+];
+function subdomainPatternFor(name: string): { category: string; priority: number; test: string } {
+  const label = name.split(".")[0].toLowerCase();
+  return SUBDOMAIN_PATTERNS.find(p => p.re.test(label)) || { category: "Inne / nieklasyfikowane", priority: 4, test: "Sprawdź ręcznie: banner HTTP, certyfikat TLS (SAN), nagłówki, tytuł strony i skojarzone porty; potwierdź, czy host należy do celu i czy nie jest porzucony." };
+}
+/** Mapowanie technik ATT&CK (np. T1190) na czytelny opis i praktyczną czynność weryfikacyjną. */
+const ATTACK_ID_INFO: Record<string, { name: string; note: string }> = {
+  T1595: { name: "Active Scanning", note: "skanowanie aktywne tylko w RoE; potwierdź wersje nmap -sV/nuclei" },
+  "T1595.002": { name: "Vulnerability Scanning", note: "nuclei/msf check po potwierdzeniu wersji, bez skanów destrukcyjnych" },
+  T1592: { name: "Gather Victim Host Information", note: "fingerprint nagłówków, certyfikatów i technologii" },
+  T1590: { name: "Gather Victim Network Information", note: "DNS/BGP/CT — mapa infrastruktury" },
+  T1596: { name: "Search Open Technical Databases", note: "Shodan, CT, OTX, NVD — dane pasywne" },
+  T1589: { name: "Gather Victim Identity Information", note: "e-maile w HTML, WHOIS, security.txt" },
+  T1190: { name: "Exploit Public-Facing Application", note: "CVE z PoC/KEV — Repeater 1:1 z payloadem, najpierw lab" },
+  T1133: { name: "External Remote Services", note: "VPN/RDP/SSH/panel — sprawdź MFA, allowlistę i wersję" },
+  T1078: { name: "Valid Accounts", note: "konta testowe, MFA, enumeracja kont, domyślne hasła tylko w RoE" },
+  T1110: { name: "Brute Force", note: "kontrolowana mała seria prób (rate limit/lockout), bez słowników" },
+  T1552: { name: "Unsecured Credentials", note: "sekrety w HTML/JS/source mapach — gitleaks, rotacja" },
+  "T1552.001": { name: "Credentials In Files", note: "sekrety w plikach i source mapach — przeszukaj JS/HTML" },
+  T1539: { name: "Steal Web Session Cookie", note: "CORS + flagi cookies + rotacja sesji" },
+  "T1550.001": { name: "Application Access Token", note: "JWT/OAuth/SAML — alg=none, key confusion, scope, rotacja" },
+  T1059: { name: "Command and Scripting Interpreter", note: "RCE/command injection — kontrolowany marker, pełne PoC tylko na kopii" },
+  T1505: { name: "Server Software Component", note: "wtyczki/komponenty serwera — wersje i CVE" },
+  "T1505.003": { name: "Web Shell", note: "unrestricted upload — kontrolny plik tylko w RoE, usuń po teście" },
+  T1566: { name: "Phishing", note: "SPF/DKIM/DMARC — oceń ryzyko spoofingu, nie wysyłaj wiadomości" },
+  T1584: { name: "Compromise Infrastructure", note: "takeover/dangling CNAME/NS — weryfikuj własność zasobu" },
+  "T1584.001": { name: "Domains", note: "dangling CNAME/delegacje NS — sprawdź, czy nazwa jest zwolniona" },
+  T1557: { name: "Adversary-in-the-Middle", note: "TLS/HSTS/mixed content — testssl.sh, sslscan" },
+  T1046: { name: "Network Service Discovery", note: "potwierdź porty nmap -sV, najpierw banner" },
+  T1087: { name: "Account Discovery", note: "enumeracja użytkowników (np. WordPress /wp-json/wp/v2/users, ?author=1)" },
+  T1213: { name: "Data from Information Repositories", note: "publiczne bazy/API — test tylko odczytem, bez eksportu danych" },
+  T1071: { name: "Application Layer Protocol", note: "kontekst C2 z OTX — skoreluj IOC z logami DNS/proxy/EDR" },
+  T1598: { name: "Phishing for Information", note: "formularze/klienci poczty — nie wysyłaj phishingu poza RoE" },
+  T1608: { name: "Stage Capabilities", note: "hosting/zależności CDN — sprawdź SRI i integralność zasobów" },
+};
+function attackIdLabel(id: string): string {
+  const key = id.toUpperCase();
+  const info = ATTACK_ID_INFO[key] || ATTACK_ID_INFO[key.split(".")[0]];
+  return info ? `${key} ${info.name} — ${info.note}` : `${key} (brak opisu w słowniku skanera — sprawdź na attack.mitre.org)`;
+}
+function attackGlossaryLines(ids: string[]): string[] {
+  return uniq(ids.map(id => id.toUpperCase())).slice(0, 30).map(id => `• ${attackIdLabel(id)}`);
 }
 /** Mapowanie wykrytych sygnałów na OWASP Top 10 (2021) z techniką testu w Burp i dowodem dla każdej kategorii. */
 function owaspTop10Checklist(f: Facts): string[] {
@@ -4592,7 +5216,11 @@ function verifiedLinksHtml(f: Facts, ids: string[], perCve = 2): string {
 async function addCveEnrichment(facts: Facts, out: Card[]): Promise<void> {
   const cves = uniq((facts.cves || []).filter(c => /^CVE-\d{4}-\d+$/i.test(c)).map(c => c.toUpperCase())).slice(0, CONFIG.CVE_LIMIT);
   if (!cves.length) return;
-  const epssResp = await getJson(`https://api.first.org/data/v1/epss?cve=${encodeURIComponent(cves.join(","))}`);
+  const [epssResp, kevFeed] = await Promise.all([
+    getJson(`https://api.first.org/data/v1/epss?cve=${encodeURIComponent(cves.join(","))}`),
+    getKevFeed(),
+  ]);
+  facts.kevFeedCount = kevFeed.size;
   const epssMap = new Map<string, any>();
   for (const item of epssResp?.data || []) epssMap.set(String(item.cve).toUpperCase(), item);
   const sorted = cves.slice().sort((a, b) => Number(epssMap.get(b)?.epss || 0) - Number(epssMap.get(a)?.epss || 0));
@@ -4624,7 +5252,18 @@ async function addCveEnrichment(facts: Facts, out: Card[]): Promise<void> {
   const detailMap = new Map(details.filter(Boolean).map(item => [item.id.toUpperCase(), item]));
   const all: CveMeta[] = cves.map(id => {
     const epss = epssMap.get(id);
-    return { ...(detailMap.get(id) || circlMap.get(id) || { id }), id, epss: epss ? Number(epss.epss) : undefined, percentile: epss ? Number(epss.percentile) : undefined };
+    const baseMeta = detailMap.get(id) || circlMap.get(id) || { id };
+    const kf = kevFeed.get(id);
+    return {
+      ...baseMeta,
+      id,
+      kev: !!(baseMeta.kev || kf),
+      kevDue: baseMeta.kevDue || kf?.due,
+      kevAdded: baseMeta.kevAdded || kf?.added,
+      kevRansomware: baseMeta.kevRansomware || kf?.ransomware,
+      epss: epss ? Number(epss.epss) : undefined,
+      percentile: epss ? Number(epss.percentile) : undefined,
+    };
   });
   all.sort((a, b) => (b.kev ? 1 : 0) - (a.kev ? 1 : 0) || (b.epss || 0) - (a.epss || 0) || (b.cvss || 0) - (a.cvss || 0));
   facts.cveDetails = all;
@@ -5495,6 +6134,24 @@ async function addSubdomainTakeoverIntel(hostname: string, facts: Facts, out: Ca
     if (statusCounts.size) rows.push({ k: "HTTP — rozkład kodów odpowiedzi", v: Array.from(statusCounts.entries()).sort((a, b) => b[1] - a[1]).map(([code, n]) => `HTTP ${code}: ${n}`).join(" · ") + "\nKody 401/403 mogą wskazywać chronione panele, 200 — działające aplikacje, 5xx — niedziałające/uszkodzone usługi." });
   }
   if (panelHits.length) rows.push({ k: "🟠 Panele / logowania (sygnał z tytułu HTTP)", v: panelHits.map(h => `${h.name}${h.httpStatus ? ` · HTTP ${h.httpStatus}` : ""} · „${h.httpTitle!.slice(0, 100)}”`).join("\n") + "\nTytuł sugeruje panel administracyjny/logowanie — sprawdź uwierzytelnianie, MFA, domyślne konta i ograniczenie dostępu." });
+  {
+    const classified = real.map(h => ({ h, pat: subdomainPatternFor(h.name) }));
+    const byPattern = new Map<string, { priority: number; items: typeof classified }>();
+    for (const c of classified) {
+      const g = byPattern.get(c.pat.category) || { priority: c.pat.priority, items: [] };
+      g.items.push(c);
+      g.priority = Math.min(g.priority, c.pat.priority);
+      byPattern.set(c.pat.category, g);
+    }
+    const patternRows = Array.from(byPattern.entries()).sort((a, b) => a[1].priority - b[1].priority || b[1].items.length - a[1].items.length).map(([cat, g]) =>
+      `${g.priority === 1 ? "🔴" : g.priority === 2 ? "🟠" : g.priority === 3 ? "🟡" : "⚪"} ${cat} (${g.items.length}): ${g.items.slice(0, 10).map(x => x.h.name).join(", ")}${g.items.length > 10 ? " …" : ""}\n   test: ${g.items[0].pat.test}`
+    );
+    if (patternRows.length) rows.push({ k: "🧭 Klasyfikacja nazw wg wzorca (kategoria → priorytet → test)", v: patternRows.join("\n") });
+    const plan = classified.slice().sort((a, b) => a.pat.priority - b.pat.priority || Number(!!b.h.httpTitle) - Number(!!a.h.httpTitle) || a.h.name.localeCompare(b.h.name)).slice(0, 15);
+    if (plan.length) rows.push({ k: "🎯 Plan testów punktów wejścia (kolejność wg wzorca i odpowiedzi HTTP)", v: plan.map((x, i) => `${i + 1}. ${x.h.name} [${x.pat.category}]${x.h.httpStatus ? ` · HTTP ${x.h.httpStatus}` : ""}${x.h.httpTitle ? ` · „${x.h.httpTitle.slice(0, 80)}”` : ""}${x.h.cname ? ` → ${x.h.cname}` : x.h.ips.length ? ` → ${x.h.ips.join("/")}` : ""}\n   test: ${x.pat.test}`).join("\n") });
+    const cmdHosts = uniq([...plan.slice(0, 5).map(x => x.h.name), ...details.filter(d => d.state === "confirmed" || d.state === "dangling").slice(0, 5).map(d => d.host)]).slice(0, 10);
+    if (cmdHosts.length) rows.push({ k: "⌨️ Komendy weryfikacji punktów wejścia (DNS / HTTP / TLS)", v: cmdHosts.map(h => `${h}:\n   dig +short A ${h} · dig +short CNAME ${h}\n   curl -skIL --max-time 8 https://${h}/ | head -n 15\n   curl -sk https://${h}/ | grep -io '<title>[^<]*' | head -n 1 · openssl s_client -connect ${h}:443 -servername ${h} </dev/null 2>/dev/null | openssl x509 -noout -subject -issuer -dates`).join("\n") + "\nWykonuj tylko w zatwierdzonym zakresie; przy panelach nie testuj domyślnych haseł poza kontami testowymi." });
+  }
   const dnsOnly = real.filter(h => !h.httpTitle && !h.httpStatus && !h.evidence && (h.ips.length || h.cname));
   if (dnsOnly.length) rows.push({ k: "DNS-only (bez potwierdzonej strony HTTP)", v: dnsOnly.slice(0, 30).map(h => `${h.name}${h.ips.length ? ` → ${h.ips.join("/")}` : h.cname ? ` → ${h.cname}` : ""}`).join("\n") + (dnsOnly.length > 30 ? `\n… (+${dnsOnly.length - 30})` : "") + "\nRekord istnieje, ale nie udało się pobrać strony (404, firewall, usługa nie-HTTP). Sprawdź ręcznie — mogą to być porzucone usługi lub wewnętrzne endpointy." });
   const serviceDocs = uniq(details.map(d => d.service).filter((s): s is string => !!s)).map(s => takeoverDocLink(s)).filter((s): s is string => !!s);
@@ -6309,6 +6966,71 @@ async function addHttpHeadersIntel(hostname: string | undefined, ip: string, fac
     : values(key).map(value => `  ${value}`).join("\n")
   ).join("\n");
   rows.push({ k: "Nagłówki odpowiedzi celu", v: displayHeaders.slice(0, 12_000) + (displayHeaders.length > 12_000 ? "\n… obcięto długi wynik" : "") || "Serwer nie zwrócił dodatkowych nagłówków." });
+  {
+    const hostH = hostname || ip || "<host>";
+    const originH = (() => { try { return new URL(facts.httpFinalUrl || `https://${hostH}/`).origin; } catch { return `https://${hostH}`; } })();
+    const prio: string[] = [];
+    const repeater: string[] = [];
+    if (facts.corsIssues?.length) {
+      prio.push(`🔴 CORS (${facts.corsIssues.length}): ${facts.corsIssues.slice(0, 3).join("; ")} — zawęź Allow-Origin do listy zaufanych źródeł, usuń wildcard przy credentials.`);
+      repeater.push("CORS: Repeater → dodaj/zamień Origin: https://evil.example oraz Origin: null; podatne, gdy ACAO odbija obcy Origin, a ACAC=true. Sprawdź też wariant z cookie sesyjnym ofiary (tylko konta testowe).");
+    }
+    if (facts.cookieIssues?.length) {
+      prio.push(`🟠 Cookies (${facts.cookieIssues.length}): ${facts.cookieIssues.slice(0, 3).join("; ")} — ustaw Secure, HttpOnly, SameSite i rotację sesji po logowaniu.`);
+      repeater.push("Cookies: Proxy → HTTP history → Set-Cookie; porównaj cookie przed/po logowaniu i po wylogowaniu, sprawdź Domain/Path/prefix __Host-/__Secure-, brak Secure/HttpOnly/SameSite oraz czy token sesji się zmienia.");
+    }
+    if (missing.length) {
+      prio.push(`🟠 Brakujące nagłówki (${missing.length}): ${missing.join(", ")} — wdróż w kolejności HSTS → X-Content-Type-Options → Referrer-Policy → X-Frame-Options/CSP frame-ancestors → CSP (najpierw Report-Only).`);
+      repeater.push(`Brakujące nagłówki: Repeater na kilku ścieżkach (/, /login, /api) — sprawdź, czy nagłówki są spójne; HSTS tylko po HTTPS. Nie oceniaj CSP wyłącznie po obecności — sprawdź brak unsafe-inline/unsafe-eval i wildcard *.`);
+    }
+    if (headerIssues.length) {
+      prio.push(`🟠 Uwagi do konfiguracji (${headerIssues.length}): ${headerIssues.slice(0, 4).join("; ")}`);
+      repeater.push("Osłabienia nagłówków: Repeater — porównaj politykę CSP/HSTS/X-Frame-Options dla strony głównej i panelu logowania; sprawdź, czy nagłówki nie są usuwane przy przekierowaniu lub na innym hoście.");
+    }
+    if (facts.infoDisclosure?.length) {
+      prio.push(`🟡 Ujawnienia w nagłówkach (${facts.infoDisclosure.length}): ${facts.infoDisclosure.slice(0, 4).join("; ")} — ukryj wersje i hosty wewnętrzne (Server, X-Powered-By, X-Debug-Token, Via).`);
+      repeater.push("Info disclosure: Repeater — sprawdź, czy nagłówki Server/X-Powered-By/X-AspNet-Version ujawniają dokładną wersję; skoreluj z exploit matrix. Nagłówki są wskazówką, nie dowodem podatności.");
+    }
+    if (facts.htmlSecrets?.length) {
+      prio.push(`🔴 Sekrety/tokeny w HTML (${facts.htmlSecrets.length}): zweryfikuj ręcznie i rotuj prawdziwe klucze — usuń z kodu i historii repozytorium.`);
+      repeater.push("Sekrety w HTML: HTTP history → filtr po fragmencie wartości (nie loguj pełnego sekretu); ustal, które odpowiedzi/pliki JS ujawniają wartość i czy klucz jest aktywny.");
+    }
+    if (facts.sriIssues?.length || facts.mixedContent?.length) {
+      prio.push(`🟠 Integralność zasobów: ${[facts.sriIssues?.length ? `bez SRI: ${facts.sriIssues.length} hostów` : "", facts.mixedContent?.length ? `mixed content: ${facts.mixedContent.length}` : ""].filter(Boolean).join(" · ")} — dodaj integrity/crossorigin lub hostuj zasoby lokalnie; przenieś wszystko na HTTPS.`);
+      repeater.push("SRI/mixed content: Site map → zidentyfikuj skrypty CSS/JS z HTTP lub bez integrity; w Repeaterze sprawdź, czy nagłówki odpowiedzi pozwalają na podmianę (brak SRI = ryzyko przejęcia CDN).");
+    }
+    if (facts.formFindings?.length || facts.pageFindings?.length) {
+      prio.push(`🟡 Formularze/frontend (${(facts.formFindings?.length || 0) + (facts.pageFindings?.length || 0)} ustaleń): sprawdź CSRF, metodę POST dla haseł, action po HTTPS, rel=noopener, CSP form-action/frame-src.`);
+      repeater.push("Formularze: Intercept wysyłki → sprawdź POST/HTTPS, token CSRF (usuń/podmień), walidację serwerową (zmień/usuń pole), nagłówki Origin/Referer; porównaj odpowiedź z poprawnym żądaniem.");
+    }
+    if (facts.httpMethods?.length) {
+      const risky = facts.httpMethods.filter(m => ["PUT", "DELETE", "PATCH", "TRACE", "CONNECT"].includes(m));
+      if (risky.length) {
+        prio.push(`🟠 Ryzykowne metody HTTP (${risky.join(", ")}): wyłącz nieużywane metody i wymuś kontrolę dostępu.`);
+        repeater.push(`Metody HTTP (${risky.join(", ")}): Repeater — OPTIONS na spokojnym zasobie, potem TRACE/PUT/DELETE tylko w RoE; porównaj Allow i statusy z GET.`);
+      }
+    }
+    if (facts.uncommonHeaders?.length) prio.push(`🔵 Nietypowe nagłówki (${facts.uncommonHeaders.length}): ${facts.uncommonHeaders.slice(0, 8).join(", ")} — sprawdź, czy nie ujawniają stosu, hostów wewnętrznych lub mechanizmów debug.`);
+    if (!prio.length) prio.push("Brak istotnych sygnałów w nagłówkach w tej sesji — potwierdź na żywo: curl -skI, przeglądarka DevTools oraz test na kilku ścieżkach (/, /login, /api).");
+    if (!repeater.length) repeater.push("Baseline: Repeater na /, /login i pierwszym endpoincie z JS — porównaj nagłówki, cookies i body; odejmij nagłówki dodawane przez CDN/WAF (Via, CF-Ray, Server-Timing).");
+    rows.push({ k: "🎯 Priorytet napraw i weryfikacji (nagłówki → wpływ → kolejność)", v: prio.map((line, i) => `${i + 1}. ${line}`).join("\n") });
+    rows.push({ k: "🧪 Testy w Burp Repeater — per ustalenie (akcja → oczekiwany dowód)", v: repeater.join("\n") });
+    const curlChecks = [
+      `curl -skI ${originH}/ | grep -iE 'server|x-powered-by|x-generator|strict-transport-security|content-security-policy|x-frame-options|x-content-type-options|referrer-policy|permissions-policy|set-cookie'`,
+      `curl -skI -H 'Origin: https://evil.example' ${originH}/ | grep -iE 'access-control|vary'`,
+      `curl -sk -D - -o /dev/null ${originH}/ · curl -skIL ${originH}/ | grep -iE '^HTTP/|^location:'`,
+      `curl -sk ${originH}/ | grep -ioE '<(script|link|form|iframe)[^>]*(src|href|action)=[^>]*>' | head -n 30`,
+      `whatweb -a 3 ${originH}/ · nmap -Pn -p 80,443 --script http-headers,http-methods ${hostH}`,
+    ];
+    const links = [
+      linkHtml(`https://securityheaders.com/?q=${encodeURIComponent(originH)}&followRedirects=on`, "SecurityHeaders.com"),
+      linkHtml(`https://observatory.mozilla.org/analyze/${encodeURIComponent(hostH)}`, "Mozilla Observatory"),
+      linkHtml(`https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Content-Security-Policy`, "MDN: CSP"),
+      linkHtml(`https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Strict-Transport-Security`, "MDN: HSTS"),
+      linkHtml(`https://csp-evaluator.withgoogle.com/?csp=${encodeURIComponent(cspValues[0] || "")}`, "CSP Evaluator"),
+    ].join(" · ");
+    rows.push({ k: "⌨️ Szybka weryfikacja nagłówków (curl/nmap) i linki do walidatorów", v: `${curlChecks.join("\n")}\n\n${links}`, html: true });
+  }
   out.push({ title: "🧩 Nagłówki HTTP / aplikacja", rows });
 }
 const TECH_TO_CPE: Record<string, string> = {
@@ -6971,6 +7693,44 @@ function addTechnologiesCard(facts: Facts, out: Card[]): void {
   });
   rows.push({ k: "Dowody dla wykryć", v: evidence.join("\n") + (techs.length > evidence.length ? `\n… oraz ${techs.length - evidence.length} dalszych wpisów` : "") });
   { const verExploits = appVersionExploitHtml(facts, 15); if (verExploits) rows.push({ k: "🧨 Exploity i wyszukiwarki payloadów dla wykrytych wersji (pobrania + źródła)", v: verExploits, html: true }); }
+  {
+    const hostT = facts.hostname || facts.ip || "<host>";
+    const rank = Array.from(byName.values()).map(group => {
+      const tech = group.find(t => t.version) || group[0];
+      const ids = techCveIds(facts, tech);
+      const verPoC = (facts.versionExploits?.[`${tech.name} ${tech.version || ""}`.toLowerCase()] || []).length;
+      const cvePoC = ids.reduce((n, id) => n + (facts.exploitPoCs?.[id.toUpperCase()]?.length || 0), 0);
+      const eol = (facts.eolStatus || []).find(e => e.name.toLowerCase() === tech.name.toLowerCase() && (!tech.version || e.version === tech.version));
+      const wpStale = (facts.wpChecks || []).filter(w => w.outdated && (tech.name.toLowerCase().includes(w.slug.toLowerCase()) || (w.kind === "plugin" && tech.name.toLowerCase().includes("plugin")))).length;
+      const score = (eol && !eol.supported ? 40 : 0) + ids.reduce((n, id) => { const m = (facts.cveDetails || []).find(c => c.id.toUpperCase() === id.toUpperCase()); return n + (m?.kev ? 30 : (m?.cvss || 0) >= 9 ? 20 : (m?.cvss || 0) >= 7 ? 10 : 2); }, 0) + Math.min(25, verPoC * 8) + Math.min(15, cvePoC * 5) + (wpStale ? 15 : 0) + (tech.version ? 0 : 3);
+      const flags = [
+        eol && !eol.supported ? `🔴 EOL${eol.eol ? ` od ${eol.eol}` : ""}` : eol ? "✅ wspierany" : "",
+        ids.length ? `${ids.length} CVE${ids.some(id => (facts.cveDetails || []).find(c => c.id.toUpperCase() === id.toUpperCase())?.kev) ? " (KEV)" : ""}` : "",
+        verPoC ? `${verPoC} PoC dla wersji` : "",
+        cvePoC ? `${cvePoC} PoC dla CVE` : "",
+        wpStale ? `${wpStale} nieaktualnych komponentów WP` : "",
+        tech.version ? "" : "wersja nieujawniona",
+      ].filter(Boolean);
+      return { name: tech.name, version: tech.version, score, flags, ids };
+    }).sort((a, b) => b.score - a.score || a.name.localeCompare(b.name));
+    if (rank.length) rows.push({ k: "🔥 Ranking ryzyka komponentów (EOL + CVE/KEV + gotowe PoC + nieaktualne WP)", v: rank.slice(0, 20).map((r, i) => `${i + 1}. ${r.name}${r.version ? ` ${r.version}` : ""} — wynik ${r.score}\n   ${r.flags.join(" · ") || "brak sygnałów ryzyka w tej sesji (nadal potwierdź wersję)"}`).join("\n") });
+    const confirmLines = rank.slice(0, 15).map(r => {
+      const n = r.name.toLowerCase();
+      const v = r.version || "<wersja>";
+      let cmd = `curl -skI https://${hostT}/ | grep -iE 'server|x-powered-by|x-generator|x-aspnet|x-runtime|via' · whatweb https://${hostT}/`;
+      if (/nginx|apache|httpd|litespeed|caddy|iis|tomcat|openresty/.test(n)) cmd = `nmap -sV -Pn -p 80,443 ${hostT} · curl -skI https://${hostT}/ | grep -iE '^server|x-powered-by' · whatweb https://${hostT}/`;
+      else if (/wordpress/.test(n)) cmd = `curl -sk https://${hostT}/wp-includes/version.php 2>/dev/null | head -n 5 · curl -sk https://${hostT}/readme.html | grep -io 'Version [0-9.]*' · curl -sk https://${hostT}/wp-json/ | head -c 400`;
+      else if (/drupal|joomla|magento|typo3/.test(n)) cmd = `curl -sk https://${hostT}/CHANGELOG.txt | head -n 5 · curl -sk https://${hostT}/readme.txt | head -n 10 · curl -sk https://${hostT}/core/CHANGELOG.txt | head -n 5`;
+      else if (/php/.test(n)) cmd = `curl -skI https://${hostT}/ | grep -i x-powered-by · curl -sk 'https://${hostT}/?=PHPE9568F34-D428-11d2-A769-00AA001ACF42' | head -c 200`;
+      else if (/jquery|bootstrap|react|angular|vue|lodash|moment/.test(n)) cmd = `curl -sk https://${hostT}/ | grep -ioE '[^\"'\\'' ]*(jquery|bootstrap|react|angular|vue|lodash|moment)[^\"'\\'' ]*' | head -n 10 · sprawdź plik JS: curl -sk https://${hostT}/<plik.js> | head -n 5`;
+      else if (/openssh|openssl/.test(n)) cmd = `openssl s_client -connect ${hostT}:443 -servername ${hostT} </dev/null 2>/dev/null | openssl x509 -noout -issuer -dates · ssh -vvv ${hostT} 2>&1 | grep -i 'remote software version'`;
+      else if (/mysql|maria|postgres|mongo|redis|elastic/.test(n)) cmd = `nmap -sV -Pn -p 3306,5432,27017,6379,9200 ${hostT} · sprawdź banner usługi (bez logowania hasłami)`;
+      return `• ${r.name}${r.version ? ` ${r.version}` : ""}: ${cmd}`;
+    });
+    if (confirmLines.length) rows.push({ k: "⌨️ Potwierdzenie wersji per technologia (banner / plik / nagłówek)", v: confirmLines.join("\n") + "\nWersja z bannera to hipoteza — potwierdź ją co najmniej dwoma niezależnymi źródłami, zanim dopasujesz CVE/EOL." });
+    const matrix = exploitMatrixHtml(facts, 12);
+    if (matrix) rows.push({ k: "🧨 Exploit matrix — komponent/wersja → CVE → gotowe pobrania PoC → wyszukiwarki", v: matrix, html: true });
+  }
   out.push({ title: "🧩 Aplikacje / technologie i wersje", rows });
 }
 function buildSummary(f: Facts, live = false): Card | null {
@@ -7501,7 +8261,12 @@ function buildPriorities(f: Facts): Card | null {
     }
     if (matchedLines.length) rows.push({ k: "🎯 CVE dopasowane do aplikacji — exploity dla wykrytej wersji (do pobrania)", v: matchedLines.join("<br>"), html: true });
   }
+  {
+    const matrix = exploitMatrixHtml(f, 12);
+    if (matrix) rows.push({ k: "🧨 Exploit matrix — aplikacja/wersja → CVE → pobranie PoC → wyszukiwarki → msfconsole", v: matrix, html: true });
+  }
   rows.push({ k: "🗺️ Plan pracy (kolejność wg wpływu)", v: items.slice(0, 8).map((it, i) => `${i + 1}. [${labelMap[it.severity]}] ${it.label}${it.action ? ` → ${it.action}` : ""}`).join("\n") });
+  rows.push({ k: "🧰 Burp Suite — konfiguracja projektu, scope, proxy, sesja, BApps (krok po kroku)", v: burpSetupGuide(f) });
   rows.push({ k: "🧩 Burp Suite — BApps i technika pod wykryty stack", v: burpStackPlaybook(f).map(line => `• ${line}`).join("\n") });
   rows.push({ k: "🧩 Burp Suite — co zrobić z ustaleniami tego skanu (ustalenie → akcja → dowód)", v: burpFindingPlaybook(f).join("\n") });
   rows.push({ k: "🔬 Plan testów per technologia (co / czym / dowód)", v: techPentestChecklist(f).join("\n") });
@@ -7515,6 +8280,28 @@ function buildPriorities(f: Facts): Card | null {
   });
   return { title: "🧭 Priorytety (dane pasywne)", rows };
 }
+/** Zbiorczy raport pokrycia darmowych źródeł (bez kluczy API) — co zwróciło dane w tym biegu, a czego brakuje. */
+function freeSourceCoverageLines(f: Facts): string {
+  const line = (name: string, ok: boolean, detail: string) => `${ok ? "✅" : "⚠️"} ${name}: ${detail}`;
+  const lines: string[] = [];
+  const ports = f.openPorts?.length || 0;
+  const portSrc = f.portDetails?.length ? uniq(f.portDetails.map(p => p.source).filter(Boolean) as string[]).join("/") : "Shodan InternetDB";
+  lines.push(line("Shodan InternetDB (porty/CPE)", ports > 0 || (f.cpes?.length || 0) > 0, ports > 0 ? `${ports} portów (${f.openPorts!.slice(0, 20).join(", ")}${ports > 20 ? " …" : ""}) · źródło: ${portSrc}${f.cpes?.length ? ` · ${f.cpes.length} CPE` : ""}` : "brak portów/CPE w odpowiedzi (host niewidziany w Shodanie lub 404)"));
+  lines.push(line("URLScan.io (historia + Wappalyzer)", f.urlscanScans !== undefined, f.urlscanScans !== undefined ? `${f.urlscanScans} skanów${f.urlscanTech?.length ? ` · ${f.urlscanTech.length} technologii` : ""}${f.urlscanServers?.length ? ` · serwery: ${f.urlscanServers.slice(0, 5).join(", ")}` : ""}` : "brak skanów lub API niedostępne (limit/CORS) — sprawdź link urlscan.io ręcznie"));
+  lines.push(line("GreyNoise Community (reputacja IP)", !!f.greynoise, f.greynoise ? `${f.greynoise.classification || "brak klasyfikacji"}${f.greynoise.name ? ` · ${f.greynoise.name}` : ""}${f.greynoise.lastSeen ? ` · ostatnio ${String(f.greynoise.lastSeen).slice(0, 10)}` : ""}` : "brak odpowiedzi/limitu — sprawdź viz.greynoise.io"));
+  const otxOk = f.otxPulses !== undefined || f.otxPassiveCount !== undefined || f.otxUrlCount !== undefined || f.otxHttpCount !== undefined;
+  lines.push(line("AlienVault OTX (pulsy/passive DNS/HTTP)", otxOk, otxOk ? `${f.otxPulses ?? 0} pulsów · passive DNS: ${f.otxPassiveCount ?? 0} · URL-e: ${f.otxUrlCount ?? 0} · skany HTTP: ${f.otxHttpCount ?? 0}` : "brak danych OTX (endpointy mogą wymagać klucza/limit)"));
+  lines.push(line("Certyfikaty CT (crt.sh/certspotter)", f.certCount !== undefined, f.certCount !== undefined ? `${f.certCount} certyfikatów · issuery: ${(f.certIssuers || []).slice(0, 4).join(", ") || "—"}` : "brak odpowiedzi CT"));
+  lines.push(line("Nagłówki HTTP / HTML / WhatWeb", !!(f.httpHeaders || f.serverHeader || f.poweredBy || f.httpTitle), [f.httpTitle ? `title: ${f.httpTitle.slice(0, 60)}` : "", f.serverHeader ? `server: ${f.serverHeader}` : "", f.poweredBy ? `x-powered-by: ${f.poweredBy}` : "", f.securityScore !== undefined ? `nagłówki bezp.: ${f.securityScore}%` : ""].filter(Boolean).join(" · ") || "brak odpowiedzi HTTP (host może nie mieć strony na 80/443)"));
+  lines.push(line("Technologie / wersje (fingerprint)", (f.technologies?.length || 0) > 0, f.technologies?.length ? `${f.technologies.length} komponentów: ${uniq(f.technologies.map(t => `${t.name}${t.version ? ` ${t.version}` : ""}`)).slice(0, 12).join(", ")}${f.technologies.length > 12 ? " …" : ""}` : "brak wykrytych technologii — sprawdź whatweb/nmap -sV ręcznie"));
+  const cveCount = f.cves?.length || 0;
+  lines.push(line("CVE (NVD / CIRCL / CVE.org / OSV / GitHub)", cveCount > 0 || (f.cveDetails?.length || 0) > 0, cveCount > 0 ? `${cveCount} CVE${f.kevCves?.length ? ` · ${f.kevCves.length} KEV` : ""}${f.epssMax !== undefined ? ` · max EPSS ${(f.epssMax * 100).toFixed(1)}%` : ""}${Object.keys(f.exploitPoCs || {}).length ? ` · PoC dla ${Object.keys(f.exploitPoCs || {}).length} CVE` : ""}` : "brak dopasowanych CVE (brak CPE/wersji albo API NVD/CIRCL bez odpowiedzi — CPE wymaga wersji)"));
+  lines.push(line("CISA KEV (feed JSON)", (f.kevFeedCount || 0) > 0, f.kevFeedCount ? `feed załadowany: ${f.kevFeedCount} CVE${f.kevCves?.length ? ` · dopasowane: ${f.kevCves.join(", ")}` : " · brak dopasowań w wykrytych CVE"}` : "feed niezaładowany (CORS/sieć) — KEV z CIRCL/NVD, jeśli dostępne"));
+  lines.push(line("End-of-Life (endoflife.date)", !!(f.eolStatus?.length), f.eolStatus?.length ? `${f.eolStatus.filter(e => !e.supported).length} po EOL z ${f.eolStatus.length} sprawdzonych` : "brak dopasowanych cykli wersji"));
+  lines.push(line("BGP / RIPEstat / RDAP", !!(f.asn || f.nameservers?.length || f.rpkiStatus), [f.asn ? `AS${asnNumber(f.asn)}${f.asnName ? ` ${f.asnName}` : ""}` : "", f.nameservers?.length ? `NS: ${f.nameservers.slice(0, 3).join(", ")}` : "", f.dnsblCounts ? `DNSBL ${f.dnsblCounts.listed}/${f.dnsblCounts.total}` : "", f.rpkiStatus ? `RPKI ${f.rpkiStatus}` : ""].filter(Boolean).join(" · ") || "brak danych" ));
+  lines.push("Wszystkie użyte źródła są publiczne i bezkluczowe (mogą mieć limity 429/CORS). ⚠️ Brak wyniku źródła nie oznacza braku podatności — potwierdź krytyczne ustalenia ręcznie (nmap -sV, whatweb, curl, Burp) i ponów skan, jeśli API było chwilowo niedostępne.");
+  return lines.join("\n");
+}
 function buildAttackSurface(f: Facts): Card | null {
   const rows: Row[] = [];
   const add = (k: string, v: unknown, html = false) => { if (v === undefined || v === null || v === "") return; rows.push({ k, v: String(v), html }); };
@@ -7523,6 +8310,7 @@ function buildAttackSurface(f: Facts): Card | null {
     const g = surfaceGradeOf(f.surfaceScore);
     add("Powierzchnia ataku", `Ocena ${f.surfaceGrade || g.grade} — ${g.label} · ${f.surfaceScore}/100\nBrane pod uwagę: takeover, AXFR, KEV/CVE, ryzykowne porty, nagłówki, DNSBL, CORS, ujawnienia w nagłówkach.`);
   }
+  add("📡 Pokrycie darmowych źródeł (bez kluczy API) — co zwróciło dane w tym biegu", freeSourceCoverageLines(f));
   add("📖 Jak czytać tę kartę — przewodnik pentestera", "Czytaj od góry: ocena powierzchni, szybki przegląd i podsumowanie wykonawcze mówią, jak bardzo cel wystawia się na atak; inwentarz i dowody to twarde fakty pasywnego rekonesansu (hipotezy, nie dowód podatności). 🧰 Arsenał i ⌨️ Komendy terminalowe to konkretne narzędzia i komendy do potwierdzenia ustaleń na żywo, sekcja 🧪 Burp Suite prowadzi testy webowe krok po kroku, a 🎯 Kolejność działań układa pracę od największego wpływu (najpierw własność DNS/usługi i znane exploity z PoC, potem ekspozycja usług, na końcu fuzzing webowy). Dowód to zapisana odpowiedź narzędzia (banner, check, Repeater) z komendą i czasem wykonania — wszystko wyłącznie w uzgodnionym zakresie (RoE).");
   if (f.surfaceScore !== undefined && f.surfaceScore > 0) {
     const pts: Array<[string, number]> = [];
@@ -7932,6 +8720,10 @@ function buildAttackSurface(f: Facts): Card | null {
   }
   if (vulns.length) vulns.push(`\n📖 Jak czytać CVE: CVSS = ciężkość błędu (nie = podatność celu); EPSS = prawdopodobieństwo eksploatacji w ciągu 30 dni (+ percentyl względem wszystkich CVE); KEV = potwierdzenie aktywnej eksploatacji w sieci — zawsze najwyższy priorytet; CWE = klasa błędu (MITRE) do grupowania poprawek; "PoC: TAK" oznacza exploit/PoC wskazany w referencjach CVE — nadal dopasuj go do wersji produktu na celu.`);
   if (vulns.length) add("Podatności i exploity", vulns.join("\n"), true);
+  {
+    const matrix = exploitMatrixHtml(f, 15);
+    if (matrix) add("🧨 Exploit matrix — aplikacja/wersja → CVE → bezpośrednie pobrania PoC → wyszukiwarki → msfconsole", matrix, true);
+  }
 
   const osint: string[] = [];
   if (f.otxPulses) osint.push(`OTX: ${f.otxPulses} pulsów${f.otxReputation !== undefined ? ` · reputacja ${f.otxReputation}` : ""}`);
@@ -8224,6 +9016,7 @@ function buildAttackSurface(f: Facts): Card | null {
     }
     if (msfBlock.length) add("⌨️ msfconsole — gotowa sekwencja dla CVE", msfBlock.join("\n") + "\nWklejaj linie po jednej; 'check' dla modułów exploit z jego obsługą (auxiliary: run).");
   }
+  add("🧰 Burp Suite — konfiguracja projektu, scope, proxy, sesja, BApps (krok po kroku)", burpSetupGuide(f));
   add("🧪 Burp Suite — jak wykorzystać te dane", burp.map((line, idx) => `${idx + 1}. ${line.replace(/^\d+\.\s+/, "")}`).join("\n"));
   add("🧩 Burp Suite — BApps i technika pod wykryty stack", burpStackPlaybook(f).map(line => `• ${line}`).join("\n"));
   add("🧩 Burp Suite — co zrobić z ustaleniami tego skanu (ustalenie → akcja → dowód)", burpFindingPlaybook(f).join("\n"));
@@ -8411,6 +9204,8 @@ async function scan(raw: string) {
     run("WhatWeb", addWhatWebIntel(hostname || undefined, ip, facts, cards)),
     run("HackerTarget linki", addPageLinksIntel(hostname || undefined, ip, facts, cards)),
     run("Shodan InternetDB", probeShodan(ip, facts, cards)),
+    run("GreyNoise Community", addGreyNoiseIntel(ip, facts, cards)),
+    run("URLScan.io", addUrlscanIntel(hostname || undefined, ip, facts, cards)),
     run("Tor exit", probeTorExit(ip, facts, cards)),
   ]);
   const routingP = run("Historia routingu BGP", addRoutingHistoryIntel(ip, facts, cards));
@@ -8445,6 +9240,7 @@ async function scan(raw: string) {
     const wpP = run("WordPress — aktualność", addWpFreshnessIntel(facts, cards));
     const eolP = Promise.all([ipIntelP, domainBatchP]).then(() => run("End-of-Life", addEolIntel(facts, cards)));
     await Promise.all([peeringP, cveP, wpP, eolP]);
+    if (scanId === scanSequence) enrichShodanCard(facts, cards);
   })();
 
   await Promise.all([ptrP, geoP, ipIntelP, routingP, domainP, postIntelP]);
