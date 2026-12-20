@@ -4075,13 +4075,26 @@ function parseCveOrgRecord(id: string, rec: any): CveMeta | null {
   };
 }
 
-/** Heurystyka dopasowania wersji: tytuł/opis PoC zawiera nazwę produktu i jego wykrytą wersję. */
-function exploitVersionMatch(facts: Facts, text: string): boolean {
+/** Escape tekstu do bezpiecznego użycia w RegExp (nazwy produktów bywają z + . ( ). */
+function escapeRegExp(s: string): string { return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"); }
+/** Czy tekst zawiera token nazwy produktu jako osobne słowo (nie fragment innego produktu, np. „php” w „phpmyadmin”). */
+function textHasNameToken(text: string, name: string): boolean {
   const t = text.toLowerCase();
-  return (facts.technologies || []).filter(x => x.version).some(x => {
-    const nameHit = x.name.toLowerCase().split(/[^a-z0-9]+/).filter(w => w.length > 3).some(w => t.includes(w)) || t.includes(x.name.toLowerCase());
-    return nameHit && t.includes((x.version || "").toLowerCase());
-  });
+  const full = name.toLowerCase().trim();
+  if (!full) return false;
+  if (t.includes(full)) return true;
+  return full.split(/[^a-z0-9]+/).filter(w => w.length >= 3).some(w => new RegExp(`(?<![a-z0-9])${escapeRegExp(w)}(?![a-z0-9])`, "i").test(t));
+}
+/** Czy tekst zawiera dokładnie wykrytą wersję (granice cyfr/kropki — „1.0” NIE pasuje do „11.0.2” ani „1.0.1”). */
+function textHasVersion(text: string, version: string): boolean {
+  const v = version.trim().replace(/^v(?=\d)/i, "").toLowerCase();
+  if (!v) return false;
+  const re = new RegExp(`(?<![0-9.])v?${escapeRegExp(v)}(?![0-9])`, "i");
+  return re.test(text.toLowerCase());
+}
+/** Heurystyka dopasowania wersji: tytuł/opis PoC zawiera nazwę produktu i dokładnie jego wykrytą wersję. */
+function exploitVersionMatch(facts: Facts, text: string): boolean {
+  return (facts.technologies || []).filter(x => x.version).some(x => textHasNameToken(text, x.name) && textHasVersion(text, x.version!));
 }
 let cachedMsfModulePaths: string[] | null = null;
 /** Ścieżki modułów z drzewa rapid7/metasploit-framework (cache w pamięci sesji) — wspólne dla weryfikacji po CVE i po wersji aplikacji. */
@@ -4457,7 +4470,7 @@ async function addVersionExploits(facts: Facts): Promise<void> {
       if (!item?.html_url || pushedRepos >= 3 || item.archived || !item.size) continue;
       const text = `${item.full_name || ""} ${item.description || ""} ${(item.topics || []).join(" ")}`.toLowerCase();
       const nameHit = nameTokens.some(t => text.includes(t)) || text.includes(tech.name.toLowerCase());
-      if (!nameHit || !text.includes(versionLow)) continue;
+      if (!nameHit || !textHasVersion(text, tech.version)) continue;
       let linkUrl = item.html_url; let linkNote = `★ ${item.stargazers_count ?? 0}`;
       if (pushedRepos === 0 && item.full_name) {
         const contents = await getJson(`https://api.github.com/repos/${item.full_name}/contents/`, { headers: ghHeaders }).catch(() => null);
@@ -4474,7 +4487,7 @@ async function addVersionExploits(facts: Facts): Promise<void> {
         seenEdb.add(m[3]);
         const title = m[1].trim();
         const titleLow = title.toLowerCase();
-        const exact = titleLow.includes(versionLow) && (nameTokens.some(t => titleLow.includes(t)) || titleLow.includes(tech.name.toLowerCase()));
+        const exact = textHasVersion(title, tech.version) && textHasNameToken(title, tech.name);
         push({ source: /metasploit/i.test(title) ? "Exploit-DB (MSF, wersja)" : "Exploit-DB (wersja)", label: title.slice(0, 90), url: `https://www.exploit-db.com/exploits/${m[3]}`, note: `EDB-ID ${m[3]}${exact ? ` · tytuł zawiera ${tech.name} ${tech.version}` : ` · wynik wyszukiwania dla ${tech.name} ${tech.version} — potwierdź wersję w treści`}`, versionMatch: exact });
       }
     }
@@ -4486,7 +4499,7 @@ async function addVersionExploits(facts: Facts): Promise<void> {
         const titleLow = title.toLowerCase();
         if (!nameTokens.some(t => titleLow.includes(t)) && !titleLow.includes(tech.name.toLowerCase())) continue;
         seenEdb.add(m[3]);
-        const exact = titleLow.includes(versionLow);
+        const exact = textHasVersion(title, tech.version);
         push({ source: /metasploit/i.test(title) ? "Exploit-DB (MSF, produkt)" : "Exploit-DB (produkt)", label: title.slice(0, 90), url: `https://www.exploit-db.com/exploits/${m[3]}`, note: `EDB-ID ${m[3]} · wynik dla produktu ${tech.name}${exact ? ` (tytuł wspomina ${tech.version})` : ` — sprawdź, czy dotyczy wersji ${tech.version}`}`, versionMatch: exact });
         addedProduct++;
       }
@@ -4501,7 +4514,7 @@ async function addVersionExploits(facts: Facts): Promise<void> {
           if (!mm || seenDdg.has(mm[1])) continue;
           seenDdg.add(mm[1]);
           const title = (m[1] || "").trim();
-          push({ source: /metasploit/i.test(title) ? "Exploit-DB (MSF, wersja)" : "Exploit-DB (wersja)", label: title.slice(0, 90) || `Exploit-DB #${mm[1]}`, url: `https://www.exploit-db.com/exploits/${mm[1]}`, note: `EDB-ID ${mm[1]} (via DDG) · szukano: ${tech.name} ${tech.version}`, versionMatch: title.toLowerCase().includes(versionLow) });
+          push({ source: /metasploit/i.test(title) ? "Exploit-DB (MSF, wersja)" : "Exploit-DB (wersja)", label: title.slice(0, 90) || `Exploit-DB #${mm[1]}`, url: `https://www.exploit-db.com/exploits/${mm[1]}`, note: `EDB-ID ${mm[1]} (via DDG) · szukano: ${tech.name} ${tech.version}`, versionMatch: textHasVersion(title, tech.version) });
           if (seenDdg.size >= 3) break;
         }
       }
@@ -4517,7 +4530,7 @@ async function addVersionExploits(facts: Facts): Promise<void> {
           const file = (mm[3].split("/").pop() || "").toLowerCase();
           if (!/(poc|exploit|payload|shellcode|rce|inject|bypass|shell)/.test(file)) continue;
           const win = ghDdgText.slice(m.index || 0, (m.index || 0) + 500).toLowerCase();
-          if (!win.includes(versionLow)) continue;
+          if (!textHasVersion(win, tech.version)) continue;
           const direct = `https://github.com/${mm[1]}/${mm[2]}/blob/${decoded.split("/blob/")[1]}`;
           if (seenGh.has(direct)) continue;
           seenGh.add(direct);
@@ -4536,7 +4549,7 @@ async function addVersionExploits(facts: Facts): Promise<void> {
           if (!mm || seenPs.has(mm[1])) continue;
           seenPs.add(mm[1]);
           const title = (m[1] || "").trim();
-          push({ source: "Packet Storm (wersja)", label: title.slice(0, 90) || `Packet Storm #${mm[1]}`, url: `https://packetstormsecurity.com/files/${mm[1]}/${mm[2] || ""}`, note: `plik #${mm[1]} (via DDG) · szukano: ${tech.name} ${tech.version}`, versionMatch: title.toLowerCase().includes(versionLow) });
+          push({ source: "Packet Storm (wersja)", label: title.slice(0, 90) || `Packet Storm #${mm[1]}`, url: `https://packetstormsecurity.com/files/${mm[1]}/${mm[2] || ""}`, note: `plik #${mm[1]} (via DDG) · szukano: ${tech.name} ${tech.version}`, versionMatch: textHasVersion(title, tech.version) });
           if (seenPs.size >= 3) break;
         }
       }
@@ -4552,7 +4565,7 @@ async function addVersionExploits(facts: Facts): Promise<void> {
           const direct = `https://www.rapid7.com${mm[1].replace(/\/$/, "")}`;
           if (seenR7.has(direct)) continue;
           const win = r7Text.slice(m.index || 0, (m.index || 0) + 500).toLowerCase();
-          if (!win.includes(versionLow)) continue;
+          if (!textHasVersion(win, tech.version)) continue;
           seenR7.add(direct);
           push({ source: "Metasploit (Rapid7 DB, wersja)", label: (m[1] || "").trim().slice(0, 70) || mm[1], url: direct, note: `moduł MSF (via DDG) · dopasowanie: ${tech.name} ${tech.version}`, versionMatch: true });
           if (seenR7.size >= 3) break;
@@ -4574,7 +4587,7 @@ async function addVersionExploits(facts: Facts): Promise<void> {
           if (!url || seenR7d.has(url) || !/rapid7\.com\/db\/modules\/(?:exploit|auxiliary)\//.test(url)) continue;
           const idx = typeof m.index === "number" ? m.index : 0;
           const win = r7Direct.slice(Math.max(0, idx - 200), idx + 400).toLowerCase();
-          if (!win.includes(versionLow)) continue;
+          if (!textHasVersion(win, tech.version)) continue;
           seenR7d.add(url);
           push({ source: "Metasploit (Rapid7 DB, wersja)", label: title.slice(0, 80) || url.split("/").slice(-2).join("/"), url, note: `moduł MSF z Rapid7 DB · dopasowanie: ${tech.name} ${tech.version}`, versionMatch: true });
           if (seenR7d.size >= 3) break;
@@ -4595,7 +4608,7 @@ async function addVersionExploits(facts: Facts): Promise<void> {
           const win = nucText.slice(m.index || 0, (m.index || 0) + 400).toLowerCase();
           const direct = `https://github.com/projectdiscovery/nuclei-templates/blob/main/${mm[1]}`;
           seenNuc.add(mm[1]);
-          push({ source: "Nuclei (szablon technologii)", label: mm[1].split("/").pop() || tech.name, url: direct, note: `szablon Nuclei (${mm[1]}): nuclei -u https://<cel> -t ${mm[1]} (detekcja/ekspozycja, nie exploit)${win.includes(versionLow) ? ` · wynik wspomina ${tech.version}` : ""}`, versionMatch: win.includes(versionLow) });
+          push({ source: "Nuclei (szablon technologii)", label: mm[1].split("/").pop() || tech.name, url: direct, note: `szablon Nuclei (${mm[1]}): nuclei -u https://<cel> -t ${mm[1]} (detekcja/ekspozycja, nie exploit)${textHasVersion(win, tech.version) ? ` · wynik wspomina ${tech.version}` : ""}`, versionMatch: textHasVersion(win, tech.version) });
           if (seenNuc.size >= 3) break;
         }
       }
@@ -4611,7 +4624,7 @@ async function addVersionExploits(facts: Facts): Promise<void> {
           .filter(c => {
             const tl = c.title.toLowerCase();
             const nameHit = nameTokens.some(t => tl.includes(t)) || tl.includes(tech.name.toLowerCase());
-            const verHit = tl.includes(versionLow) || tl.includes(versionLow.replace(/^v/, "")) || tl.includes(`v${versionLow.replace(/^v/, "")}`);
+            const verHit = textHasVersion(tl, tech.version);
             return nameHit && verHit && /(poc|proof|exploit|rce|payload|shell|inject|bypass|deserial|upload|traversal|sqli|xss|ssrf|jndi|command)/i.test(tl);
           });
         for (const c of candsSp) {
@@ -4642,12 +4655,12 @@ async function addVersionExploits(facts: Facts): Promise<void> {
         const rawMod = await getText(`https://raw.githubusercontent.com/rapid7/metasploit-framework/master/${path}`).catch(() => null);
         if (!rawMod) continue;
         const modLow = rawMod.toLowerCase();
-        let confirmed = modLow.includes(versionLow);
+        let confirmed = textHasVersion(rawMod, tech.version);
         if (!confirmed) {
           const docPath = path.replace(/^modules\/exploits\//, "documentation/modules/exploit/").replace(/^modules\/auxiliary\//, "documentation/modules/auxiliary/").replace(/\.rb$/, ".md");
           if (docPath !== path) {
             const docContent = await getText(`https://raw.githubusercontent.com/rapid7/metasploit-framework/master/${docPath}`).catch(() => null);
-            confirmed = !!docContent && docContent.toLowerCase().includes(versionLow);
+            confirmed = !!docContent && textHasVersion(docContent, tech.version);
           }
         }
         if (!confirmed) continue;
@@ -4665,76 +4678,44 @@ async function addVersionExploits(facts: Facts): Promise<void> {
 }
 /** Numer CVE bez prefiksu (np. 2026-29169) — wymagany przez skladnie msfconsole `search cve:<rrrr-nnnn>` (nie `cve:cve-...`). */
 function cveNumber(id: string): string { const m = String(id).match(/CVE-(\d{4}-\d+)/i); return m ? m[1] : id; }
-/** Komenda msfconsole dla linku do modułu MSF (GitHub blob / Rapid7 DB): poprawna skladnia `use exploit/...` (+ set RHOSTS <cel>). */
-function msfUseHint(url: string, target?: string, cveId?: string, techName?: string, techVersion?: string): string {
-  const gh = url.match(/metasploit-framework\/blob\/[^/]+\/modules\/(.*)\.rb$/);
-  const r7 = url.match(/rapid7\.com\/db\/modules\/((?:exploit|auxiliary)\/[^\s"'&]+?)\/?$/);
-  const mod = gh ? gh[1].replace(/^exploits\//, "exploit/") : r7 ? r7[1].replace(/\/$/, "") : "";
-  const action = mod.startsWith("exploit/") ? " ; check" : mod.startsWith("auxiliary/") ? " ; run" : "";
-  const base = mod ? `msfconsole: use ${esc(mod)}${target ? ` ; set RHOSTS ${esc(target)}` : ""}${action}` : "";
-  // Enhanced: suggest specific modules based on CVE and technology
-  const cveModuleMap: Record<string, string> = {
-    "CVE-2021-44228": "java/jndi_lookup",
-    "CVE-2017-5638": "unix/webapp/tomcat_jsp_upload",
-    "CVE-2020-1938": "ajp/jakarta_coyote_ajp13_bytecode_exec",
-    "CVE-2021-34527": "java/weblogic_rmi_gateway",
-    "CVE-2022-22965": "windows/smb/ms17_010",
-    "CVE-2023-23397": "windows/smb/ms17_010",  // BlueKeep adjacent
-    "CVE-2019-11510": "java/jboss_deserialization",
-    "CVE-2020-10248": "unix/webapp/phpbb_rce",
-    "CVE-2021-3156": "unix/iis/iis_activedirectory",
-    "CVE-2022-22963": "unix/iis/iis_webdav_upload",
-    "CVE-2018-1265": "linux/http/php_file_upload",
-    "CVE-2021-41617": "windows/iis/iis_multiple_vulnerabilities",
-    "CVE-2020-3573": "windows/rdp/ms10_062",
-    "CVE-2019-2725": "linux/http/phpbash",
-    "CVE-2022-0847": "linux/http/drupalgeddon3",
-    "CVE-2017-8779": "windows/http/iis_webdav",
-  };
-  const cveSpecific = cveId && cveModuleMap[cveId.toUpperCase()]
-    ? ` · ${cveModuleMap[cveId.toUpperCase()]}` : "";
-  const techSpecific: Record<string, string> = {
-    "apache": "apache/mod_overflow",
-    "nginx": "nginx/php_file_upload",
-    "iis": "windows/iis/iis_web_server_axis",
-    "php": "unix/php/php_rce",
-    "wordpress": "unix/wordpress/wordpress_phpfile_inclusion",
-    "drupal": "unix/drupal/drupalgeddon",
-    "tomcat": "java/tomcat/tomcat_mbeans",
-    "express": "unix/http/express_rce",
-    "nextjs": "nodejs/node_express_rce",
-  };
-  const techSpecificHint = techName && techSpecific[techName.toLowerCase()]
-    ? ` · ${techSpecific[techName.toLowerCase()]}` : "";
-  return mod ? `${base}${cveSpecific}${techSpecificHint}` : "";
+/** Zweryfikowana ścieżka modułu MSF wyłącznie z realnego linku (GitHub blob lub Rapid7 DB) — bez zgadywania nazw modułów. */
+function msfModuleFromUrl(url: string): string {
+  const gh = url.match(/rapid7\/metasploit-framework\/blob\/[^/]+\/modules\/((?:exploits|auxiliary)\/.+)\.rb(?:[?#].*)?$/i);
+  if (gh) return gh[1].replace(/^exploits\//, "exploit/");
+  const r7 = url.match(/rapid7\.com\/db\/modules\/((?:exploit|auxiliary)\/[^\s"'&?#]+?)\/?$/i);
+  if (r7) return r7[1];
+  return "";
 }
-/** Sugerowane moduły MSF dla listy CVEs na podstawie mapowania CVE→moduł. */
-function msfModuleHints(f: Facts, cveIds: string[]): string {
-  const cveModuleMap: Record<string, string> = {
-    "CVE-2021-44228": "java/jndi_lookup",
-    "CVE-2017-5638": "unix/webapp/tomcat_jsp_upload",
-    "CVE-2020-1938": "ajp/jakarta_coyote_ajp13_bytecode_exec",
-    "CVE-2021-34527": "java/weblogic_rmi_gateway",
-    "CVE-2022-22965": "windows/smb/ms17_010",
-    "CVE-2023-23397": "windows/smb/ms17_010",
-    "CVE-2019-11510": "java/jboss_deserialization",
-    "CVE-2020-10248": "unix/webapp/phpbb_rce",
-    "CVE-2021-3156": "unix/iis/iis_activedirectory",
-    "CVE-2022-22963": "unix/iis/iis_webdav_upload",
-    "CVE-2018-1265": "linux/http/php_file_upload",
-    "CVE-2021-41617": "windows/iis/iis_multiple_vulnerabilities",
-    "CVE-2020-3573": "windows/rdp/ms10_062",
-    "CVE-2019-2725": "linux/http/phpbash",
-    "CVE-2022-0847": "linux/http/drupalgeddon3",
-    "CVE-2017-8779": "windows/http/iis_webdav",
-  };
-  const found: string[] = [];
-  for (const id of cveIds) {
-    const mod = cveModuleMap[id.toUpperCase()];
-    if (mod) found.push(`• ${id}: use ${mod} ; set RHOSTS <cel> ; check`);
+/** Komenda msfconsole dla linku do modułu MSF (GitHub blob / Rapid7 DB): poprawna skladnia `use exploit/...` (+ set RHOSTS <cel>).
+ *  Gdy URL nie jest modułem, a znamy CVE, zwracamy wyłącznie bezpieczne wyszukiwanie `search cve:<rrrr-nnnn>` — bez wymyślonych modułów. */
+function msfUseHint(url: string, target?: string, cveId?: string): string {
+  const mod = msfModuleFromUrl(url);
+  if (mod) {
+    const action = mod.startsWith("exploit/") ? " ; check" : mod.startsWith("auxiliary/") ? " ; run" : "";
+    return `msfconsole: use ${esc(mod)}${target ? ` ; set RHOSTS ${esc(target)}` : ""}${action}`;
   }
-  if (!found.length) return "brak dopasowań w bazie modułów (sprawdź ręcznie przez searchsploit).";
-  return found.slice(0, 6).join("\n");
+  if (cveId && /^CVE-\d{4}-\d+$/i.test(cveId)) return `msfconsole: search cve:${esc(cveNumber(cveId))} (wybierz moduł z wyniku, potem use <moduł> ; set RHOSTS ${esc(target || "<cel>")} ; check)`;
+  return "";
+}
+/** Podpowiedzi MSF dla listy CVE: tylko moduły znalezione i potwierdzone w tym biegu (z linków weryfikowanych) albo bezpieczne `search cve:`.
+ *  Nie zgadujemy ścieżek modułów — błędna nazwa modułu jest gorsza niż jej brak. */
+function msfModuleHints(f: Facts, cveIds: string[]): string {
+  const found: string[] = [];
+  for (const rawId of uniq(cveIds.map(x => x.toUpperCase()))) {
+    const links = f.exploitPoCs?.[rawId] || [];
+    const modLinks = links.filter(l => msfModuleFromUrl(l.url) && !l.source.includes("kandydat"));
+    if (modLinks.length) {
+      for (const l of modLinks.slice(0, 2)) {
+        const mod = msfModuleFromUrl(l.url);
+        found.push(`• ${rawId}: use ${mod} ; set RHOSTS ${f.hostname || f.ip || "<cel>"} ; ${mod.startsWith("auxiliary/") ? "run" : "check"} (moduł zweryfikowany w pliku ${l.source})`);
+      }
+    } else if (links.some(l => l.source.startsWith("Metasploit (kandydat"))) {
+      found.push(`• ${rawId}: brak potwierdzonego modułu — msfconsole: search cve:${cveNumber(rawId)} (kandydat po nazwie wymaga ręcznej weryfikacji)`);
+    } else {
+      found.push(`• ${rawId}: brak potwierdzonego modułu w drzewie MSF — msfconsole: search cve:${cveNumber(rawId)} ; searchsploit ${rawId}`);
+    }
+  }
+  return found.length ? found.slice(0, 6).join("\n") : "brak zweryfikowanych modułów MSF dla tych CVE — użyj: msfconsole: search cve:<rrrr-nnnn> oraz searchsploit <CVE>.";
 }
 /** Czy URL to bezpośrednio pobieralny exploit (strona exploitu EDB, plik Packet Storm, plik GitHub blob o nazwie typowej dla PoC/exploita lub z numerem CVE) — nie advisory/blog/dokumentacja/wyszukiwarka/korzeń repozytorium. */
 function isDirectExploitRef(r: string): boolean {
@@ -4817,9 +4798,9 @@ function techCveIds(f: Facts, tech: Tech): string[] {
     if (prodHit && verHit) for (const cve of cves) if (/^CVE-\d{4}-\d+$/i.test(cve)) ids.add(cve.toUpperCase());
   }
   for (const c of f.cveDetails || []) {
-    const text = `${c.title || ""} ${c.description || ""}`.toLowerCase();
-    const nameHit = nameTokens.some(t => text.includes(t));
-    const verHit = !tech.version || text.includes(String(tech.version).toLowerCase());
+    const text = `${c.title || ""} ${c.description || ""}`;
+    const nameHit = textHasNameToken(text, tech.name);
+    const verHit = !tech.version || textHasVersion(text, tech.version);
     if (nameHit && verHit) ids.add(c.id.toUpperCase());
   }
   return [...ids];
@@ -4853,7 +4834,7 @@ function appVersionExploitHtml(f: Facts, limit = 12): string {
       const key = `${id}|${l.url}`;
       if (seenVerified.has(key) || seenVerified.has(l.url) || verified.length >= 6) continue;
       seenVerified.add(key); seenVerified.add(l.url);
-      verified.push(`${esc(id)}: ${linkHtml(exploitDownloadHref(l.url), `⤓ ${l.label}`)} <span class="muted">(${esc(l.source)})</span>${msfUseHint(l.url, f.hostname || f.ip)}`);
+      verified.push(`${esc(id)}: ${linkHtml(exploitDownloadHref(l.url), `⤓ ${l.label}`)} <span class="muted">(${esc(l.source)})</span>${msfUseHint(l.url, f.hostname || f.ip, id)}`);
     }
     const search = exploitSearchLinksFor(t.name, t.version).slice(0, 6).map(l => linkHtml(l.url, l.source)).join(" · ");
     const offline = `<code>searchsploit ${esc(t.name)} ${esc(t.version)}</code>${ids.length ? ` · <code>searchsploit ${esc(ids[0])}</code>` : ""} · <code>msfconsole: search ${esc(t.name.toLowerCase().split(/[^a-z0-9]+/)[0] || t.name)}</code>`;
@@ -4883,7 +4864,7 @@ function cveMatchedAppsHtml(f: Facts, cveId: string): string {
     const addLink = (l: ExploitLink, label?: string) => {
       if (links.length >= 6 || seenUrl.has(l.url)) return;
       seenUrl.add(l.url);
-      links.push(`${label ? `${esc(label)}: ` : ""}${linkHtml(exploitDownloadHref(l.url), `⤓ ${l.label}`)} <span class="muted">(${esc(l.source)}${l.versionMatch ? " · 🎯 wersja" : ""})</span>${msfUseHint(l.url, f.hostname || f.ip)}`);
+      links.push(`${label ? `${esc(label)}: ` : ""}${linkHtml(exploitDownloadHref(l.url), `⤓ ${l.label}`)} <span class="muted">(${esc(l.source)}${l.versionMatch ? " · 🎯 wersja" : ""})</span>${msfUseHint(l.url, f.hostname || f.ip, id)}`);
     };
     for (const l of f.exploitPoCs?.[id] || []) addLink(l, id);
     for (const l of f.versionExploits?.[key] || []) addLink(l);
@@ -4928,13 +4909,13 @@ function exploitMatrixHtml(f: Facts, limit = 12): string {
     const host = f.hostname || f.ip || "<cel>";
     const downloads: string[] = [];
     const seenUrl = new Set<string>();
-    const addLink = (l: ExploitLink, prefix = "") => {
+    const addLink = (l: ExploitLink, prefix = "", cveId?: string) => {
       if (downloads.length >= 6 || seenUrl.has(l.url)) return;
       seenUrl.add(l.url);
-      downloads.push(`${prefix}${linkHtml(exploitDownloadHref(l.url), `⤓ ${l.label}`)} <span class="muted">(${esc(l.source)})</span>${msfUseHint(l.url, host)}`);
+      downloads.push(`${prefix}${linkHtml(exploitDownloadHref(l.url), `⤓ ${l.label}`)} <span class="muted">(${esc(l.source)})</span>${msfUseHint(l.url, host, cveId)}`);
     };
     for (const l of verLinks) addLink(l);
-    for (const id of ids) for (const l of f.exploitPoCs?.[id] || []) addLink(l, `${esc(id)}: `);
+    for (const id of ids) for (const l of f.exploitPoCs?.[id] || []) addLink(l, `${esc(id)}: `, id);
     const cveParts = ids.slice(0, 6).map(id => {
       const m = metaOf(id);
       const bits = [id, m?.kev ? "🔥KEV" : "", m?.cvss !== undefined ? `CVSS ${m.cvss}` : "", m?.epss !== undefined ? `EPSS ${(m.epss * 100).toFixed(1)}%` : ""].filter(Boolean);
@@ -5526,7 +5507,7 @@ function verifiedLinksHtml(f: Facts, ids: string[], perCve = 3): string {
       continue;
     }
     for (const l of links) {
-      parts.push(`${esc(id)} [${esc(l.source)}] ${linkHtml(exploitDownloadHref(l.url), `⤓ ${l.label}`)}${l.note ? ` (${esc(l.note)})` : ""}${l.versionMatch ? " 🎯 prawdopodobnie dla wykrytej wersji" : ""}${msfUseHint(l.url, f.hostname || f.ip)} · ${esc(burpTipFor(l, `${meta?.title || ""} ${(meta?.description || "").slice(0, 300)}`))}`);
+      parts.push(`${esc(id)} [${esc(l.source)}] ${linkHtml(exploitDownloadHref(l.url), `⤓ ${l.label}`)}${l.note ? ` (${esc(l.note)})` : ""}${l.versionMatch ? " 🎯 prawdopodobnie dla wykrytej wersji" : ""}${msfUseHint(l.url, f.hostname || f.ip, id)} · ${esc(burpTipFor(l, `${meta?.title || ""} ${(meta?.description || "").slice(0, 300)}`))}`);
     }
     if (links.length < 2) parts.push(`${esc(id)} — więcej źródeł/payloadów: ${cveSearchLinksHtml(id)}`);
   }
@@ -9269,13 +9250,33 @@ function buildPriorities(f: Facts): Card | null {
     if (inv.length) rows.push({ k: "🗂️ Inwentarz i kontekst techniczny celu (fakty porządkujące test)", v: inv.join("\n") });
   }
   {
-    const matchedLines: string[] = [];
-    for (const c of (f.cveDetails || []).slice(0, 10)) {
-      const appHtml = cveMatchedAppsHtml(f, c.id);
-      if (appHtml) matchedLines.push(`<b>${esc(c.id)}</b>${c.kev ? " 🔥KEV" : ""}${c.cvss ? ` CVSS ${c.cvss}` : ""} — ${appHtml}`);
+    // Wszystkie CVE powiązane z wykrytymi aplikacjami/wersjami (CPE + opisy), nie tylko pierwsza dziesiątka listy —
+    // sortowane wg KEV/CVSS/EPSS, z bezpośrednimi pobraniami PoC, wyszukiwarkami i komendą msfconsole.
+    const metaById = new Map((f.cveDetails || []).map(c => [c.id.toUpperCase(), c]));
+    const allIds = uniq([
+      ...(f.cveDetails || []).map(c => c.id.toUpperCase()),
+      ...Object.values(f.cpeCves || {}).flat().map(id => id.toUpperCase()),
+      ...Object.values(f.productCves || {}).flat().map(id => id.toUpperCase()),
+    ]).filter(id => /^CVE-\d{4}-\d+$/.test(id));
+    const matched: Array<{ id: string; html: string; rank: number }> = [];
+    for (const id of allIds) {
+      const appHtml = cveMatchedAppsHtml(f, id);
+      if (!appHtml) continue;
+      const m = metaById.get(id);
+      const links = f.exploitPoCs?.[id] || [];
+      const rank = (m?.kev ? 1000 : 0) + (m?.cvss || 0) * 10 + (m?.epss || 0) * 100 + (links.length ? 25 : 0);
+      matched.push({
+        id, rank,
+        html: `<b>${esc(id)}</b>${m?.kev ? " 🔥KEV" : ""}${m?.cvss !== undefined ? ` · CVSS ${m.cvss}` : ""}${m?.epss !== undefined ? ` · EPSS ${(m.epss * 100).toFixed(1)}%` : ""}${links.length ? ` · ${links.length} PoC` : ""}${m?.title ? ` — ${esc(m.title.slice(0, 130))}` : ""}${m?.kevDue ? ` (KEV due ${esc(m.kevDue.slice(0, 10))})` : ""}<br>&nbsp;&nbsp;${appHtml}`,
+      });
     }
-    if (matchedLines.length) {
-      rows.push({ k: "🎯 CVE dopasowane do aplikacji — gotowe exploity dla wykrytej wersji (pobranie → wyszukiwarki → searchsploit)", v: `Poniżej wyłącznie CVE powiązane z wykrytą aplikacją/wersją. Link ⤓ prowadzi do pobrania payloadu (Exploit-DB /download, raw GitHub, moduł MSF), 🔎 do wyszukiwarek, a ⌨️ do komend lokalnych. Najpierw potwierdź wersję (nmap -sV/whatweb/plik), potem odtwórz żądanie 1:1 w Burp Repeaterze; ruch modułu msfconsole przepuść przez proxy Burpa.<br>${matchedLines.join("<br>")}`, html: true });
+    matched.sort((a, b) => b.rank - a.rank);
+    if (matched.length) {
+      rows.push({
+        k: "🎯 CVE dopasowane do aplikacji — gotowe exploity dla wykrytej wersji (pobranie → wyszukiwarki → searchsploit)",
+        v: `Poniżej CVE powiązane z wykrytą aplikacją/wersją (${matched.length}; pokazano ${Math.min(matched.length, 15)}, kolejność wg KEV/CVSS/EPSS i dostępności PoC). Link ⤓ prowadzi do pobrania payloadu (Exploit-DB /download, raw GitHub, moduł MSF), 🔎 do wyszukiwarek, a ⌨️ do komend lokalnych. Przy każdym PoC jest podpowiedź Burp (co zrobić w Repeaterze) i msfconsole (use/check dla zweryfikowanego modułu albo search cve:). Najpierw potwierdź wersję (nmap -sV/whatweb/plik), potem odtwórz żądanie 1:1 w Burp Repeaterze; pełne PoC najpierw na kopii/labie.<br>${matched.slice(0, 15).map(x => x.html).join("<br>")}${matched.length > 15 ? `<br><i>… +${matched.length - 15} kolejnych CVE dopasowanych do aplikacji — pełna lista w karcie „🎯 CVE — priorytetyzacja”.</i>` : ""}`,
+        html: true,
+      });
     }
   }
   {
@@ -9356,7 +9357,13 @@ function attackSurfaceBrief(f: Facts): string {
     const crit = cves.filter(c => (c.cvss || 0) >= 9 || c.kev).length;
     const withPoc = Object.entries(f.exploitPoCs || {}).filter(([, v]) => v.length).map(([id]) => id);
     const verPoc = Object.values(f.versionExploits || {}).filter(v => v.length).length;
-    lines.push(`• Podatności: ${f.cves?.length || cves.length} CVE · KEV ${f.kevCves?.length || 0} · krytyczne CVSS≥9: ${crit}${f.epssMax !== undefined ? ` · max EPSS ${(f.epssMax * 100).toFixed(1)}% (${f.epssCve || "?"})` : ""}${f.osvFindings?.length ? ` · OSV.dev: ${f.osvFindings.length} podatności pakietów (${f.osvChecked || 0} sprawdzonych wersji)` : ""}. Zweryfikowane linki PoC: ${withPoc.length ? withPoc.slice(0, 10).join(", ") : "brak w tym biegu"}${verPoc ? ` · exploity dopasowane do wersji: ${verPoc} wersji` : ""}. Kolejność: KEV → CVSS≥9 z PoC → pozostałe CVE z EPSS; najpierw potwierdź wersję, potem odtwórz payload 1:1 w Repeaterze (Burp → Proxy → Intercept → Repeater, zapisz żądanie, wstrzyknij payload z Exploit-DB/searchsploit, porównaj odpowiedź/czas).`);
+    const verTechCves = (f.technologies || []).filter(t => t.version && (f.versionExploits?.[`${t.name} ${t.version}`.toLowerCase()]?.length || 0) > 0).flatMap(t => techCveIds(f, t));
+    const matchedIds = uniq([
+      ...(f.cveDetails || []).map(c => c.id.toUpperCase()).filter(id => (f.exploitPoCs?.[id]?.length || 0) > 0),
+      ...Object.values(f.cpeCves || {}).flat().map(x => x.toUpperCase()).filter(id => (f.exploitPoCs?.[id]?.length || 0) > 0),
+      ...verTechCves,
+    ]);
+    lines.push(`• Podatności: ${f.cves?.length || cves.length} CVE · KEV ${f.kevCves?.length || 0} · krytyczne CVSS≥9: ${crit}${f.epssMax !== undefined ? ` · max EPSS ${(f.epssMax * 100).toFixed(1)}% (${f.epssCve || "?"})` : ""}${f.osvFindings?.length ? ` · OSV.dev: ${f.osvFindings.length} podatności pakietów (${f.osvChecked || 0} sprawdzonych wersji)` : ""}. Zweryfikowane linki PoC: ${withPoc.length ? withPoc.slice(0, 10).join(", ") : "brak w tym biegu"}${verPoc ? ` · exploity dopasowane do wersji: ${verPoc} wersji` : ""}${matchedIds.length ? ` · CVE z gotowym PoC do pobrania (Exploit-DB/GitHub/MSF): ${matchedIds.slice(0, 8).join(", ")}` : ""}. Kolejność: KEV → CVSS≥9 z PoC → CVE dopasowane do wykrytej wersji aplikacji → pozostałe CVE z EPSS; najpierw potwierdź wersję, potem odtwórz payload 1:1 w Repeaterze (Burp → Proxy → Intercept → Repeater, zapisz żądanie, wstrzyknij payload z Exploit-DB/searchsploit, porównaj odpowiedź/czas). W sekcjach „CVE dopasowane do aplikacji” i „Exploit matrix” każdy wiersz ma link ⤓ do pobrania, 🔎 wyszukiwarki i ⌨️ komendę msfconsole/searchsploit.`);
   } else {
     lines.push(`• Podatności: brak dopasowanych CVE w źródłach pasywnych (często brak CPE/wersji)${f.osvFindings?.length ? `; OSV.dev zwróciło jednak ${f.osvFindings.length} podatności pakietów — sprawdź kartę OSV.dev` : ""}. To nie dowód bezpieczeństwa — potwierdź wersje i sprawdź NVD/CIRCL/OSV/EDB ręcznie.`);
   }
@@ -9439,6 +9446,9 @@ function burpWhatCanIDo(f: Facts): string {
   const has = (re: RegExp) => re.test(stack);
   const lines: string[] = [];
   const add = (goal: string, tool: string, result: string, proof: string) => lines.push(`• ${goal} → ${tool} → ${result} → dowód: ${proof}`);
+  const firstEp = (f.pageInfo?.endpoints || []).find(e => /^\//.test(e)) || (f.pageInfo?.endpoints || [])[0] || "";
+  const epPath = firstEp ? (firstEp.startsWith("/") ? firstEp : `/${firstEp}`) : "";
+  lines.push(`• Konkret dla celu ${host}: ustaw Target → Scope → Add na ${f.httpFinalUrl || `https://${host}/`}, włącz Proxy → Intercept tylko na czas nauki, potem pracuj w HTTP history i Repeaterze.${epPath ? ` Pierwszy realny endpoint z JS do sprawdzenia autoryzacji: ${epPath} (w Repeaterze: zmień metodę na OPTIONS, potem GET z tokenem konta A i B).` : ""}${f.openPorts?.length ? ` Porty do korelacji z requestami HTTP: ${f.openPorts.filter(p => [80, 443, 8080, 8443, 8000, 8888, 3000, 9090, 9200, 2375].includes(p)).join(", ") || f.openPorts.slice(0, 8).join(", ")}.` : ""}`);
   add("Zmapuj cały cel i zapisz ruch", "Proxy → Scope (dodaj hosty z CT/subdomen/URLScan) + HTTP history + Site map (kolorowanie)", "pełna lista żądań, parametrów, plików JS i odpowiedzi widocznych w przeglądarce", "Site map z hostami w scope, eksport HTTP history");
   if ((f.cveDetails || []).length || Object.values(f.versionExploits || {}).some(v => v.length)) add("Odtwórz exploit CVE dopasowany do wykrytej wersji", "Repeater 1:1 z payloadem z sekcji Podatności + Decoder/Hackvertor do kodowania; ruch msfconsole przez proxy", "potwierdzenie podatności na dokładnie tej wersji bez ślepego fuzzingu", "żądanie + odpowiedź z Repeatera, banner wersji, wynik check MSF/nuclei");
   if ((f.pageInfo?.endpoints?.length || 0) > 0 || (f.pageInfo?.forms || 0) > 0) add("Sprawdź autoryzację obiektową (IDOR/BOLA) i wymuszenie uprawnień", "BApp Autorize (sesja A z tokenem B) + Repeater + Comparer", "dostęp do cudzych danych lub akcji mimo braku uprawnień", "odpowiedź z danymi obiektu B dla sesji A + porównanie rozmiaru/statusu");
@@ -9861,7 +9871,7 @@ function buildAttackSurface(f: Facts): Card | null {
         const prodTok = pocTokens.find(w => !["exploit", "module", "github", "rapid7", "packetstorm", "metasploit"].includes(w)) || [...`${c.title || ""}`.toLowerCase().split(/[^a-z0-9_]+/), ...(f.cpes || []).flatMap(cpe => { const parsed = parseCpe(cpe); return parsed ? parsed.product.toLowerCase().split(/[^a-z0-9]+/) : []; }), ...(f.technologies || []).flatMap(t => t.name.toLowerCase().split(/[^a-z0-9]+/))].find(w => w.length >= 4) || c.id.toLowerCase();
         const srcNames = [...new Set(links.map(l => l.source))].join(", ");
         const msfLink = links.find(l => l.source.startsWith("Metasploit (GitHub)"));
-        const hintLine = msfLink ? `\n  Podpowiedź: MSF${msfUseHint(msfLink.url, f.hostname || f.ip)} · źródła: ${esc(srcNames)}` : hasMsf ? `\n  Podpowiedź: moduł MSF na liście powyżej · źródła: ${esc(srcNames)}` : `\n  Podpowiedź: brak modułu MSF dla tego CVE (zweryfikowano drzewo frameworka) — zacznij od pobranego PoC powyżej; opcjonalnie w konsoli: search cve:${esc(cveNumber(c.id))}  (następnie use MODUŁ ; set RHOSTS ${esc(f.hostname || f.ip || "CEL")} ; check) · źródła: ${esc(srcNames)}`;
+        const hintLine = msfLink ? `\n  Podpowiedź: MSF${msfUseHint(msfLink.url, f.hostname || f.ip, c.id)} · źródła: ${esc(srcNames)}` : hasMsf ? `\n  Podpowiedź: moduł MSF na liście powyżej · źródła: ${esc(srcNames)}` : `\n  Podpowiedź: brak modułu MSF dla tego CVE (zweryfikowano drzewo frameworka) — zacznij od pobranego PoC powyżej; opcjonalnie w konsoli: search cve:${esc(cveNumber(c.id))}  (następnie use MODUŁ ; set RHOSTS ${esc(f.hostname || f.ip || "CEL")} ; check) · źródła: ${esc(srcNames)}`;
         const matchedApps = cveMatchedAppsHtml(f, c.id);
         const matchedLine = matchedApps ? `\n  🎯 ${matchedApps}` : "";
         return `${esc(c.id)} (✅ ${links.length} bezpośrednich, istniejących stron):\n${links.slice(0, 6).map(l => `  • [${esc(l.source)}] ${linkHtml(exploitDownloadHref(l.url), l.label)}${l.note ? ` — ${esc(l.note)}` : ""}${l.versionMatch ? " · 🎯 prawdopodobnie dla tej wersji" : ""}${msfUseHint(l.url, f.hostname || f.ip)} · ${esc(burpTipFor(l, `${c.title || ""} ${(c.description || "").slice(0, 300)}`))}`).join("\n")}${hintLine}\n  Jak testować (klasa błędu — ${esc(String(c.cwe || c.severity || "ogólna"))}): ${esc(cveTestHint(c))}${matchedLine}`;
